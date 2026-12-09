@@ -3520,6 +3520,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Interactive browser backend for --browse (default: auto, prefers fzf with ncurses fallback).",
     )
     parser.add_argument(
+        "--fuzzy",
+        action="store_true",
+        help="Use fuzzy character matching in the fzf browser instead of exact substring matching (default: exact).",
+    )
+    parser.add_argument(
         "--_preview",
         nargs=2,
         metavar=("INDEX_FILE", "OFFSET"),
@@ -3929,6 +3934,7 @@ def launch_fzf_browser(
     use_color: bool,
     cache_dir: Optional[str] = None,
     total_hint: Optional[int] = None,
+    exact: bool = True,
 ) -> int:
     fzf_bin = shutil.which("fzf")
     if not fzf_bin:
@@ -3996,6 +4002,7 @@ def launch_fzf_browser(
             f"--_preview-pager {shlex.quote(index_path)} {{2}}{no_color_flag}"
         )
 
+        hdr_mode = "Exact search (!term excludes, 'term fuzzy)" if exact else "Fuzzy search ('term exact)"
         fzf_cmd = [
             fzf_bin,
             "--layout=reverse",
@@ -4004,7 +4011,7 @@ def launch_fzf_browser(
             "--delimiter=\t",
             "--with-nth=3..",
             "--tiebreak=index",
-            "--header=Type to search | Click/Up/Down: preview | Enter/Dbl-Click: expand | Ctrl-P: toggle | Ctrl-L: layout | Esc: quit",
+            f"--header={hdr_mode} | Click/Up/Down: preview | Enter/Dbl-Click: expand | Ctrl-P: toggle | Ctrl-L: layout | Esc: quit",
             f"--preview={preview_cmd}",
             "--preview-window=down:60%:wrap:border-top",
             f"--bind=enter:execute({pager_cmd})",
@@ -4013,6 +4020,8 @@ def launch_fzf_browser(
             "--bind=ctrl-l:change-preview-window(right:55%:wrap|down:60%:wrap)",
             "--bind=shift-up:preview-up,shift-down:preview-down",
         ]
+        if exact:
+            fzf_cmd.append("--exact")
         if use_color:
             fzf_cmd.append("--ansi")
 
@@ -4285,6 +4294,7 @@ def launch_browser(
     use_color: bool,
     cache_dir: Optional[str] = None,
     total_hint: Optional[int] = None,
+    exact: bool = True,
 ) -> int:
     if ui_mode == "fzf":
         return launch_fzf_browser(
@@ -4294,6 +4304,7 @@ def launch_browser(
             use_color=use_color,
             cache_dir=cache_dir,
             total_hint=total_hint,
+            exact=exact,
         )
     if ui_mode == "curses":
         seq = matches if isinstance(matches, Sequence) else list(matches)
@@ -4306,6 +4317,7 @@ def launch_browser(
             use_color=use_color,
             cache_dir=cache_dir,
             total_hint=total_hint,
+            exact=exact,
         )
     seq = matches if isinstance(matches, Sequence) else list(matches)
     return launch_curses_browser(seq, source_label=source_label, case_sensitive=case_sensitive, use_color=use_color)
@@ -4503,6 +4515,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     use_color=b_color,
                     cache_dir=args.cache_dir,
                     total_hint=store.total_count,
+                    exact=not args.fuzzy,
                 )
         except (OSError, ValueError, json.JSONDecodeError, sqlite3.Error) as exc:
             print(f"Error loading {standalone_browse_file}: {exc}", file=sys.stderr)
@@ -4833,6 +4846,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         use_color=b_color,
                         cache_dir=args.cache_dir,
                         total_hint=match_store.total_count,
+                        exact=not args.fuzzy,
                     )
                     if b_rc != 0:
                         return b_rc
@@ -5466,6 +5480,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     use_color=b_color,
                     cache_dir=args.cache_dir,
                     total_hint=match_store.total_count,
+                    exact=not args.fuzzy,
                 )
                 if b_rc != 0:
                     return b_rc

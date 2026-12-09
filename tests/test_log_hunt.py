@@ -1545,10 +1545,10 @@ def test_fzf_search_pretty_exceptions_compact_ts_and_load() -> None:
         exp_syn = lh.format_expanded_record(m_json, index=1, total=1, use_color=True)
         assert '{"k": "v"}' in lh.RE_ANSI.sub("", exp_syn) and "Format: \x1b[32mText\x1b[0m" in exp_syn, repr(exp_syn)
 
-    # 3. fzf searching: ensure --nth=3.. is NOT passed alongside --with-nth=3.., and verify real fzf matching
+    # 3. fzf searching: ensure --nth=3.. is NOT passed alongside --with-nth=3.., --exact IS default, and verify real fzf matching
     sample_matches = [
         lh.LogMatch(file="a\tb.log", line_no=10, ts="2026-09-11 04:57:21", keyword="k1", match_text="alpha", line="20260911045721092009958622 alpha_needle payload"),
-        lh.LogMatch(file="c.log", line_no=20, ts="2026-09-11 05:00:00", keyword="k2", match_text="beta", line="other_entry"),
+        lh.LogMatch(file="c.log", line_no=20, ts="2026-09-11 05:00:00", keyword="k2", match_text="beta", line="report config boot other_entry"),
     ]
     captured_cmds = []
     captured_stdin = []
@@ -1561,8 +1561,12 @@ def test_fzf_search_pretty_exceptions_compact_ts_and_load() -> None:
     with mock.patch("shutil.which", return_value="/usr/bin/fzf"), mock.patch("subprocess.run", side_effect=fake_run):
         rc = lh.launch_fzf_browser(sample_matches, source_label="test", case_sensitive=False, use_color=True)
         assert rc == 0
+        rc_fz = lh.launch_fzf_browser(sample_matches, source_label="test", case_sensitive=False, use_color=True, exact=False)
+        assert rc_fz == 0
     assert captured_cmds and "--nth=3.." not in captured_cmds[0], captured_cmds[0]
     assert "--delimiter=\t" in captured_cmds[0] and "--with-nth=3.." in captured_cmds[0], captured_cmds[0]
+    assert "--exact" in captured_cmds[0], captured_cmds[0]
+    assert "--exact" not in captured_cmds[1], captured_cmds[1]
 
     lines_written = captured_stdin[0].splitlines()
     assert len(lines_written) == 2
@@ -1571,15 +1575,23 @@ def test_fzf_search_pretty_exceptions_compact_ts_and_load() -> None:
     real_fzf = shutil.which("fzf")
     if real_fzf:
         p_hit = subprocess.run(
-            [real_fzf, "--ansi", "--delimiter=\t", "--with-nth=3..", "--filter=alpha_needle"],
+            [real_fzf, "--exact", "--ansi", "--delimiter=\t", "--with-nth=3..", "--filter=alpha_needle"],
             input=captured_stdin[0],
             capture_output=True,
             text=True,
         )
         assert p_hit.returncode == 0 and "alpha_needle" in p_hit.stdout, (p_hit.returncode, p_hit.stdout)
+        # "root" would fuzzy-match "report config boot", so --exact must reject it
+        p_fuzzy = subprocess.run(
+            [real_fzf, "--exact", "--ansi", "--delimiter=\t", "--with-nth=3..", "--filter=root"],
+            input=captured_stdin[0],
+            capture_output=True,
+            text=True,
+        )
+        assert p_fuzzy.returncode == 1 and not p_fuzzy.stdout.strip(), p_fuzzy.stdout
         hidden_offset = lines_written[1].split("\t")[1]
         p_off = subprocess.run(
-            [real_fzf, "--ansi", "--delimiter=\t", "--with-nth=3..", f"--filter={hidden_offset}"],
+            [real_fzf, "--exact", "--ansi", "--delimiter=\t", "--with-nth=3..", f"--filter={hidden_offset}"],
             input=captured_stdin[0],
             capture_output=True,
             text=True,
