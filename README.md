@@ -60,7 +60,25 @@ log-hunt --merge nginx=web_hits.csv db=case.db kql@UTC=defender.csv --utc -o tim
 
 # Reload a saved SQLite DB or CSV filtered to an incident window straight into FZF
 log-hunt --load case.db --from '2026-09-11 04:00' --to '2026-09-11 06:00'
+
+# Tag hits with a hostname (globally with --host, or per source as HOST:ALIAS[@TZ]=PATH)
+log-hunt -f web01:nginx=/mnt/web01/nginx -f db01:mysql@UTC=/mnt/db01/mysql -K iocs.txt -o hits.csv
+log-hunt --merge web01:=web01_hits.csv web02:=web02_hits.csv -o combined.csv
+
+# Filter generated output by source and/or hostname (repeatable or comma-separated, case-insensitive)
+log-hunt --load combined.csv --filter-source nginx --exclude-host web02
+log-hunt --load case.db --filter-host web01,db01 -o subset.csv
+
+# Interactive browser with custom Python / shell line parser & payload export (Ctrl-E in FZF, Ctrl-W toggles wrap)
+log-hunt --load hits.csv --py-parser "gzip.decompress(base64.b64decode(line.split('payload=')[1])).decode()"
+log-hunt --load hits.csv --sh-parser "sed 's/.*payload=//' | base64 -d" --export-dir ./extracted
+# Batch-export payloads or generate a host-color-coded Excel workbook (.xlsx)
+log-hunt --load hits.csv --export-payloads --export-dir ./extracted
+log-hunt --load hits.csv --xlsx report.xlsx
+motlhala excel any_defender_or_ir.csv -o timeline.xlsx --host-color dc01=#FFCDD2
 ```
+
+Hostnames are also picked up automatically from systemd journal `_HOSTNAME` and Defender KQL `DeviceName` / `Computer` columns. Row values win over `--host`; a per-input `HOST:` prefix overrides both. Base64-encoded UTF-8/UTF-16LE text and binary archives (GZIP/ZIP/BZIP2/XZ/ZLIB/Java serialized/PE/ELF) are automatically decoded and classified in the browser preview (`--no-decode-b64` disables).
 
 ### `motlhala binlog` / `binlog-hunt`
 
@@ -71,7 +89,13 @@ binlog-hunt /var/lib/mysql -o nov_hunt.json --from 2026-11-01 --to 2026-11-30
 # Keyword & regex-only search across binlogs to CSV
 binlog-hunt /var/lib/mysql -o hits.csv --keywords-only \
   -k admin -e '/etc/(passwd|shadow)' -e '198\.51\.100\.\d+'
+
+# Discover tables, column positions/names, types, content hints, and sample values in binlogs
+binlog-hunt /var/lib/mysql --list-tables
+binlog-hunt /var/lib/mysql --list-tables --schema schema.sql --table 'app.*script*' -o schema.md
 ```
+
+Column names are resolved from binlog metadata (`binlog_row_metadata=FULL`), `CREATE TABLE` DDL inside the binlogs, or `--schema` SQL files; otherwise columns are listed by position (`@1`, `@2`, ...) with binlog storage types and content hints.
 
 ## Library Usage
 
@@ -80,6 +104,7 @@ from datetime import timezone
 from motlhala import (
     SearchConfig,
     classify_log_file,
+    csv_to_excel,
     extract_line_timestamp,
     iter_records_from_file,
     prettify_log_payload,
@@ -92,6 +117,12 @@ fmt, lines = prettify_log_payload('{"@timestamp": "2026-11-15T08:00:00Z", "msg":
 for match in iter_records_from_file("case.db", utc=True):
     print(match.ts, match.source, match.keyword, match.line)
 ```
+
+## Documentation
+
+- **[Usage Guide](docs/USAGE.md)** — field workflows for hunting, timezone alignment, SQLite/FTS5 queries, FZF keybindings, custom `--py-parser` / `--sh-parser` scripts, payload export, and binlog discovery.
+- **[Architecture & Internals](docs/ARCHITECTURE.md)** — module map, data-flow diagrams, CLI-to-code cross-reference, extension recipes, and key invariants.
+- **[Contributing](CONTRIBUTING.md)** — local dev setup, running tests, mocking external binaries, and PR checklist.
 
 ## Running Tests
 

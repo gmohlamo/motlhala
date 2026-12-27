@@ -1567,6 +1567,51 @@ def test_fzf_search_pretty_exceptions_compact_ts_and_load() -> None:
     assert "--delimiter=\t" in captured_cmds[0] and "--with-nth=3.." in captured_cmds[0], captured_cmds[0]
     assert "--exact" in captured_cmds[0], captured_cmds[0]
     assert "--exact" not in captured_cmds[1], captured_cmds[1]
+    assert any(a.startswith("--preview=") and "--_query {q}" in a for a in captured_cmds[0]), captured_cmds[0]
+    assert any(a.startswith("--bind=enter:execute(") and "--_query {q}" in a for a in captured_cmds[0]), captured_cmds[0]
+
+    # Live query term parsing & dual-highlighting in expanded preview
+    q_terms = lh._parse_fzf_query_terms("sshd !healthcheck 'root ^admin | .php$")
+    assert q_terms == ["admin", "sshd", "root", ".php"], q_terms
+
+    m_q = lh.LogMatch(
+        file="app.log",
+        line_no=10,
+        ts="2026-09-11 04:57:21",
+        keyword="alpha_needle",
+        match_text="alpha_needle",
+        line='{"msg": "alpha_needle payload ignored_check"}',
+    )
+    exp_q = lh.format_expanded_record(m_q, index=1, total=1, use_color=True, query="payload !ignored_check")
+    assert "\x1b[1;4;30;43mpayload\x1b[0m" in exp_q, repr(exp_q)
+    assert "\x1b[1;4;31malpha_needle\x1b[0m" in exp_q, repr(exp_q)
+    assert '"msg": "alpha_needle payload ignored_check"' in lh.RE_ANSI.sub("", exp_q)
+
+    with tempfile.TemporaryDirectory(prefix="lh_prev_") as ptmp:
+        idx_p = os.path.join(ptmp, "records.jsonl")
+        with open(idx_p, "wb") as ifh:
+            rec_obj = {
+                "idx": 1,
+                "total": 1,
+                "file": m_q.file,
+                "line_no": m_q.line_no,
+                "ts": m_q.ts,
+                "keyword": m_q.keyword,
+                "match": m_q.match_text,
+                "line": m_q.line,
+                "context_before": [],
+                "context_after": [],
+                "case_sensitive": False,
+                "source": "",
+            }
+            ifh.write((json.dumps(rec_obj) + "\n").encode("utf-8"))
+        p_prev = subprocess.run(
+            [sys.executable, os.path.abspath(lh.__file__), "--_preview", idx_p, "0", "--_query", "payload"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_prev.returncode == 0, p_prev.stderr
+        assert "\x1b[1;4;30;43mpayload\x1b[0m" in p_prev.stdout, repr(p_prev.stdout)
 
     lines_written = captured_stdin[0].splitlines()
     assert len(lines_written) == 2
@@ -2016,6 +2061,296 @@ def test_search_tui_widths() -> None:
     print("[PASS] test_search_tui_widths")
 
 
+def test_hostname_column_and_source_filtering() -> None:
+    script = os.path.abspath(lh.__file__)
+    with tempfile.TemporaryDirectory(prefix="lh_host_filter_") as tmp:
+        nginx_log = os.path.join(tmp, "nginx.log")
+        mysql_log = os.path.join(tmp, "mysql.log")
+        nginx2_log = os.path.join(tmp, "nginx_w2.log")
+        with open(nginx_log, "w", encoding="utf-8") as fh:
+            fh.write("2026-11-15 08:00:00 WARN GET /admin ioc_host_alpha\n")
+        with open(mysql_log, "w", encoding="utf-8") as fh:
+            fh.write("2026-11-15 08:01:00 ERROR query failed ioc_host_alpha\n")
+        with open(nginx2_log, "w", encoding="utf-8") as fh:
+            fh.write("2026-11-15 08:02:00 WARN POST /login ioc_host_alpha\n")
+
+        # 1. Live hunt with --host + -f ALIAS=PATH writes both hostname and source columns
+        web01_csv = os.path.join(tmp, "web01.csv")
+        p1 = subprocess.run(
+            [
+                sys.executable, "-B", script,
+                "--host", "web01",
+                "-f", f"nginx={nginx_log}",
+                "-k", "ioc_host_alpha",
+                "-o", web01_csv,
+                "--no-tui",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert p1.returncode == 0, p1.stderr
+        with open(web01_csv, encoding="utf-8", newline="") as fh:
+            r1 = list(csv.DictReader(fh))
+        assert len(r1) == 1, r1
+        assert r1[0]["hostname"] == "web01" and r1[0]["source"] == "nginx", r1[0]
+
+        # 2. Live hunt with per-source HOST:ALIAS=PATH tags and Markdown Matches by Host table
+        multi_csv = os.path.join(tmp, "multi_host.csv")
+        multi_md = os.path.join(tmp, "multi_host_summary.md")
+        p2 = subprocess.run(
+            [
+                sys.executable, "-B", script,
+                "-f", f"web01:nginx={nginx_log}",
+                "-f", f"db01:mysql={mysql_log}",
+                "-k", "ioc_host_alpha",
+                "-o", multi_csv,
+                "--no-tui",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert p2.returncode == 0, p2.stderr
+        with open(multi_csv, encoding="utf-8", newline="") as fh:
+            r2 = list(csv.DictReader(fh))
+        assert [(x["hostname"], x["source"]) for x in r2] == [
+            ("web01", "nginx"),
+            ("db01", "mysql"),
+        ], r2
+        with open(multi_md, encoding="utf-8") as fh:
+            md_txt = fh.read()
+        assert "## Matches by Host" in md_txt, md_txt
+        assert re.search(r"\|\s*web01\s*\|\s*1\s*\|", md_txt), md_txt
+        assert re.search(r"\|\s*db01\s*\|\s*1\s*\|", md_txt), md_txt
+        _assert_md_tables_aligned(md_txt)
+
+        # 3. Post-generation --merge with HOST:=FILE preserves existing source while setting hostname in CSV + SQLite
+        web02_no_host = os.path.join(tmp, "web02_raw.csv")
+        p3a = subprocess.run(
+            [sys.executable, "-B", script, "-f", f"nginx={nginx2_log}", "-k", "ioc_host_alpha", "-o", web02_no_host, "--no-tui"],
+            capture_output=True,
+            text=True,
+        )
+        assert p3a.returncode == 0, p3a.stderr
+
+        merged_csv = os.path.join(tmp, "merged.csv")
+        merged_db = os.path.join(tmp, "merged.db")
+        p3b = subprocess.run(
+            [
+                sys.executable, "-B", script,
+                "--merge", multi_csv, f"web02:={web02_no_host}",
+                "-o", merged_csv,
+                "--sqlite", merged_db,
+                "--no-tui",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert p3b.returncode == 0, p3b.stderr
+        with open(merged_csv, encoding="utf-8", newline="") as fh:
+            mr = list(csv.DictReader(fh))
+        assert [(x["hostname"], x["source"]) for x in mr] == [
+            ("web01", "nginx"),
+            ("db01", "mysql"),
+            ("web02", "nginx"),
+        ], mr
+
+        conn = sqlite3.connect(merged_db)
+        try:
+            idx_names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+            assert "idx_matches_hostname" in idx_names, idx_names
+            fts_rows = conn.execute(
+                "SELECT m.hostname, m.source FROM matches_fts f JOIN matches m ON m.id = f.rowid "
+                "WHERE matches_fts MATCH 'hostname:web02'"
+            ).fetchall()
+            assert fts_rows == [("web02", "nginx")], fts_rows
+        finally:
+            conn.close()
+
+        # 4. Post-generation filtering on CSV and SQLite (--load/--merge + --filter-source/--exclude-source/--filter-host/--exclude-host)
+        only_nginx = os.path.join(tmp, "only_nginx.csv")
+        p4a = subprocess.run(
+            [sys.executable, "-B", script, "--load", merged_csv, "--filter-source", "NGINX", "-o", only_nginx, "--no-tui"],
+            capture_output=True,
+            text=True,
+        )
+        assert p4a.returncode == 0, p4a.stderr
+        with open(only_nginx, encoding="utf-8", newline="") as fh:
+            r4a = list(csv.DictReader(fh))
+        assert [(x["hostname"], x["source"]) for x in r4a] == [("web01", "nginx"), ("web02", "nginx")], r4a
+
+        no_nginx = os.path.join(tmp, "no_nginx.csv")
+        p4b = subprocess.run(
+            [sys.executable, "-B", script, "--load", merged_csv, "--exclude-source", "nginx", "-o", no_nginx, "--no-tui"],
+            capture_output=True,
+            text=True,
+        )
+        assert p4b.returncode == 0, p4b.stderr
+        with open(no_nginx, encoding="utf-8", newline="") as fh:
+            r4b = list(csv.DictReader(fh))
+        assert [(x["hostname"], x["source"]) for x in r4b] == [("db01", "mysql")], r4b
+
+        web01_nginx = os.path.join(tmp, "web01_nginx.csv")
+        p4c = subprocess.run(
+            [
+                sys.executable, "-B", script,
+                "--load", merged_csv,
+                "--filter-host", "web01",
+                "--filter-source", "nginx",
+                "-o", web01_nginx,
+                "--no-tui",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert p4c.returncode == 0, p4c.stderr
+        with open(web01_nginx, encoding="utf-8", newline="") as fh:
+            r4c = list(csv.DictReader(fh))
+        assert [(x["hostname"], x["source"]) for x in r4c] == [("web01", "nginx")], r4c
+
+        from_db = os.path.join(tmp, "from_db.csv")
+        p4d = subprocess.run(
+            [
+                sys.executable, "-B", script,
+                "--merge", merged_db,
+                "--filter-source", "mysql,nginx",
+                "--exclude-host", "web01,web02",
+                "-o", from_db,
+                "--no-tui",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert p4d.returncode == 0, p4d.stderr
+        with open(from_db, encoding="utf-8", newline="") as fh:
+            r4d = list(csv.DictReader(fh))
+        assert [(x["hostname"], x["source"]) for x in r4d] == [("db01", "mysql")], r4d
+
+        # 5. Backwards compatibility: legacy SQLite DB without hostname column reads cleanly and migrates on --sqlite-append
+        legacy_db = os.path.join(tmp, "legacy.db")
+        lconn = sqlite3.connect(legacy_db)
+        try:
+            lconn.executescript(
+                """
+                CREATE TABLE runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_at TEXT,
+                    finished_at TEXT,
+                    elapsed_seconds REAL,
+                    sort_order TEXT,
+                    input_tz TEXT,
+                    output_tz TEXT,
+                    start_date TEXT,
+                    end_date TEXT,
+                    total_matches INTEGER,
+                    files_total INTEGER,
+                    files_matched INTEGER,
+                    summary_json TEXT
+                );
+                CREATE TABLE matches (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id INTEGER,
+                    ts TEXT NOT NULL,
+                    ts_epoch REAL,
+                    source TEXT NOT NULL,
+                    file TEXT NOT NULL,
+                    line_no INTEGER NOT NULL,
+                    keyword TEXT NOT NULL,
+                    match_text TEXT NOT NULL,
+                    line TEXT NOT NULL,
+                    context_before TEXT NOT NULL,
+                    context_after TEXT NOT NULL
+                );
+                CREATE TABLE errors (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, file TEXT NOT NULL, message TEXT NOT NULL);
+                CREATE VIRTUAL TABLE matches_fts USING fts5(source, file, keyword, match_text, line, content='matches', content_rowid='id');
+                """
+            )
+            lconn.execute(
+                "INSERT INTO matches (run_id, ts, ts_epoch, source, file, line_no, keyword, match_text, line, context_before, context_after) "
+                "VALUES (1, '2026-11-15 07:59:00', 1794729540.0, 'oldsrc', '/var/log/old.log', 1, 'ioc_host_alpha', 'ioc_host_alpha', 'legacy hit', '', '')"
+            )
+            lconn.commit()
+        finally:
+            lconn.close()
+
+        legacy_recs = lh.load_records_from_file(legacy_db)
+        assert len(legacy_recs) == 1 and legacy_recs[0].hostname == "" and legacy_recs[0].source == "oldsrc", legacy_recs
+
+        p5 = subprocess.run(
+            [sys.executable, "-B", script, "--merge", web01_csv, "--sqlite-append", legacy_db, "--no-tui"],
+            capture_output=True,
+            text=True,
+        )
+        assert p5.returncode == 0, p5.stderr
+        migrated_recs = lh.load_records_from_file(legacy_db)
+        assert [(r.hostname, r.source) for r in migrated_recs] == [("", "oldsrc"), ("web01", "nginx")], migrated_recs
+        mconn = sqlite3.connect(legacy_db)
+        try:
+            fts_migrated = mconn.execute(
+                "SELECT m.hostname FROM matches_fts f JOIN matches m ON m.id = f.rowid WHERE matches_fts MATCH 'hostname:web01'"
+            ).fetchall()
+            assert fts_migrated == [("web01",)], fts_migrated
+        finally:
+            mconn.close()
+
+        # 6. Auto-extraction from Defender KQL DeviceName CSV and systemd journal _HOSTNAME
+        kql_csv = os.path.join(tmp, "defender.csv")
+        with open(kql_csv, "w", encoding="utf-8-sig", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["Timestamp", "DeviceName", "ActionType", "CommandLine"])
+            w.writerow(["2026-11-15T09:00:00Z", "WIN-CORP-07", "ProcessCreated", "powershell ioc"])
+        kql_recs = lh.load_records_from_file(kql_csv, default_source="defender")
+        assert len(kql_recs) == 1 and kql_recs[0].hostname == "WIN-CORP-07" and kql_recs[0].source == "defender", kql_recs
+
+        jrn_jsonl = os.path.join(tmp, "jrn.jsonl")
+        with open(jrn_jsonl, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "__REALTIME_TIMESTAMP": "1794733200000000",
+                "_HOSTNAME": "linux-edge-01",
+                "_SYSTEMD_UNIT": "sshd.service",
+                "MESSAGE": "Accepted publickey for root ioc_host_alpha",
+            }) + "\n")
+        cfg = lh.SearchConfig(
+            keywords=(("ioc_host_alpha", False),),
+            case_sensitive=False,
+            context=0,
+            max_per_file=0,
+            start_dt=None,
+            end_dt=None,
+            include_undated=False,
+            ts_format="%Y-%m-%d %H:%M:%S",
+        )
+        jres = lh.search_one_file(jrn_jsonl, "", 0, cfg, source="journal")
+        assert jres.match_count == 1 and jres.matches[0].hostname == "linux-edge-01", jres
+
+        # 7. Display formatters, curses row search, and fzf badge / index JSON
+        m_ui = lh.LogMatch(
+            file="/var/log/nginx/access.log",
+            line_no=42,
+            ts="2026-11-15 08:00:00",
+            keyword="ioc_host_alpha",
+            match_text="ioc_host_alpha",
+            line="GET /admin ioc_host_alpha",
+            source="nginx",
+            hostname="web01",
+        )
+        exp_ui = lh.RE_ANSI.sub("", lh.format_expanded_record(m_ui, index=1, total=1, use_color=True))
+        assert "Host    : web01" in exp_ui and "Source  : nginx" in exp_ui, exp_ui
+        assert lh.build_curses_list_rows([m_ui], "web01") == [0]
+        assert lh.build_curses_list_rows([m_ui], "db01") == []
+
+        seen_fzf_stdin: list = []
+
+        def fake_fzf(cmd, stdin=None, **kwargs):
+            seen_fzf_stdin.append(stdin.read() if stdin is not None else "")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch("shutil.which", return_value="/usr/bin/fzf"), mock.patch("subprocess.run", side_effect=fake_fzf):
+            assert lh.launch_fzf_browser([m_ui], source_label="merged", case_sensitive=False, use_color=False) == 0
+        assert seen_fzf_stdin and "[web01:nginx]" in seen_fzf_stdin[0], seen_fzf_stdin
+
+    print("[PASS] test_hostname_column_and_source_filtering")
+
+
 class TestLogHunt(unittest.TestCase):
     def test_search_formats_and_filters(self) -> None:
         test_search_formats_and_filters()
@@ -2061,6 +2396,9 @@ class TestLogHunt(unittest.TestCase):
 
     def test_worker_disk_spill_and_batched_regex(self) -> None:
         test_worker_disk_spill_and_batched_regex()
+
+    def test_hostname_column_and_source_filtering(self) -> None:
+        test_hostname_column_and_source_filtering()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,287 @@
+"""Tests for binlog schema discovery (binlog-hunt --list-tables)."""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+_SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+import motlhala.binlog_hunt as bh  # noqa: E402
+import motlhala.binlog_schema as bs  # noqa: E402
+
+GROOVY = r"import groovy.json.JsonSlurper\ndef cmd = \"id\".execute()\nprintln cmd.text"
+
+MOCK_OUTPUT = (
+    "DELIMITER /*!*/;\n"
+    "# at 4\n"
+    "#261210 22:00:00 server id 1  end_log_pos 126 CRC32 0x00000001 \tStart: binlog v 4\n"
+    "# at 219\n"
+    "#261210 22:10:00 server id 1  end_log_pos 400 CRC32 0x00000002 \tQuery\tthread_id=8\texec_time=0\terror_code=0\n"
+    "use `appdb`/*!*/;\n"
+    "SET TIMESTAMP=1797000000/*!*/;\n"
+    "CREATE TABLE `job_config` (\n"
+    "  `id` bigint NOT NULL AUTO_INCREMENT,\n"
+    "  `job_name` varchar(255) DEFAULT NULL,\n"
+    "  `config_json` text,\n"
+    "  PRIMARY KEY (`id`),\n"
+    "  KEY `idx_name` (`job_name`)\n"
+    ") ENGINE=InnoDB\n"
+    "/*!*/;\n"
+    "# at 500\n"
+    "#261210 22:14:00 server id 1  end_log_pos 600 CRC32 0x00000003 \tTable_map: `appdb`.`script_store` mapped to number 92\n"
+    "# Columns(`id` INT NOT NULL,\n"
+    "#         `name` VARCHAR(255) CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci,\n"
+    "#         `body` LONGTEXT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci)\n"
+    "# Primary Key(id)\n"
+    "# at 600\n"
+    "#261210 22:14:00 server id 1  end_log_pos 700 CRC32 0x00000004 \tWrite_rows: table id 92 flags: STMT_END_F\n"
+    "### INSERT INTO `appdb`.`script_store`\n"
+    "### SET\n"
+    "###   @1=1 /* INT meta=0 nullable=0 is_null=0 */\n"
+    "###   @2='cleanup' /* VARSTRING(1020) meta=1020 nullable=1 is_null=0 */\n"
+    f"###   @3='{GROOVY}' /* BLOB/TEXT meta=4 nullable=1 is_null=0 */\n"
+    "# at 700\n"
+    "#261210 22:20:00 server id 1  end_log_pos 800 CRC32 0x00000005 \tTable_map: `appdb`.`script_store` mapped to number 92\n"
+    "# Columns(`id` INT NOT NULL,\n"
+    "#         `name` VARCHAR(255) CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci,\n"
+    "#         `body` LONGTEXT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci)\n"
+    "# Primary Key(id)\n"
+    "# at 800\n"
+    "#261210 22:20:00 server id 1  end_log_pos 900 CRC32 0x00000006 \tUpdate_rows: table id 92 flags: STMT_END_F\n"
+    "### UPDATE `appdb`.`script_store`\n"
+    "### WHERE\n"
+    "###   @1=1 /* INT meta=0 nullable=0 is_null=0 */\n"
+    "###   @2='cleanup' /* VARSTRING(1020) meta=1020 nullable=1 is_null=0 */\n"
+    f"###   @3='{GROOVY}' /* BLOB/TEXT meta=4 nullable=1 is_null=0 */\n"
+    "### SET\n"
+    "###   @1=1 /* INT meta=0 nullable=0 is_null=0 */\n"
+    "###   @2='cleanup2' /* VARSTRING(1020) meta=1020 nullable=1 is_null=0 */\n"
+    "###   @3=NULL /* BLOB/TEXT meta=4 nullable=1 is_null=1 */\n"
+    "### DELETE FROM `appdb`.`script_store`\n"
+    "### WHERE\n"
+    "###   @1=1 /* INT meta=0 nullable=0 is_null=0 */\n"
+    "###   @2='cleanup2' /* VARSTRING(1020) meta=1020 nullable=1 is_null=0 */\n"
+    "###   @3=NULL /* BLOB/TEXT meta=4 nullable=1 is_null=1 */\n"
+    "# at 900\n"
+    "#261210 22:30:00 server id 1  end_log_pos 950 CRC32 0x00000007 \tTable_map: `appdb`.`job_config` mapped to number 93\n"
+    "# at 950\n"
+    "#261210 22:30:00 server id 1  end_log_pos 1000 CRC32 0x00000008 \tWrite_rows: table id 93 flags: STMT_END_F\n"
+    "### INSERT INTO `appdb`.`job_config`\n"
+    "### SET\n"
+    "###   @1=7 /* LONGINT meta=0 nullable=0 is_null=0 */\n"
+    "###   @2='nightly' /* VARSTRING(1020) meta=1020 nullable=1 is_null=0 */\n"
+    "###   @3='{\"cron\": \"0 2 * * *\", \"user\": \"svc@example.com\"}' /* BLOB/TEXT meta=2 nullable=1 is_null=0 */\n"
+    "# at 1000\n"
+    "#261210 23:00:00 server id 1  end_log_pos 1050 CRC32 0x00000009 \tTable_map: `appdb`.`api_user` mapped to number 94\n"
+    "# at 1050\n"
+    "#261210 23:00:00 server id 1  end_log_pos 1100 CRC32 0x0000000a \tWrite_rows: table id 94 flags: STMT_END_F\n"
+    "### INSERT INTO `appdb`.`api_user`\n"
+    "### SET\n"
+    "###   @1=3 /* LONGINT meta=0 nullable=0 is_null=0 */\n"
+    "###   @2='attacker@example.com' /* VARSTRING(1020) meta=1020 nullable=0 is_null=0 */\n"
+    "###   @3='$2b$12$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ0123' /* VARSTRING(240) meta=240 nullable=0 is_null=0 */\n"
+    "###   @4='198.51.100.9' /* VARSTRING(180) meta=180 nullable=1 is_null=0 */\n"
+    "# at 1100\n"
+    "#261211 05:02:11 server id 1  end_log_pos 1200 CRC32 0x0000000b \tQuery\tthread_id=9\texec_time=0\terror_code=0\n"
+    "use `otherdb`/*!*/;\n"
+    "SET TIMESTAMP=1797022931/*!*/;\n"
+    "UPDATE `settings` SET v='x' WHERE k='y'\n"
+    "/*!*/;\n"
+    "# at 1200\n"
+    "#261211 05:02:11 server id 1  end_log_pos 1300 CRC32 0x0000000c \tQuery\tthread_id=9\texec_time=0\terror_code=0\n"
+    "DROP TABLE IF EXISTS `otherdb`.`tmp_stage` /* generated by server */\n"
+    "/*!*/;\n"
+    "DELIMITER ;\n"
+    "# End of log file\n"
+)
+
+SCHEMA_SQL = """-- MySQL dump 10.13
+--
+-- Current Database: `appdb`
+--
+
+DROP TABLE IF EXISTS `api_user`;
+CREATE TABLE `api_user` (
+  `id` bigint NOT NULL AUTO_INCREMENT,
+  `email` varchar(255) NOT NULL,
+  `password_hash` varchar(60) NOT NULL,
+  `last_ip` varchar(45) DEFAULT NULL COMMENT 'last login, may contain ; or ,',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
+
+
+def _make_mock(dirpath: str, output_path: str, supports_meta: bool) -> str:
+    mock = os.path.join(dirpath, "mysqlbinlog" if supports_meta else "mariadb-binlog")
+    with open(mock, "w", encoding="utf-8") as fh:
+        fh.write(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "args = sys.argv[1:]\n"
+            "assert '-vv' in args and '--base64-output=DECODE-ROWS' in args, args\n"
+            f"supports_meta = {supports_meta!r}\n"
+            "if '--print-table-metadata' in args and not supports_meta:\n"
+            "    sys.stderr.write(\"mariadb-binlog: unknown option '--print-table-metadata'\\n\")\n"
+            "    sys.exit(1)\n"
+            f"text = open({output_path!r}, encoding='utf-8').read()\n"
+            "if '--print-table-metadata' not in args:\n"
+            "    text = ''.join(l for l in text.splitlines(True)\n"
+            "                   if not (l.startswith('# Columns(') or l.startswith('#         `') or l.startswith('# Primary Key')))\n"
+            "sys.stdout.write(text)\n"
+        )
+    os.chmod(mock, os.stat(mock).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return mock
+
+
+class TestBinlogSchemaDiscovery(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="mh_schema_")
+        self.tmp = self._tmp.name
+        self.binlog = os.path.join(self.tmp, "binlog.000412")
+        with open(self.binlog, "wb") as fh:
+            fh.write(bh.BINLOG_MAGIC + b"\x00" * 64)
+        self.out_txt = os.path.join(self.tmp, "mock_output.txt")
+        with open(self.out_txt, "w", encoding="utf-8") as fh:
+            fh.write(MOCK_OUTPUT)
+        self.schema = os.path.join(self.tmp, "schema.sql")
+        with open(self.schema, "w", encoding="utf-8") as fh:
+            fh.write(SCHEMA_SQL)
+        self.mock = _make_mock(self.tmp, self.out_txt, supports_meta=True)
+        self.mock_maria = _make_mock(self.tmp, self.out_txt, supports_meta=False)
+        self.env = os.environ.copy()
+        self.env["PYTHONPATH"] = _SRC_DIR
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _run(self, *extra: str, mock: str = "") -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-B", "-m", "motlhala", "binlog", self.binlog, "--list-tables",
+             "--mysqlbinlog", mock or self.mock, "--no-tui", *extra],
+            capture_output=True, text=True, env=self.env,
+        )
+
+    def _json(self, *extra: str, mock: str = "") -> dict:
+        out = os.path.join(self.tmp, "schema.json")
+        p = self._run("-o", out, *extra, mock=mock)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        with open(out, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_full_discovery_json(self) -> None:
+        data = self._json("--schema", self.schema)
+        tables = {t["table"]: t for t in data["tables"]}
+        self.assertEqual(
+            set(tables),
+            {"appdb.script_store", "appdb.job_config", "appdb.api_user", "otherdb.settings", "otherdb.tmp_stage"},
+        )
+        self.assertEqual(data["summary"]["first_seen"], "2026-12-10 22:10:00")
+        self.assertEqual(data["summary"]["last_seen"], "2026-12-11 05:02:11")
+
+        ss = tables["appdb.script_store"]
+        self.assertEqual((ss["inserts"], ss["updates"], ss["deletes"]), (1, 1, 1))
+        self.assertEqual(ss["primary_key"], "id")
+        self.assertEqual(ss["column_names_from"], "binlog metadata")
+        body = ss["columns"][2]
+        self.assertEqual((body["ref"], body["name"], body["declared_type"]), ("@3", "body", "LONGTEXT"))
+        self.assertEqual(body["binlog_type"], "BLOB/TEXT")
+        # INSERT after-image has the script; UPDATE after-image and DELETE before-image are NULL.
+        self.assertEqual((body["values"], body["nulls"]), (1, 2))
+        self.assertEqual(body["max_len"], len(bs._unescape(GROOVY.encode())))
+        self.assertIn("code (groovy/java/js)", [h["hint"] for h in body["hints"]])
+        self.assertTrue(body["samples"][0].startswith("import groovy.json.JsonSlurper"))
+
+        jc = tables["appdb.job_config"]
+        self.assertEqual([c["name"] for c in jc["columns"]], ["id", "job_name", "config_json"])
+        self.assertEqual({c["name_source"] for c in jc["columns"]}, {"ddl_in_binlog"})
+        self.assertEqual(jc["columns"][0]["declared_type"], "bigint")
+        self.assertEqual(jc["columns"][2]["hints"][0]["hint"], "json")
+        self.assertEqual([d["kind"] for d in jc["ddl"]], ["CREATE"])
+
+        au = tables["appdb.api_user"]
+        self.assertEqual([c["name"] for c in au["columns"]], ["id", "email", "password_hash", "last_ip"])
+        self.assertEqual(au["column_names_from"], "schema file")
+        self.assertEqual(
+            [c["hints"][0]["hint"] for c in au["columns"]], ["number", "email", "password hash", "ip address"]
+        )
+
+        self.assertEqual(tables["otherdb.settings"]["statement_dml"], 1)
+        self.assertEqual(tables["otherdb.settings"]["columns"], [])
+        self.assertEqual(tables["otherdb.settings"]["column_names_from"], "-")
+        self.assertEqual([d["kind"] for d in tables["otherdb.tmp_stage"]["ddl"]], ["DROP"])
+
+    def test_table_filter_samples_and_formats(self) -> None:
+        data = self._json("--table", "APPDB.script*", "--samples", "0")
+        self.assertEqual([t["table"] for t in data["tables"]], ["appdb.script_store"])
+        self.assertTrue(all(c["samples"] == [] for c in data["tables"][0]["columns"]))
+
+        out_csv = os.path.join(self.tmp, "schema.csv")
+        p = self._run("-o", out_csv, "--schema", self.schema)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        with open(out_csv, encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        pw = [r for r in rows if r["table"] == "appdb.api_user" and r["column"] == "@3"][0]
+        self.assertEqual(pw["name"], "password_hash")
+        self.assertIn("password hash", pw["hints"])
+
+        out_md = os.path.join(self.tmp, "schema.md")
+        p = self._run("-o", out_md)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        with open(out_md, encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertIn("## `appdb.script_store`", md)
+        self.assertIn("```sql", md)
+
+        p = self._run()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("appdb.script_store", p.stdout)
+        self.assertIn("COLUMN NAMES", p.stdout)
+        self.assertIn("@3", p.stdout)
+
+    def test_mariadb_without_table_metadata_falls_back(self) -> None:
+        out = os.path.join(self.tmp, "maria.json")
+        p = self._run("-o", out, mock=self.mock_maria)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("does not support --print-table-metadata", p.stderr)
+        with open(out, encoding="utf-8") as fh:
+            data = json.load(fh)
+        ss = {t["table"]: t for t in data["tables"]}["appdb.script_store"]
+        self.assertEqual(ss["column_names_from"], "positions only")
+        self.assertEqual(ss["columns"][2]["binlog_type"], "BLOB/TEXT")
+        self.assertEqual(ss["inserts"], 1)
+
+    def test_hunt_mode_still_requires_output(self) -> None:
+        p = subprocess.run(
+            [sys.executable, "-B", "-m", "motlhala", "binlog", self.binlog, "--mysqlbinlog", self.mock],
+            capture_output=True, text=True, env=self.env,
+        )
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("-o/--output", p.stderr)
+
+    def test_helpers(self) -> None:
+        self.assertEqual(bs.detect_hints("12345"), ["number"])
+        self.assertEqual(bs.detect_hints("2026-12-10 22:00:00"), ["datetime"])
+        self.assertEqual(bs.detect_hints("d41d8cd98f00b204e9800998ecf8427e"), ["hex hash"])
+        self.assertIn("code (groovy/java/js)", bs.detect_hints('def x = new File("/etc/passwd").text'))
+        self.assertIn("xml/html", bs.detect_hints("<config><a>1</a></config>"))
+        parsed = bs.parse_schema_sql(SCHEMA_SQL)
+        self.assertEqual([n for n, _ in parsed["appdb.api_user"]], ["id", "email", "password_hash", "last_ip"])
+        self.assertEqual(parsed["api_user"], parsed["appdb.api_user"])
+        self.assertEqual(bs.classify_statement("INSERT IGNORE INTO db1.t1 VALUES (1)"), ("INSERT", "db1", "t1"))
+        self.assertEqual(bs.classify_statement("SELECT 1"), None)
+        minimal = bs.parse_column_defs("INT NOT NULL, VARCHAR(255) CHARSET utf8mb4, `named` TEXT")
+        self.assertEqual(minimal, [("", "INT NOT NULL"), ("", "VARCHAR(255) CHARSET utf8mb4"), ("named", "TEXT")])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from . import binlog_hunt, log_hunt
+from . import binlog_hunt, excel_export, log_hunt, payloads
+from .excel_export import ExcelExportSummary, csv_to_excel, rows_to_excel
 from .binlog_hunt import (
     AuthAggregate,
     AuthRecord,
@@ -15,6 +16,7 @@ from .binlog_hunt import (
     parse_hunt_stream,
     process_one_file,
 )
+from .payloads import RecursiveDecodeResult, decode_text_recursively
 from .log_hunt import (
     ExternalMatchStore,
     FileSearchResult,
@@ -38,6 +40,12 @@ __all__ = [
     "__version__",
     "log_hunt",
     "binlog_hunt",
+    "excel_export",
+    "payloads",
+    # Excel export
+    "ExcelExportSummary",
+    "csv_to_excel",
+    "rows_to_excel",
     # Log hunting
     "LogMatch",
     "FileSearchResult",
@@ -53,6 +61,8 @@ __all__ = [
     "merge_output_files",
     "prettify_log_payload",
     "format_expanded_record",
+    "RecursiveDecodeResult",
+    "decode_text_recursively",
     # Binlog hunting
     "HuntEvent",
     "AuthRecord",

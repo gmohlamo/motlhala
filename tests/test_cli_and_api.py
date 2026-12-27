@@ -22,6 +22,11 @@ class TestCliAndApi(unittest.TestCase):
         for sym in (
             "log_hunt",
             "binlog_hunt",
+            "excel_export",
+            "payloads",
+            "ExcelExportSummary",
+            "csv_to_excel",
+            "rows_to_excel",
             "LogMatch",
             "SearchConfig",
             "ExternalMatchStore",
@@ -49,7 +54,7 @@ class TestCliAndApi(unittest.TestCase):
         self.assertEqual(p_ver.returncode, 0, p_ver.stderr)
         self.assertEqual(p_ver.stdout.strip(), f"motlhala {motlhala.__version__}")
 
-        for sub in ([], ["--help"], ["log", "--help"], ["binlog", "--help"]):
+        for sub in ([], ["--help"], ["log", "--help"], ["binlog", "--help"], ["excel", "--help"]):
             p_h = subprocess.run(
                 [sys.executable, "-B", "-m", "motlhala", *sub],
                 capture_output=True,

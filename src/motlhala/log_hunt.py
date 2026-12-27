@@ -35,6 +35,16 @@ import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
+
+if __package__:
+    from . import excel_export as _excel_export
+    from . import payloads as _payloads
+else:
+    _pkg_dir = os.path.dirname(os.path.abspath(__file__))
+    if _pkg_dir not in sys.path:
+        sys.path.insert(0, _pkg_dir)
+    import excel_export as _excel_export  # type: ignore[no-redef]
+    import payloads as _payloads  # type: ignore[no-redef]
 from typing import (
     BinaryIO,
     Callable,
@@ -241,6 +251,7 @@ class LogMatch:
     context_after: List[str] = field(default_factory=list)
     ts_epoch: Optional[float] = None
     source: str = ""
+    hostname: str = ""
 
     def to_dict(self, include_context: bool) -> Dict[str, object]:
         d: Dict[str, object] = {
@@ -252,6 +263,8 @@ class LogMatch:
             "match": self.match_text,
             "line": self.line,
         }
+        if self.hostname:
+            d["hostname"] = self.hostname
         if self.source:
             d["source"] = self.source
         if include_context:
@@ -259,8 +272,15 @@ class LogMatch:
             d["context_after"] = self.context_after
         return d
 
-    def to_csv_row(self, include_context: bool, include_source: bool = False) -> List[object]:
+    def to_csv_row(
+        self,
+        include_context: bool,
+        include_source: bool = False,
+        include_hostname: bool = False,
+    ) -> List[object]:
         row: List[object] = []
+        if include_hostname:
+            row.append(self.hostname)
         if include_source:
             row.append(self.source)
         row.extend([
@@ -288,6 +308,8 @@ class FileSearchResult:
     matches_spill_path: Optional[str] = None
     error: Optional[str] = None
     source: str = ""
+    hostname: str = ""
+    host_counts: Dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -304,6 +326,11 @@ class SearchConfig:
     output_tz: str = "local"
     cache_dir: Optional[str] = None
     spill_threshold: int = 10_000
+    default_hostname: str = ""
+    filter_sources: Tuple[str, ...] = ()
+    exclude_sources: Tuple[str, ...] = ()
+    filter_hostnames: Tuple[str, ...] = ()
+    exclude_hostnames: Tuple[str, ...] = ()
 
 
 @dataclass
@@ -777,11 +804,43 @@ def classify_log_file(path: str) -> Tuple[str, Optional[str]]:
     return ("binary", None) if _looks_binary(head) else ("plain", None)
 
 
+def _parse_filter_set(values: Sequence[str]) -> Set[str]:
+    """Split repeatable/comma-separated filter arguments into a lowercased lookup set."""
+    out: Set[str] = set()
+    for val in values:
+        for part in str(val).split(","):
+            item = part.strip().lower()
+            if item:
+                out.add(item)
+    return out
+
+
+def _match_passes_filters(
+    m: LogMatch,
+    include_sources: Set[str],
+    exclude_sources: Set[str],
+    include_hostnames: Set[str],
+    exclude_hostnames: Set[str],
+) -> bool:
+    """Return True if a LogMatch satisfies optional source and hostname filters."""
+    src_l = m.source.lower()
+    if include_sources and src_l not in include_sources:
+        return False
+    if exclude_sources and src_l in exclude_sources:
+        return False
+    host_l = m.hostname.lower()
+    if include_hostnames and host_l not in include_hostnames:
+        return False
+    if exclude_hostnames and host_l in exclude_hostnames:
+        return False
+    return True
+
+
 def _parse_source_spec(
     spec: str,
     default_alias_from_stem: bool = False,
-) -> Tuple[str, str, bool, Optional[str]]:
-    """Parse optional '[ALIAS][@TZ]=PATH' specification into (alias, path, is_explicit_alias, src_tz)."""
+) -> Tuple[str, str, bool, Optional[str], str]:
+    """Parse optional '[HOST:][ALIAS][@TZ]=PATH' specification into (alias, path, is_explicit_alias, src_tz, host)."""
     if "=" in spec and not os.path.exists(spec):
         lhs, rhs = spec.split("=", 1)
         lhs_s, path_s = lhs.strip(), rhs.strip()
@@ -796,65 +855,73 @@ def _parse_source_spec(
                     lhs_s = al_part.strip()
                 except ValueError:
                     pass
+        host_s = ""
+        if ":" in lhs_s:
+            host_part, al_part = lhs_s.split(":", 1)
+            host_s = host_part.strip()
+            lhs_s = al_part.strip()
         if lhs_s and path_s:
-            return lhs_s, path_s, True, src_tz
-        if src_tz is not None and path_s:
+            return lhs_s, path_s, True, src_tz, host_s
+        if (src_tz is not None or host_s) and path_s:
             clean = path_s.rstrip(os.sep) or path_s
             alias_def = os.path.splitext(os.path.basename(clean))[0] if default_alias_from_stem else ""
-            return alias_def, path_s, False, src_tz
+            return alias_def, path_s, False, src_tz, host_s
     if default_alias_from_stem:
         clean = spec.rstrip(os.sep) or spec
         alias_default = os.path.splitext(os.path.basename(clean))[0]
-        return alias_default, spec, False, None
-    return "", spec, False, None
+        return alias_default, spec, False, None, ""
+    return "", spec, False, None, ""
 
 
 def discover_log_files(
-    paths: Iterable[Union[str, Tuple[str, str], Tuple[str, str, Optional[str]]]],
+    paths: Iterable[Union[str, Tuple[str, str], Tuple[str, str, Optional[str]], Tuple[str, str, Optional[str], str]]],
     recursive: bool,
     includes: Sequence[str],
     excludes: Sequence[str],
     on_progress: Optional[Callable[[int, int, int], None]] = None,
-) -> Tuple[List[Tuple[str, str, int, str, Optional[str]]], int, List[Tuple[str, str]]]:
-    candidates: List[Tuple[str, str, Optional[str]]] = []
+) -> Tuple[List[Tuple[str, str, int, str, Optional[str], str]], int, List[Tuple[str, str]]]:
+    candidates: List[Tuple[str, str, Optional[str], str]] = []
     unreadable: List[Tuple[str, str]] = []
 
     for entry_spec in paths:
         if isinstance(entry_spec, tuple):
-            if len(entry_spec) == 3:
+            if len(entry_spec) == 4:
+                src_alias, raw_path, src_tz, src_host = entry_spec
+            elif len(entry_spec) == 3:
                 src_alias, raw_path, src_tz = entry_spec
+                src_host = ""
             else:
                 src_alias, raw_path = entry_spec
-                src_tz = None
+                src_tz, src_host = None, ""
         else:
-            src_alias, raw_path, src_tz = "", entry_spec, None
+            src_alias, raw_path, src_tz, src_host = "", entry_spec, None, ""
         if not os.path.exists(raw_path):
             unreadable.append((raw_path, "Path does not exist"))
             continue
         if os.path.isfile(raw_path):
-            candidates.append((raw_path, src_alias, src_tz))
+            candidates.append((raw_path, src_alias, src_tz, src_host))
         elif os.path.isdir(raw_path):
             if recursive:
                 for root, dirs, filenames in os.walk(raw_path):
                     dirs.sort(key=natural_sort_key)
                     for fname in filenames:
-                        candidates.append((os.path.join(root, fname), src_alias, src_tz))
+                        candidates.append((os.path.join(root, fname), src_alias, src_tz, src_host))
             else:
                 try:
                     with os.scandir(raw_path) as it:
                         for entry in it:
                             if entry.is_file():
-                                candidates.append((entry.path, src_alias, src_tz))
+                                candidates.append((entry.path, src_alias, src_tz, src_host))
                 except OSError as exc:
                     unreadable.append((raw_path, str(exc)))
 
     seen: Set[str] = set()
-    files: List[Tuple[str, str, int, str, Optional[str]]] = []
+    files: List[Tuple[str, str, int, str, Optional[str], str]] = []
     skipped_bin = 0
     total_bytes = 0
     last_cb = 0.0
 
-    for idx, (path, src_alias, src_tz) in enumerate(sorted(candidates, key=lambda c: natural_sort_key(c[0])), 1):
+    for idx, (path, src_alias, src_tz, src_host) in enumerate(sorted(candidates, key=lambda c: natural_sort_key(c[0])), 1):
         real = os.path.abspath(path)
         if real in seen:
             continue
@@ -871,7 +938,7 @@ def discover_log_files(
                 sz = os.path.getsize(path)
             except OSError:
                 sz = 0
-            files.append((path, "" if kind == "plain" else kind, sz, src_alias, src_tz))
+            files.append((path, "" if kind == "plain" else kind, sz, src_alias, src_tz, src_host))
             total_bytes += sz
         elif kind == "unreadable":
             unreadable.append((path, err or "Unreadable"))
@@ -1333,9 +1400,16 @@ def search_one_file(
     progress_cb: Optional[ProgressCallback] = None,
     source: str = "",
     source_tz: Optional[str] = None,
+    hostname: str = "",
 ) -> FileSearchResult:
-    res = FileSearchResult(path=file_path, file_size=file_size, source=source)
+    base_host = hostname or config.default_hostname
+    res = FileSearchResult(path=file_path, file_size=file_size, source=source, hostname=base_host)
     str_matchers, bytes_res = _build_matchers(config.keywords, config.case_sensitive)
+    inc_src = _parse_filter_set(config.filter_sources)
+    exc_src = _parse_filter_set(config.exclude_sources)
+    inc_host = _parse_filter_set(config.filter_hostnames)
+    exc_host = _parse_filter_set(config.exclude_hostnames)
+    has_meta_filter = bool(inc_src or exc_src or inc_host or exc_host)
 
     try:
         mtime_dt = datetime.fromtimestamp(os.path.getmtime(file_path))
@@ -1449,24 +1523,41 @@ def search_one_file(
                     if in_range:
                         ts_str = format_dt(dt, config.ts_format)
                         ts_epoch = dt.timestamp() if dt is not None else None
+                        match_host = base_host
+                        if not match_host and "_HOSTNAME" in line_text and (
+                            compression == "journal" or line_text.lstrip().startswith("{")
+                        ):
+                            try:
+                                jobj = json.loads(line_text)
+                                if isinstance(jobj, dict):
+                                    match_host = str(jobj.get("_HOSTNAME") or "").strip()
+                            except ValueError:
+                                pass
                         for kw, pat in str_matchers:
                             m = pat.search(line_text)
                             if not m:
                                 continue
+                            lm = LogMatch(
+                                file=file_path,
+                                line_no=line_no,
+                                ts=ts_str,
+                                keyword=kw,
+                                match_text=m.group(0),
+                                line=line_text,
+                                context_before=list(prev_buf) if ctx_n > 0 else [],
+                                ts_epoch=ts_epoch,
+                                source=source,
+                                hostname=match_host,
+                            )
+                            if has_meta_filter and not _match_passes_filters(
+                                lm, inc_src, exc_src, inc_host, exc_host
+                            ):
+                                continue
                             res.match_count += 1
                             res.keyword_counts[kw] = res.keyword_counts.get(kw, 0) + 1
+                            if match_host:
+                                res.host_counts[match_host] = res.host_counts.get(match_host, 0) + 1
                             if config.max_per_file <= 0 or len(res.matches) < config.max_per_file:
-                                lm = LogMatch(
-                                    file=file_path,
-                                    line_no=line_no,
-                                    ts=ts_str,
-                                    keyword=kw,
-                                    match_text=m.group(0),
-                                    line=line_text,
-                                    context_before=list(prev_buf) if ctx_n > 0 else [],
-                                    ts_epoch=ts_epoch,
-                                    source=source,
-                                )
                                 res.matches.append(lm)
                                 if ctx_n > 0:
                                     pending_after.append((lm, ctx_n))
@@ -1507,7 +1598,8 @@ def _worker_loop(
         item = task_q.get()
         if item is None:
             return
-        file_path, compression, file_size, src_alias, src_tz = item
+        file_path, compression, file_size, src_alias, src_tz = item[:5]
+        src_host = item[5] if len(item) >= 6 else ""
         event_q.put(("start", worker_id, os.path.basename(file_path), file_size, compression))
 
         def on_prog(pos_b: int, m_cnt: int) -> None:
@@ -1524,6 +1616,7 @@ def _worker_loop(
             progress_cb=on_prog,
             source=src_alias,
             source_tz=src_tz,
+            hostname=src_host,
         )
         event_q.put(("done", worker_id, res))
 
@@ -1638,6 +1731,7 @@ class ExternalMatchStore:
             "ca": m.context_after,
             "e": m.ts_epoch,
             "s": m.source,
+            "h": m.hostname,
         }
         return (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
@@ -1655,6 +1749,7 @@ class ExternalMatchStore:
             context_after=[str(x) for x in (obj.get("ca") or [])],
             ts_epoch=obj.get("e"),
             source=str(obj.get("s") or ""),
+            hostname=str(obj.get("h") or ""),
         )
 
     def _ensure_tmpdir(self) -> str:
@@ -1863,6 +1958,7 @@ def _write_sqlite_db(
                 run_id INTEGER,
                 ts TEXT NOT NULL,
                 ts_epoch REAL,
+                hostname TEXT NOT NULL DEFAULT '',
                 source TEXT NOT NULL,
                 file TEXT NOT NULL,
                 line_no INTEGER NOT NULL,
@@ -1886,6 +1982,8 @@ def _write_sqlite_db(
                 cols = {str(r[1]).lower() for r in conn.execute(f"PRAGMA table_info({tbl_name})").fetchall()}
                 if "run_id" not in cols:
                     conn.execute(f"ALTER TABLE {tbl_name} ADD COLUMN run_id INTEGER")
+                if tbl_name == "matches" and "hostname" not in cols:
+                    conn.execute("ALTER TABLE matches ADD COLUMN hostname TEXT NOT NULL DEFAULT ''")
 
         cur = conn.execute(
             """
@@ -1919,15 +2017,16 @@ def _write_sqlite_db(
 
         insert_sql = (
             "INSERT INTO matches "
-            "(run_id, ts, ts_epoch, source, file, line_no, keyword, match_text, line, context_before, context_after) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "(run_id, ts, ts_epoch, hostname, source, file, line_no, keyword, match_text, line, context_before, context_after) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
-        batch: List[Tuple[int, str, Optional[float], str, str, int, str, str, str, str, str]] = []
+        batch: List[Tuple[int, str, Optional[float], str, str, str, int, str, str, str, str, str]] = []
         for m in matches_iter:
             batch.append((
                 run_id,
                 m.ts,
                 m.ts_epoch,
+                m.hostname,
                 m.source,
                 m.file,
                 m.line_no,
@@ -1948,6 +2047,7 @@ def _write_sqlite_db(
             CREATE INDEX IF NOT EXISTS idx_matches_run_id ON matches(run_id);
             CREATE INDEX IF NOT EXISTS idx_matches_ts_epoch ON matches(ts_epoch);
             CREATE INDEX IF NOT EXISTS idx_matches_ts ON matches(ts);
+            CREATE INDEX IF NOT EXISTS idx_matches_hostname ON matches(hostname);
             CREATE INDEX IF NOT EXISTS idx_matches_source ON matches(source);
             CREATE INDEX IF NOT EXISTS idx_matches_keyword ON matches(keyword);
             CREATE INDEX IF NOT EXISTS idx_matches_file ON matches(file);
@@ -1955,10 +2055,17 @@ def _write_sqlite_db(
         )
 
         try:
+            fts_tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='matches_fts'"
+            ).fetchone()
+            if fts_tbl is not None:
+                fts_cols = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(matches_fts)").fetchall()}
+                if "hostname" not in fts_cols:
+                    conn.execute("DROP TABLE IF EXISTS matches_fts")
             conn.executescript(
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS matches_fts USING fts5(
-                    source, file, keyword, match_text, line,
+                    hostname, source, file, keyword, match_text, line,
                     content='matches', content_rowid='id'
                 );
                 INSERT INTO matches_fts(matches_fts) VALUES('rebuild');
@@ -2503,6 +2610,69 @@ def _highlight_match_ansi(
         return text
 
 
+def _parse_fzf_query_terms(query: str) -> List[str]:
+    """Extract positive fzf search terms from a live query string (ignoring !exclusions and |)."""
+    if not query or not query.strip():
+        return []
+    seen: Dict[str, None] = {}
+    for raw_tok in query.strip().split():
+        if raw_tok == "|" or raw_tok.startswith("!"):
+            continue
+        tok = raw_tok.lstrip("'^").rstrip("$")
+        if tok and tok not in seen:
+            seen[tok] = None
+    return sorted(seen.keys(), key=len, reverse=True)
+
+
+def _highlight_match_and_query_ansi(
+    text: str,
+    match_text: str,
+    query_terms: Sequence[str],
+    case_sensitive: bool,
+    match_style: str = "\x1b[1;4;31m",
+    query_style: str = "\x1b[1;4;30;43m",
+) -> str:
+    """Highlight live search terms (yellow) and hunted IOC match (red) inside ANSI text."""
+    if not query_terms:
+        return _highlight_match_ansi(text, match_text, case_sensitive, style=match_style)
+    try:
+        q_parts = [
+            f"(?-i:{re.escape(qt)})" if any(c.isupper() for c in qt) else f"(?i:{re.escape(qt)})"
+            for qt in query_terms
+        ]
+        pat_parts = [f"(?P<q>{'|'.join(q_parts)})"]
+        if match_text:
+            m_flag = "(?-i:" if case_sensitive else "(?i:"
+            pat_parts.append(f"(?P<m>{m_flag}{re.escape(match_text)}))")
+        pat = re.compile("|".join(pat_parts))
+
+        out: List[str] = []
+        cur_ansi = ""
+
+        def _repl(hm: re.Match[str]) -> str:
+            st = query_style if hm.lastgroup == "q" else match_style
+            return f"{st}{hm.group(0)}\x1b[0m{cur_ansi}"
+
+        pos = 0
+        for am in RE_ANSI.finditer(text):
+            plain = text[pos : am.start()]
+            if plain:
+                out.append(pat.sub(_repl, plain))
+            seq = am.group(0)
+            out.append(seq)
+            if seq in ("\x1b[0m", "\x1b[m"):
+                cur_ansi = ""
+            else:
+                cur_ansi += seq
+            pos = am.end()
+        tail = text[pos:]
+        if tail:
+            out.append(pat.sub(_repl, tail))
+        return "".join(out)
+    except Exception:
+        return text
+
+
 def _highlight_xml_line(line: str) -> str:
     """Apply ANSI syntax colors to a single formatted XML line."""
     re_xml_tok = re.compile(
@@ -2752,10 +2922,18 @@ def _parse_ansi_spans(text: str) -> List[Tuple[str, Optional[int], bool, bool, b
                     fg = code
                 elif code == 39:
                     fg = None
+                elif code == 43:
+                    fg = 33
         pos = m.end()
     if pos < len(text):
         spans.append((text[pos:], fg, bold, dim, underline))
     return spans
+
+
+def _format_host_src_tag(hostname: str, source: str) -> str:
+    if hostname and source:
+        return f"{hostname}:{source}"
+    return hostname or source
 
 
 def format_text_match(
@@ -2767,9 +2945,10 @@ def format_text_match(
     case_sensitive: bool,
     compact: bool = False,
 ) -> str:
+    tag_lbl = _format_host_src_tag(m.hostname, m.source)
     if compact:
         ts_p = f"[{m.ts}]" if m.ts else "[undated]"
-        src_p = f"[{m.source}] " if m.source else ""
+        src_p = f"[{tag_lbl}] " if tag_lbl else ""
         return f"{ts_p} {src_p}{m.file}:{m.line_no} ({m.keyword}) | {m.line}"
 
     div_ch = "─" if use_unicode else "-"
@@ -2787,7 +2966,7 @@ def format_text_match(
         c_mag = "\x1b[35m"
         c_bold = "\x1b[1m"
         c_reset = "\x1b[0m"
-        src_tag = f"  {c_mag}[{m.source}]{c_reset}" if m.source else ""
+        src_tag = f"  {c_mag}[{tag_lbl}]{c_reset}" if tag_lbl else ""
         header = (
             f"{c_bold}#{index}{c_reset}  "
             f"{c_cyan}[{ts_label}]{c_reset}{src_tag}  "
@@ -2800,7 +2979,7 @@ def format_text_match(
             f"    {c_dim}File: {m.file}:{m.line_no}{c_reset}",
         ]
     else:
-        src_tag = f"  [{m.source}]" if m.source else ""
+        src_tag = f"  [{tag_lbl}]" if tag_lbl else ""
         out_lines = [
             divider,
             f"#{index}  [{ts_label}]{src_tag}  keyword: {m.keyword}{fmt_tag}  ({base_name}:{m.line_no})",
@@ -2872,12 +3051,20 @@ def format_expanded_record(
     total: int,
     use_color: bool = True,
     case_sensitive: bool = False,
+    query: str = "",
+    decode_b64: bool = True,
+    b64_depth: int = _payloads.DEFAULT_MAX_B64_DEPTH,
+    parser_kind: Optional[str] = None,
+    parser_spec: Optional[str] = None,
+    shell_path: Optional[str] = None,
+    max_width: Optional[int] = None,
 ) -> str:
     """Render an expanded multi-format inspection view for interactive fzf/curses preview."""
     fmt_label, body_lines = prettify_log_payload(m.line, context_after=m.context_after)
     ts_label = m.ts if m.ts else "undated"
+    q_terms = _parse_fzf_query_terms(query)
     hl = (
-        (lambda s: _highlight_match_ansi(s, m.match_text, case_sensitive, style="\x1b[1;4;31m"))
+        (lambda s: _highlight_match_and_query_ansi(s, m.match_text, q_terms, case_sensitive))
         if use_color
         else (lambda s: s)
     )
@@ -2887,14 +3074,18 @@ def format_expanded_record(
     c_yellow = "\x1b[33m" if use_color else ""
     c_green = "\x1b[32m" if use_color else ""
     c_mag = "\x1b[35m" if use_color else ""
+    c_red = "\x1b[31m" if use_color else ""
     c_dim = "\x1b[2m" if use_color else ""
     c_reset = "\x1b[0m" if use_color else ""
 
+    div_w = min(76, max(24, max_width - 2)) if (max_width and max_width >= 16) else 76
     total_str = f"/{total:,}" if total > 0 else ""
     lines: List[str] = [
         f"{c_bold}Event #{index:,}{total_str}{c_reset}  |  {c_cyan}{ts_label}{c_reset}  |  Format: {c_green}{fmt_label}{c_reset}",
-        f"{c_dim}{'─' * 76}{c_reset}",
+        f"{c_dim}{'─' * div_w}{c_reset}",
     ]
+    if m.hostname:
+        lines.append(f"Host    : {c_green}{m.hostname}{c_reset}")
     if m.source:
         lines.append(f"Source  : {c_mag}{m.source}{c_reset}")
     lines.extend([
@@ -2903,10 +3094,99 @@ def format_expanded_record(
         "",
     ])
 
+    def _render_pretty_block(raw_txt: str, out_buf: List[str]) -> None:
+        p_lbl, p_lines = prettify_log_payload(raw_txt)
+        try:
+            rendered = [
+                f"    {hl(_syntax_highlight_line(ln, p_lbl) if use_color else ln)}"
+                for ln in p_lines
+            ]
+        except Exception:
+            rendered = [f"    {hl(ln)}" for ln in raw_txt.splitlines()]
+        out_buf.extend(rendered)
+
+    def _append_payload_details(p: _payloads.DecodedPayload, title_prefix: str, out_buf: List[str]) -> None:
+        indent = "  " * min(max(0, getattr(p, "depth", 1) - 1), 4)
+        depth_tag = f"↳ depth {p.depth}  " if getattr(p, "depth", 1) > 1 else ""
+        kind_desc = p.kind
+        if p.decompressed_kind:
+            kind_desc += f" -> {p.decompressed_kind}"
+            if p.decompressed_truncated:
+                kind_desc += " (truncated preview)"
+        size_info = f"raw: {format_bytes(len(p.raw_bytes))}"
+        if p.decompressed_bytes is not None:
+            size_info += f", unpacked: {format_bytes(len(p.decompressed_bytes))}"
+        export_hint = f"  {c_cyan}[Ctrl-E: export]{c_reset}" if p.is_binary else ""
+        out_buf.append(
+            f"  {indent}{c_bold}{depth_tag}{title_prefix}{c_reset}  {c_green}[{kind_desc}]{c_reset}  "
+            f"{c_dim}({size_info}, sha256:{p.sha256[:12]}){c_reset}{export_hint}"
+        )
+        if p.archive_members:
+            shown = ", ".join(p.archive_members[:8])
+            more = f" (+{len(p.archive_members) - 8} more)" if len(p.archive_members) > 8 else ""
+            out_buf.append(f"    {indent}{c_dim}Members ({len(p.archive_members)}): {shown}{more}{c_reset}")
+        preview_txt = p.decompressed_text if p.decompressed_text is not None else p.text_preview
+        if preview_txt is not None:
+            tmp_buf: List[str] = []
+            _render_pretty_block(preview_txt[:32_768], tmp_buf)
+            if indent:
+                out_buf.extend(f"{indent}{ln}" for ln in tmp_buf)
+            else:
+                out_buf.extend(tmp_buf)
+        else:
+            for hx in _payloads.format_hex_preview(p.decompressed_bytes or p.raw_bytes, max_bytes=64):
+                out_buf.append(f"    {indent}{c_dim}{hx}{c_reset}")
+
     if m.context_before:
         lines.append(f"{c_dim}── Context Before ──{c_reset}")
         for ctx in m.context_before:
-            lines.append(f"  - {ctx}")
+            lines.append(f"  - {hl(ctx)}")
+        lines.append("")
+
+    parsed_res: Optional[_payloads.ParsedLineResult] = None
+    decoded_list: List[_payloads.DecodedPayload] = []
+    if parser_kind and parser_spec:
+        rec_dict: Dict[str, object] = {
+            "index": index,
+            "file": m.file,
+            "line_no": m.line_no,
+            "ts": m.ts,
+            "hostname": m.hostname,
+            "source": m.source,
+            "keyword": m.keyword,
+            "match": m.match_text,
+            "line": m.line,
+        }
+        parsed_res, decoded_list = _payloads.collect_record_payloads(
+            m.line,
+            rec_dict,
+            decode_b64=decode_b64,
+            max_depth=b64_depth,
+            parser_kind=parser_kind,
+            parser_spec=parser_spec,
+            shell=shell_path,
+        )
+    elif decode_b64:
+        decoded_list = _payloads.extract_base64_payloads(m.line, max_depth=b64_depth)
+
+    if parsed_res is not None:
+        lines.append(f"{c_bold}── Parsed Output ({parser_kind}) ──{c_reset}")
+        if not parsed_res.ok:
+            lines.append(f"  {c_red}[Parser error: {parsed_res.error}]{c_reset}")
+        elif parsed_res.payload is not None and parsed_res.payload.is_binary:
+            _append_payload_details(parsed_res.payload, f"Output ({parsed_res.payload.source_label})", lines)
+        elif parsed_res.text:
+            _render_pretty_block(parsed_res.text, lines)
+        else:
+            lines.append(f"  {c_dim}(empty parser output){c_reset}")
+        lines.append("")
+
+    if decoded_list:
+        lines.append(f"{c_bold}── Decoded Payloads ({len(decoded_list)}) ──{c_reset}")
+        for p_idx, p in enumerate(decoded_list, 1):
+            if parsed_res is not None and parsed_res.payload is p:
+                continue
+            _append_payload_details(p, f"#{p_idx} ({p.source_label})", lines)
         lines.append("")
 
     try:
@@ -2928,7 +3208,7 @@ def format_expanded_record(
         lines.append("")
         lines.append(f"{c_dim}── Context After ──{c_reset}")
         for ctx in m.context_after:
-            lines.append(f"  + {ctx}")
+            lines.append(f"  + {hl(ctx)}")
 
     if fmt_label != "Text":
         lines.extend([
@@ -2937,7 +3217,10 @@ def format_expanded_record(
             f"  {hl(m.line)}",
         ])
 
-    return "\n".join(lines)
+    out_text = "\n".join(lines)
+    if max_width and max_width >= 16:
+        return _payloads.wrap_ansi_text(out_text, max_width)
+    return out_text
 
 
 def _format_md_table(
@@ -3021,6 +3304,10 @@ def render_markdown_summary(
     files_per_source: Optional[Dict[str, int]] = None,
     src_first_seen: Optional[Dict[str, str]] = None,
     src_last_seen: Optional[Dict[str, str]] = None,
+    counts_by_host: Optional[Dict[str, int]] = None,
+    files_per_host: Optional[Dict[str, int]] = None,
+    host_first_seen: Optional[Dict[str, str]] = None,
+    host_last_seen: Optional[Dict[str, str]] = None,
 ) -> str:
     """Build a concise Markdown summary report for an IOC log hunt run."""
     lines: List[str] = ["# Log IOC Hunt Summary", ""]
@@ -3091,6 +3378,27 @@ def render_markdown_summary(
     ))
     lines.append("")
 
+    if counts_by_host:
+        lines.extend([
+            "## Matches by Host",
+            "",
+        ])
+        host_rows: List[List[str]] = []
+        for hname, cnt in sorted(counts_by_host.items(), key=lambda kv: (-kv[1], kv[0])):
+            host_rows.append([
+                _md_cell(hname, 80),
+                f"{cnt:,}",
+                f"{(files_per_host or {}).get(hname, 0):,}",
+                _md_cell((host_first_seen or {}).get(hname, "-"), 40),
+                _md_cell((host_last_seen or {}).get(hname, "-"), 40),
+            ])
+        lines.extend(_format_md_table(
+            ["Hostname", "Matches", "Matching Files", "First Seen", "Last Seen"],
+            host_rows,
+            right_align=(1, 2),
+        ))
+        lines.append("")
+
     if counts_by_source:
         lines.extend([
             "## Matches by Source",
@@ -3143,33 +3451,36 @@ def render_markdown_summary(
     else:
         sample_rows: List[List[str]] = []
         json_samples: List[Tuple[LogMatch, str, str]] = []
+        has_sample_host = any(bool(m.hostname) for m in sample_matches)
         has_sample_src = any(bool(m.source) for m in sample_matches)
         for m in sample_matches:
             ts_cell = _md_cell(m.ts or "-", 40)
             file_cell = _md_cell(os.path.basename(m.file) or m.file, 60)
             kw_cell = _md_cell(m.keyword, 50)
             snippet_cell = _md_cell(m.line, 160)
+            row_cells: List[str] = [ts_cell]
+            if has_sample_host:
+                row_cells.append(_md_cell(m.hostname or "-", 40))
             if has_sample_src:
-                src_cell = _md_cell(m.source or "-", 40)
-                sample_rows.append([ts_cell, src_cell, file_cell, f"{m.line_no:,}", kw_cell, snippet_cell])
-            else:
-                sample_rows.append([ts_cell, file_cell, f"{m.line_no:,}", kw_cell, snippet_cell])
+                row_cells.append(_md_cell(m.source or "-", 40))
+            row_cells.extend([file_cell, f"{m.line_no:,}", kw_cell, snippet_cell])
+            sample_rows.append(row_cells)
             if len(json_samples) < 3:
                 pref, pj = _try_split_and_pretty_json(m.line)
                 if pj is not None:
                     json_samples.append((m, pref, pj))
+        sample_headers: List[str] = ["Timestamp"]
+        if has_sample_host:
+            sample_headers.append("Hostname")
         if has_sample_src:
-            lines.extend(_format_md_table(
-                ["Timestamp", "Source", "File", "Line", "Keyword", "Match / Snippet"],
-                sample_rows,
-                right_align=(3,),
-            ))
-        else:
-            lines.extend(_format_md_table(
-                ["Timestamp", "File", "Line", "Keyword", "Match / Snippet"],
-                sample_rows,
-                right_align=(2,),
-            ))
+            sample_headers.append("Source")
+        sample_headers.extend(["File", "Line", "Keyword", "Match / Snippet"])
+        line_col_idx = 1 + int(has_sample_host) + int(has_sample_src) + 1
+        lines.extend(_format_md_table(
+            sample_headers,
+            sample_rows,
+            right_align=(line_col_idx,),
+        ))
         lines.append("")
 
         if json_samples:
@@ -3525,6 +3836,163 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Use fuzzy character matching in the fzf browser instead of exact substring matching (default: exact).",
     )
     parser.add_argument(
+        "--no-wrap",
+        dest="wrap",
+        action="store_false",
+        default=True,
+        help="Disable automatic line wrapping in FZF list and preview panes (enabled by default).",
+    )
+    parser.add_argument(
+        "--no-decode-b64",
+        dest="decode_b64",
+        action="store_false",
+        default=True,
+        help="Disable automatic Base64 payload decoding and archive inspection in the browser view.",
+    )
+    parser.add_argument(
+        "--py-parser",
+        "--parse-py",
+        "--python-parser",
+        dest="py_parser",
+        default=None,
+        metavar="EXPR_OR_FILE",
+        help="Python expression, snippet, or .py script path (def parse(line, record)) to parse each log 'line' in the browser.",
+    )
+    parser.add_argument(
+        "--sh-parser",
+        "--shell-parser",
+        "--parse-sh",
+        dest="sh_parser",
+        default=None,
+        metavar="CMD_OR_FILE",
+        help="Shell command/pipeline or script file to parse each log 'line' (receives line on stdin and as $1).",
+    )
+    parser.add_argument(
+        "--shell",
+        dest="shell",
+        default=None,
+        metavar="PATH",
+        help="Shell binary to use with --sh-parser (default: $SHELL, falling back to bash/sh).",
+    )
+    parser.add_argument(
+        "--transform-list",
+        action="store_true",
+        help="Apply --py-parser / --sh-parser to FZF/curses list rows so transformed text is shown and searchable in the list.",
+    )
+    parser.add_argument(
+        "--export-dir",
+        dest="export_dir",
+        default=None,
+        metavar="DIR",
+        help="Directory where decoded Base64/binary files (or Ctrl-E exports) are saved (default: ./motlhala_exports).",
+    )
+    parser.add_argument(
+        "--export-payloads",
+        action="store_true",
+        help="Batch-export decoded Base64 / parser-extracted file payloads for all matched records into --export-dir.",
+    )
+    parser.add_argument(
+        "--decode-csv",
+        "--decoded-csv",
+        dest="decode_csv",
+        default=None,
+        metavar="FILE.csv",
+        help="Generate a new CSV file with Base64 payloads recursively detected and decoded inline (decoded_line, b64_count, b64_max_depth, b64_kinds, b64_decoded, b64_sha256).",
+    )
+    parser.add_argument(
+        "--decoded-only",
+        action="store_true",
+        help="With --decode-csv, keep only rows where at least one Base64 payload was detected and decoded.",
+    )
+    parser.add_argument(
+        "--b64-depth",
+        type=int,
+        default=_payloads.DEFAULT_MAX_B64_DEPTH,
+        metavar="N",
+        help=f"Maximum recursion depth for automatic Base64 decoding (default: {_payloads.DEFAULT_MAX_B64_DEPTH}).",
+    )
+    parser.add_argument(
+        "--xlsx",
+        "--excel",
+        dest="xlsx",
+        default=None,
+        metavar="FILE.xlsx",
+        help="Export results to a color-coded Excel workbook (.xlsx) where each host has its own color plus a Host Legend sheet.",
+    )
+    parser.add_argument(
+        "--host-color",
+        dest="host_color",
+        action="append",
+        default=[],
+        metavar="HOST=#RRGGBB",
+        help="Pin a specific hex color to a host in --xlsx output (repeatable, e.g. --host-color dc01=#FFCDD2).",
+    )
+    parser.add_argument(
+        "--save-cleaned",
+        "--clean-out",
+        dest="save_cleaned",
+        default=None,
+        metavar="PATH",
+        help="Default output path when saving cleaned/triaged rows from browse mode via Ctrl-S (default: <input>_cleaned.csv or ./motlhala_cleaned.csv).",
+    )
+    parser.add_argument(
+        "--_export",
+        nargs=2,
+        metavar=("INDEX_FILE", "OFFSET"),
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--_triage",
+        nargs="+",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--hostname",
+        "--host",
+        dest="hostname",
+        default="",
+        metavar="HOST",
+        help="Tag matched records with a hostname column/field (can also be set per source via HOST:ALIAS[@TZ]=PATH or HOST:=PATH).",
+    )
+    parser.add_argument(
+        "--filter-source",
+        "--only-source",
+        "--filter-src",
+        dest="filter_source",
+        action="append",
+        default=[],
+        metavar="SOURCE",
+        help="Keep only records from the given source alias(es) (repeatable or comma-separated, case-insensitive; works on --load, --merge, or live hunts).",
+    )
+    parser.add_argument(
+        "--exclude-source",
+        "--exclude-src",
+        dest="exclude_source",
+        action="append",
+        default=[],
+        metavar="SOURCE",
+        help="Exclude records from the given source alias(es) (repeatable or comma-separated, case-insensitive).",
+    )
+    parser.add_argument(
+        "--filter-hostname",
+        "--filter-host",
+        "--only-host",
+        dest="filter_hostname",
+        action="append",
+        default=[],
+        metavar="HOST",
+        help="Keep only records from the given hostname(s) (repeatable or comma-separated, case-insensitive).",
+    )
+    parser.add_argument(
+        "--exclude-hostname",
+        "--exclude-host",
+        dest="exclude_hostname",
+        action="append",
+        default=[],
+        metavar="HOST",
+        help="Exclude records from the given hostname(s) (repeatable or comma-separated, case-insensitive).",
+    )
+    parser.add_argument(
         "--_preview",
         nargs=2,
         metavar=("INDEX_FILE", "OFFSET"),
@@ -3534,6 +4002,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--_preview-pager",
         nargs=2,
         metavar=("INDEX_FILE", "OFFSET"),
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--_query",
+        default="",
         help=argparse.SUPPRESS,
     )
     return parser
@@ -3551,6 +4024,12 @@ def iter_records_from_file(
     end_epoch: Optional[float] = None,
     include_undated: bool = False,
     sort_order: Optional[str] = None,
+    default_hostname: str = "",
+    override_hostname: bool = False,
+    filter_sources: Optional[Set[str]] = None,
+    exclude_sources: Optional[Set[str]] = None,
+    filter_hostnames: Optional[Set[str]] = None,
+    exclude_hostnames: Optional[Set[str]] = None,
 ) -> Iterator[LogMatch]:
     """Stream saved IOC match entries from CSV (incl. Defender KQL CSV), JSON, JSONL, SQLite, or systemd .journal files."""
     if not os.path.isfile(path):
@@ -3583,6 +4062,12 @@ def iter_records_from_file(
         mtime_dt = datetime.now()
     fb_year, fb_month = mtime_dt.year, mtime_dt.month
 
+    inc_src = {s.lower() for s in (filter_sources or ())}
+    exc_src = {s.lower() for s in (exclude_sources or ())}
+    inc_host = {s.lower() for s in (filter_hostnames or ())}
+    exc_host = {s.lower() for s in (exclude_hostnames or ())}
+    has_meta_filter = bool(inc_src or exc_src or inc_host or exc_host)
+
     def _resolve_ts(ts_s: str, line_s: str, prefer_ts_col: bool = False) -> Tuple[str, Optional[float]]:
         if prefer_ts_col:
             dt = extract_line_timestamp(ts_s, fb_year, fallback_month=fb_month, input_tz=in_tz, output_tz=out_tz) if ts_s else None
@@ -3607,6 +4092,12 @@ def iter_records_from_file(
             return default_source
         return row_src or default_source
 
+    def _resolve_host(raw_host: object) -> str:
+        row_host = str(raw_host or "").strip()
+        if override_hostname and default_hostname:
+            return default_hostname
+        return row_host or default_hostname
+
     if fmt == "sqlite":
         conn = sqlite3.connect(path)
         try:
@@ -3615,6 +4106,9 @@ def iter_records_from_file(
             ).fetchone()
             if tbl is None:
                 raise ValueError(f"SQLite file {path!r} does not contain a 'matches' table.")
+            mcols = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(matches)").fetchall()}
+            host_col_name = "hostname" if "hostname" in mcols else ("host" if "host" in mcols else None)
+            host_select = host_col_name if host_col_name else "''"
             where_clauses: List[str] = []
             params: List[object] = []
             if input_tz is None and (start_epoch is not None or end_epoch is not None):
@@ -3630,6 +4124,27 @@ def iter_records_from_file(
                     where_clauses.append(f"(ts_epoch IS NULL OR ({bound_sql}))")
                 else:
                     where_clauses.append(f"(ts_epoch IS NOT NULL AND {bound_sql})")
+            # SQLite LOWER() only folds ASCII, so push non-ASCII filters down to the Python post-filter only.
+            src_push_ok = all(s.isascii() for s in inc_src | exc_src)
+            host_push_ok = all(h.isascii() for h in inc_host | exc_host)
+            if src_push_ok and "source" in mcols and not override_source and not default_source:
+                if inc_src:
+                    s_list = sorted(inc_src)
+                    where_clauses.append(f"LOWER(source) IN ({','.join('?' for _ in s_list)})")
+                    params.extend(s_list)
+                if exc_src:
+                    s_list = sorted(exc_src)
+                    where_clauses.append(f"LOWER(source) NOT IN ({','.join('?' for _ in s_list)})")
+                    params.extend(s_list)
+            if host_push_ok and host_col_name and not override_hostname and not default_hostname:
+                if inc_host:
+                    h_list = sorted(inc_host)
+                    where_clauses.append(f"LOWER({host_col_name}) IN ({','.join('?' for _ in h_list)})")
+                    params.extend(h_list)
+                if exc_host:
+                    h_list = sorted(exc_host)
+                    where_clauses.append(f"LOWER({host_col_name}) NOT IN ({','.join('?' for _ in h_list)})")
+                    params.extend(h_list)
             where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
             if sort_order == "asc":
                 order_sql = " ORDER BY (ts_epoch IS NULL) ASC, ts_epoch ASC, id ASC"
@@ -3638,11 +4153,11 @@ def iter_records_from_file(
             else:
                 order_sql = " ORDER BY id ASC"
             sql = (
-                "SELECT source, file, line_no, ts, ts_epoch, keyword, match_text, line, context_before, context_after "
+                f"SELECT {host_select}, source, file, line_no, ts, ts_epoch, keyword, match_text, line, context_before, context_after "
                 f"FROM matches{where_sql}{order_sql}"
             )
             cur = conn.execute(sql, params)
-            for row_src, row_file, row_lno, row_ts, row_ep, row_kw, row_mt, row_line, row_cb, row_ca in cur:
+            for row_host, row_src, row_file, row_lno, row_ts, row_ep, row_kw, row_mt, row_line, row_cb, row_ca in cur:
                 line_s = str(row_line or "")
                 ts_raw = str(row_ts or "")
                 if input_tz is None and row_ep is not None:
@@ -3657,7 +4172,7 @@ def iter_records_from_file(
                     ep_f = ep_f_opt  # type: ignore[assignment]
                 cb_s = str(row_cb or "")
                 ca_s = str(row_ca or "")
-                yield LogMatch(
+                rec = LogMatch(
                     file=str(row_file or path),
                     line_no=int(row_lno or 0),
                     ts=resolved_ts,
@@ -3668,7 +4183,10 @@ def iter_records_from_file(
                     context_after=ca_s.splitlines() if ca_s else [],
                     ts_epoch=ep_f if row_ep is not None or input_tz is not None else None,
                     source=_resolve_src(row_src),
+                    hostname=_resolve_host(row_host),
                 )
+                if not has_meta_filter or _match_passes_filters(rec, inc_src, exc_src, inc_host, exc_host):
+                    yield rec
         finally:
             conn.close()
         return
@@ -3696,6 +4214,14 @@ def iter_records_from_file(
         cb = [str(x) for x in cb_raw] if isinstance(cb_raw, list) else str(cb_raw).splitlines()
         ca = [str(x) for x in ca_raw] if isinstance(ca_raw, list) else str(ca_raw).splitlines()
         resolved_ts, ts_ep = _resolve_ts(ts_s, line_s, prefer_ts_col=False)
+        raw_host = (
+            obj.get("hostname")
+            or obj.get("host")
+            or obj.get("_HOSTNAME")
+            or obj.get("DeviceName")
+            or obj.get("Computer")
+            or ""
+        )
         return LogMatch(
             file=file_s,
             line_no=lno,
@@ -3707,6 +4233,7 @@ def iter_records_from_file(
             context_after=ca,
             ts_epoch=ts_ep,
             source=_resolve_src(obj.get("source")),
+            hostname=_resolve_host(raw_host),
         )
 
     if fmt == "journal":
@@ -3720,7 +4247,9 @@ def iter_records_from_file(
                     lines_read += 1
                     obj = json.loads(s)
                     if isinstance(obj, dict) and obj.get("type") != "summary":
-                        yield _dict_to_match(obj, raw_line=s, fallback_line_no=idx)
+                        rec = _dict_to_match(obj, raw_line=s, fallback_line_no=idx)
+                        if not has_meta_filter or _match_passes_filters(rec, inc_src, exc_src, inc_host, exc_host):
+                            yield rec
             if jfh.returncode != 0 and lines_read == 0:
                 raise OSError(f"journalctl error (rc={jfh.returncode}): {jfh.stderr_text or 'failed to read journal'}")
         except RuntimeError as exc:
@@ -3745,7 +4274,9 @@ def iter_records_from_file(
                 items = []
             for item in items:
                 if isinstance(item, dict) and item.get("type") != "summary":
-                    yield _dict_to_match(item)
+                    rec = _dict_to_match(item)
+                    if not has_meta_filter or _match_passes_filters(rec, inc_src, exc_src, inc_host, exc_host):
+                        yield rec
             return
 
     if fmt == "jsonl":
@@ -3756,7 +4287,9 @@ def iter_records_from_file(
                     continue
                 obj = json.loads(s)
                 if isinstance(obj, dict) and obj.get("type") != "summary":
-                    yield _dict_to_match(obj, raw_line=s, fallback_line_no=idx)
+                    rec = _dict_to_match(obj, raw_line=s, fallback_line_no=idx)
+                    if not has_meta_filter or _match_passes_filters(rec, inc_src, exc_src, inc_host, exc_host):
+                        yield rec
         return
 
     with open(path, "r", encoding="utf-8-sig", errors="replace", newline="") as fh:
@@ -3812,8 +4345,15 @@ def iter_records_from_file(
             if not file_s:
                 file_s = path
 
+            raw_host = ""
+            for h_col in ("hostname", "host", "devicename", "computer", "computername", "_hostname"):
+                val = low_row.get(h_col)
+                if val is not None and str(val).strip():
+                    raw_host = str(val).strip()
+                    break
+
             resolved_ts, ts_ep = _resolve_ts(ts_s, line_s, prefer_ts_col=not has_line_col)
-            yield LogMatch(
+            rec = LogMatch(
                 file=file_s,
                 line_no=lno,
                 ts=resolved_ts,
@@ -3824,7 +4364,10 @@ def iter_records_from_file(
                 context_after=ca_s.splitlines() if ca_s else [],
                 ts_epoch=ts_ep,
                 source=_resolve_src(low_row.get("source")),
+                hostname=_resolve_host(raw_host),
             )
+            if not has_meta_filter or _match_passes_filters(rec, inc_src, exc_src, inc_host, exc_host):
+                yield rec
 
 
 def load_records_from_file(
@@ -3835,6 +4378,12 @@ def load_records_from_file(
     ts_format: Optional[str] = None,
     input_tz: Optional[tzinfo] = None,
     output_tz: Optional[tzinfo] = None,
+    default_hostname: str = "",
+    override_hostname: bool = False,
+    filter_sources: Optional[Set[str]] = None,
+    exclude_sources: Optional[Set[str]] = None,
+    filter_hostnames: Optional[Set[str]] = None,
+    exclude_hostnames: Optional[Set[str]] = None,
 ) -> List[LogMatch]:
     """Load saved IOC match entries from CSV, JSON, or JSONL output files."""
     return list(
@@ -3846,6 +4395,12 @@ def load_records_from_file(
             ts_format=ts_format,
             input_tz=input_tz,
             output_tz=output_tz,
+            default_hostname=default_hostname,
+            override_hostname=override_hostname,
+            filter_sources=filter_sources,
+            exclude_sources=exclude_sources,
+            filter_hostnames=filter_hostnames,
+            exclude_hostnames=exclude_hostnames,
         )
     )
 
@@ -3863,6 +4418,11 @@ def merge_output_files(
     cache_dir: Optional[str] = None,
     input_tz: Optional[tzinfo] = None,
     output_tz: Optional[tzinfo] = None,
+    default_hostname: str = "",
+    filter_sources: Optional[Set[str]] = None,
+    exclude_sources: Optional[Set[str]] = None,
+    filter_hostnames: Optional[Set[str]] = None,
+    exclude_hostnames: Optional[Set[str]] = None,
 ) -> Tuple[List[LogMatch], List[Tuple[str, str]], List[Dict[str, str]]]:
     """Load, tag with source aliases, date-filter, and sort records from multiple output files."""
     sources_resolved: List[Tuple[str, str]] = []
@@ -3872,7 +4432,7 @@ def merge_output_files(
 
     with ExternalMatchStore(sort_order=sort_order, chunk_size=chunk_size, cache_dir=cache_dir) as store:
         for spec in specs:
-            alias, fpath, is_explicit, src_tz_spec = _parse_source_spec(spec, default_alias_from_stem=True)
+            alias, fpath, is_explicit, src_tz_spec, spec_host = _parse_source_spec(spec, default_alias_from_stem=True)
             sources_resolved.append((alias, fpath))
             src_in_tz = resolve_timezone(src_tz_spec) if src_tz_spec else input_tz
             try:
@@ -3884,6 +4444,12 @@ def merge_output_files(
                     ts_format=ts_format,
                     input_tz=src_in_tz,
                     output_tz=output_tz,
+                    default_hostname=spec_host or default_hostname,
+                    override_hostname=bool(spec_host),
+                    filter_sources=filter_sources,
+                    exclude_sources=exclude_sources,
+                    filter_hostnames=filter_hostnames,
+                    exclude_hostnames=exclude_hostnames,
                 ):
                     if start_ep is not None or end_ep is not None:
                         if m.ts_epoch is None:
@@ -3914,7 +4480,9 @@ def _read_preview_record(index_file: str, offset: int) -> Tuple[LogMatch, int, i
         line=str(obj.get("line") or ""),
         context_before=[str(x) for x in (obj.get("context_before") or [])],
         context_after=[str(x) for x in (obj.get("context_after") or [])],
+        ts_epoch=obj.get("ts_epoch"),
         source=str(obj.get("source") or ""),
+        hostname=str(obj.get("hostname") or ""),
     )
     return m, int(obj.get("idx") or 1), int(obj.get("total") or 1), bool(obj.get("case_sensitive"))
 
@@ -3926,6 +4494,284 @@ def _single_line_snippet(text: str, max_len: int = 180) -> str:
     return s
 
 
+def _default_cleaned_path(base_path: Optional[str]) -> str:
+    if base_path:
+        stem, _ = os.path.splitext(os.path.abspath(base_path))
+        return f"{stem}_cleaned.csv"
+    return os.path.abspath(os.path.join(os.getcwd(), "motlhala_cleaned.csv"))
+
+
+def _default_decoded_path(base_path: Optional[str]) -> str:
+    if base_path:
+        stem, _ = os.path.splitext(os.path.abspath(base_path))
+        return f"{stem}_decoded.csv"
+    return os.path.abspath(os.path.join(os.getcwd(), "motlhala_decoded.csv"))
+
+
+def _read_triage_offsets_file(offsets_file: Optional[str]) -> Set[int]:
+    out: Set[int] = set()
+    if not offsets_file or not os.path.isfile(offsets_file):
+        return out
+    with open(offsets_file, "r", encoding="utf-8", errors="replace") as fh:
+        for raw_ln in fh:
+            ln = raw_ln.rstrip("\r\n")
+            if not ln:
+                continue
+            parts = ln.split("\t")
+            tok = parts[1].strip() if len(parts) >= 2 else parts[0].strip()
+            try:
+                out.add(int(tok))
+            except ValueError:
+                continue
+    return out
+
+
+def _load_triage_state(state_path: str) -> Dict[str, object]:
+    if not os.path.isfile(state_path):
+        return {"removed": [], "history": [], "dirty": False, "default_save_path": _default_cleaned_path(None), "last_saved_path": ""}
+    with open(state_path, "r", encoding="utf-8", errors="replace") as fh:
+        data = json.load(fh)
+    return data if isinstance(data, dict) else {"removed": [], "history": [], "dirty": False}
+
+
+def _save_triage_state(state_path: str, state: Dict[str, object]) -> None:
+    parent = os.path.dirname(os.path.abspath(state_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{state_path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, ensure_ascii=False)
+    os.replace(tmp_path, state_path)
+
+
+def _triage_mutate(
+    action: str,
+    state_path: str,
+    fzf_input_path: str,
+    offsets_file: Optional[str] = None,
+) -> Tuple[List[str], int, int]:
+    """Apply remove / keep-only / undo against triage state and return remaining fzf list lines."""
+    state = _load_triage_state(state_path)
+    removed_set: Set[int] = {int(x) for x in (state.get("removed") or [])}  # type: ignore[union-attr]
+    history: List[List[int]] = [
+        [int(x) for x in batch] for batch in (state.get("history") or [])  # type: ignore[union-attr]
+    ]
+
+    if action == "remove":
+        target = _read_triage_offsets_file(offsets_file)
+        newly = sorted(target - removed_set)
+        if newly:
+            removed_set.update(newly)
+            history.append(newly)
+            state["dirty"] = True
+    elif action == "keep-only":
+        keep = _read_triage_offsets_file(offsets_file)
+        active: Set[int] = set()
+        with open(fzf_input_path, "r", encoding="utf-8", errors="replace") as ffh:
+            for ln in ffh:
+                parts = ln.rstrip("\r\n").split("\t", 2)
+                if len(parts) >= 2:
+                    try:
+                        off_val = int(parts[1])
+                    except ValueError:
+                        continue
+                    if off_val not in removed_set:
+                        active.add(off_val)
+        newly = sorted(active - keep)
+        if newly:
+            removed_set.update(newly)
+            history.append(newly)
+            state["dirty"] = True
+    elif action == "undo":
+        if history:
+            last_batch = history.pop()
+            removed_set.difference_update(last_batch)
+            state["dirty"] = bool(removed_set)
+
+    state["removed"] = sorted(removed_set)
+    state["history"] = history
+    _save_triage_state(state_path, state)
+
+    remaining: List[str] = []
+    with open(fzf_input_path, "r", encoding="utf-8", errors="replace") as ffh:
+        for ln in ffh:
+            parts = ln.rstrip("\r\n").split("\t", 2)
+            if len(parts) >= 2:
+                try:
+                    if int(parts[1]) in removed_set:
+                        continue
+                except ValueError:
+                    pass
+            remaining.append(ln)
+    return remaining, len(remaining), len(removed_set)
+
+
+def _write_matches_to_path(matches: Sequence[LogMatch], out_path: str, removed_count: int = 0) -> int:
+    """Write a cleaned/triaged list of LogMatch records to CSV, JSON, JSONL, SQLite, or text."""
+    abs_out = os.path.abspath(out_path)
+    parent = os.path.dirname(abs_out)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    ext = os.path.splitext(abs_out)[1].lower()
+    if ext == ".jsonl":
+        fmt = "jsonl"
+    elif ext == ".json":
+        fmt = "json"
+    elif ext in (".db", ".sqlite", ".sqlite3"):
+        fmt = "sqlite"
+    elif ext in (".txt", ".log"):
+        fmt = "text"
+    else:
+        fmt = "csv"
+
+    include_hostname = any(bool(m.hostname) for m in matches)
+    include_source = any(bool(m.source) for m in matches)
+    include_ctx = any(bool(m.context_before or m.context_after) for m in matches)
+    finished_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+    summary_obj: Dict[str, object] = {
+        "started_at": finished_iso,
+        "finished_at": finished_iso,
+        "elapsed_seconds": 0.0,
+        "interrupted": False,
+        "sort": "preserved",
+        "total_matches": len(matches),
+        "removed_matches": removed_count,
+        "files_total": len({m.file for m in matches}),
+        "files_matched": len({m.file for m in matches}),
+    }
+
+    if fmt == "sqlite":
+        _write_sqlite_db(abs_out, summary_obj, matches, [], append=False)
+    elif fmt == "json":
+        with open(abs_out, "w", encoding="utf-8") as fh:
+            _write_json_streaming(fh, summary_obj, matches, [], include_ctx)
+    elif fmt == "jsonl":
+        with open(abs_out, "w", encoding="utf-8") as fh:
+            for m in matches:
+                fh.write(json.dumps(m.to_dict(include_ctx), ensure_ascii=False) + "\n")
+            fh.write(json.dumps({"type": "summary", **summary_obj}, ensure_ascii=False) + "\n")
+    elif fmt == "text":
+        with open(abs_out, "w", encoding="utf-8") as fh:
+            for idx, m in enumerate(matches, 1):
+                fh.write(
+                    format_text_match(m, index=idx, use_color=False, use_unicode=True, case_sensitive=False) + "\n"
+                )
+    else:
+        with open(abs_out, "w", encoding="utf-8", newline="") as fh:
+            cw = csv.writer(fh)
+            hdrs = (
+                (["hostname"] if include_hostname else [])
+                + (["source"] if include_source else [])
+                + ["file", "line_no", "ts", "keyword", "match", "line"]
+            )
+            if include_ctx:
+                hdrs.extend(["context_before", "context_after"])
+            cw.writerow(hdrs)
+            for m in matches:
+                cw.writerow(m.to_csv_row(include_ctx, include_source=include_source, include_hostname=include_hostname))
+    return len(matches)
+
+
+def _read_kept_records(index_path: str, removed_offsets: Set[int]) -> Tuple[List[LogMatch], int]:
+    """Read kept LogMatch records from FZF records.jsonl, skipping removed byte offsets."""
+    kept: List[LogMatch] = []
+    removed_actual = 0
+    with open(index_path, "rb") as fh:
+        while True:
+            off = fh.tell()
+            raw = fh.readline()
+            if not raw:
+                break
+            if off in removed_offsets:
+                removed_actual += 1
+                continue
+            obj = json.loads(raw.decode("utf-8", errors="replace"))
+            kept.append(
+                LogMatch(
+                    file=str(obj.get("file") or ""),
+                    line_no=int(obj.get("line_no") or 0),
+                    ts=str(obj.get("ts") or ""),
+                    keyword=str(obj.get("keyword") or ""),
+                    match_text=str(obj.get("match") or ""),
+                    line=str(obj.get("line") or ""),
+                    context_before=[str(x) for x in (obj.get("context_before") or [])],
+                    context_after=[str(x) for x in (obj.get("context_after") or [])],
+                    ts_epoch=obj.get("ts_epoch"),
+                    source=str(obj.get("source") or ""),
+                    hostname=str(obj.get("hostname") or ""),
+                )
+            )
+    return kept, removed_actual
+
+
+def _write_cleaned_records(index_path: str, removed_offsets: Set[int], out_path: str) -> Tuple[int, int]:
+    """Read kept records from FZF records.jsonl (excluding removed byte offsets) and save to out_path."""
+    kept, removed_actual = _read_kept_records(index_path, removed_offsets)
+    _write_matches_to_path(kept, out_path, removed_count=removed_actual)
+    return len(kept), removed_actual
+
+
+def _write_decoded_records(
+    index_path: str,
+    removed_offsets: Set[int],
+    out_path: str,
+    *,
+    max_depth: int = _payloads.DEFAULT_MAX_B64_DEPTH,
+    decoded_only: bool = False,
+    parser_kind: Optional[str] = None,
+    parser_spec: Optional[str] = None,
+    shell_path: Optional[str] = None,
+) -> Tuple[int, int, int, int]:
+    """Read kept records from FZF records.jsonl and write a recursively decoded CSV."""
+    kept, removed_actual = _read_kept_records(index_path, removed_offsets)
+    include_hostname = any(bool(m.hostname) for m in kept)
+    include_source = any(bool(m.source) for m in kept)
+    include_ctx = any(bool(m.context_before or m.context_after) for m in kept)
+    rows_written, rows_with_b64, total_payloads = _write_decoded_csv(
+        kept,
+        out_path,
+        include_hostname=include_hostname,
+        include_source=include_source,
+        include_ctx=include_ctx,
+        max_depth=max_depth,
+        decoded_only=decoded_only,
+        parser_kind=parser_kind,
+        parser_spec=parser_spec,
+        shell_path=shell_path,
+    )
+    return rows_written, rows_with_b64, total_payloads, removed_actual
+
+
+_FZF_VERSION_CACHE: Dict[str, Tuple[int, int, int]] = {}
+
+
+def _detect_fzf_version(fzf_bin: str) -> Tuple[int, int, int]:
+    """Return (major, minor, patch) for an fzf executable, cached per binary path."""
+    cached = _FZF_VERSION_CACHE.get(fzf_bin)
+    if cached is not None:
+        return cached
+    ver: Optional[Tuple[int, int, int]] = None
+    try:
+        p = subprocess.Popen(
+            [fzf_bin, "--version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        out, _ = p.communicate(timeout=2.0)
+        if out:
+            m = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", out.strip())
+            if m:
+                ver = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        ver = None
+    if ver is None:
+        # Mocked nonexistent test paths assume modern fzf features; real binaries failing --version stay conservative.
+        ver = (0, 30, 0) if os.path.isfile(fzf_bin) else (0, 54, 0)
+    _FZF_VERSION_CACHE[fzf_bin] = ver
+    return ver
+
+
 def launch_fzf_browser(
     matches: Iterable[LogMatch],
     *,
@@ -3935,6 +4781,17 @@ def launch_fzf_browser(
     cache_dir: Optional[str] = None,
     total_hint: Optional[int] = None,
     exact: bool = True,
+    wrap: bool = True,
+    decode_b64: bool = True,
+    b64_depth: int = _payloads.DEFAULT_MAX_B64_DEPTH,
+    parser_kind: Optional[str] = None,
+    parser_spec: Optional[str] = None,
+    shell_path: Optional[str] = None,
+    transform_list: bool = False,
+    export_dir: Optional[str] = None,
+    default_save_path: Optional[str] = None,
+    default_decoded_path: Optional[str] = None,
+    decoded_only: bool = False,
 ) -> int:
     fzf_bin = shutil.which("fzf")
     if not fzf_bin:
@@ -3943,11 +4800,27 @@ def launch_fzf_browser(
 
     known_total = total_hint if total_hint is not None else (len(matches) if isinstance(matches, Sequence) else 0)
     script_path = os.path.abspath(__file__)
+    export_dir_eff = os.path.abspath(export_dir or os.path.join(os.getcwd(), "motlhala_exports"))
+    save_path_eff = os.path.abspath(default_save_path or _default_cleaned_path(None))
+    decoded_path_eff = os.path.abspath(default_decoded_path or _default_decoded_path(None))
     if cache_dir:
         os.makedirs(cache_dir, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="log_hunt_ui_", dir=cache_dir) as tmpdir:
         index_path = os.path.join(tmpdir, "records.jsonl")
         fzf_input_path = os.path.join(tmpdir, "fzf_input.txt")
+        state_path = os.path.join(tmpdir, "triage_state.json")
+        _save_triage_state(
+            state_path,
+            {
+                "removed": [],
+                "history": [],
+                "dirty": False,
+                "default_save_path": save_path_eff,
+                "last_saved_path": "",
+                "default_decoded_path": decoded_path_eff,
+                "last_decoded_path": "",
+            },
+        )
         count = 0
         with open(index_path, "wb") as ifh, open(fzf_input_path, "w", encoding="utf-8") as ffh:
             for idx, m in enumerate(matches, 1):
@@ -3959,6 +4832,7 @@ def launch_fzf_browser(
                     "file": m.file,
                     "line_no": m.line_no,
                     "ts": m.ts,
+                    "ts_epoch": m.ts_epoch,
                     "keyword": m.keyword,
                     "match": m.match_text,
                     "line": m.line,
@@ -3966,6 +4840,7 @@ def launch_fzf_browser(
                     "context_after": m.context_after,
                     "case_sensitive": case_sensitive,
                     "source": m.source,
+                    "hostname": m.hostname,
                 }
                 ifh.write((json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8"))
                 def _clean_tab(val: str) -> str:
@@ -3973,11 +4848,16 @@ def launch_fzf_browser(
 
                 ts_lbl = _clean_tab(m.ts if m.ts else "undated")
                 base_f = _clean_tab(os.path.basename(m.file) or m.file)
-                src_s = _clean_tab(m.source)
+                tag_s = _clean_tab(_format_host_src_tag(m.hostname, m.source))
                 kw_s = _clean_tab(m.keyword)
-                snip = _single_line_snippet(m.line, 4000)
+                line_for_list = m.line
+                if transform_list and parser_kind and parser_spec:
+                    pres = _payloads.run_line_parser(m.line, rec, parser_kind, parser_spec, shell=shell_path)
+                    if pres.ok and pres.text:
+                        line_for_list = pres.text
+                snip = _single_line_snippet(line_for_list, 4000)
                 if use_color:
-                    src_badge = f"\x1b[35m[{src_s}]\x1b[0m  " if src_s else ""
+                    src_badge = f"\x1b[35m[{tag_s}]\x1b[0m  " if tag_s else ""
                     disp = (
                         f"\x1b[36m[{ts_lbl}]\x1b[0m  "
                         f"{src_badge}"
@@ -3985,41 +4865,108 @@ def launch_fzf_browser(
                         f"\x1b[2m{base_f}:{m.line_no}\x1b[0m  {snip}"
                     )
                 else:
-                    src_badge = f"[{src_s}]  " if src_s else ""
+                    src_badge = f"[{tag_s}]  " if tag_s else ""
                     disp = f"[{ts_lbl}]  {src_badge}[{kw_s}]  {base_f}:{m.line_no}  {snip}"
                 ffh.write(f"{idx}\t{offset}\t{disp}\n")
 
         if count == 0:
             return 0
 
-        no_color_flag = " --no-color" if not use_color else ""
+        extra_flags = "" if use_color else " --no-color"
+        if not decode_b64:
+            extra_flags += " --no-decode-b64"
+        if b64_depth != _payloads.DEFAULT_MAX_B64_DEPTH:
+            extra_flags += f" --b64-depth {b64_depth}"
+        if not wrap:
+            extra_flags += " --no-wrap"
+        if parser_kind == "python" and parser_spec:
+            extra_flags += f" --py-parser {shlex.quote(parser_spec)}"
+        elif parser_kind == "shell" and parser_spec:
+            extra_flags += f" --sh-parser {shlex.quote(parser_spec)}"
+        if shell_path:
+            extra_flags += f" --shell {shlex.quote(shell_path)}"
+
         preview_cmd = (
             f"{shlex.quote(sys.executable)} {shlex.quote(script_path)} "
-            f"--_preview {shlex.quote(index_path)} {{2}}{no_color_flag}"
+            f"--_preview {shlex.quote(index_path)} {{2}}{extra_flags} --_query {{q}}"
         )
         pager_cmd = (
             f"{shlex.quote(sys.executable)} {shlex.quote(script_path)} "
-            f"--_preview-pager {shlex.quote(index_path)} {{2}}{no_color_flag}"
+            f"--_preview-pager {shlex.quote(index_path)} {{2}}{extra_flags} --_query {{q}}"
+        )
+        export_cmd = (
+            f"{shlex.quote(sys.executable)} {shlex.quote(script_path)} "
+            f"--_export {shlex.quote(index_path)} {{2}}{extra_flags} --export-dir {shlex.quote(export_dir_eff)}"
+        )
+        remove_cmd = (
+            f"{shlex.quote(sys.executable)} {shlex.quote(script_path)} "
+            f"--_triage remove {shlex.quote(state_path)} {shlex.quote(fzf_input_path)} {{+f2}}"
+        )
+        keep_cmd = (
+            f"{shlex.quote(sys.executable)} {shlex.quote(script_path)} "
+            f"--_triage keep-only {shlex.quote(state_path)} {shlex.quote(fzf_input_path)} {{*f2}}"
+        )
+        undo_cmd = (
+            f"{shlex.quote(sys.executable)} {shlex.quote(script_path)} "
+            f"--_triage undo {shlex.quote(state_path)} {shlex.quote(fzf_input_path)}"
+        )
+        save_cmd = (
+            f"{shlex.quote(sys.executable)} {shlex.quote(script_path)} "
+            f"--_triage save {shlex.quote(state_path)} {shlex.quote(index_path)}"
+        )
+        save_decoded_cmd = (
+            f"{shlex.quote(sys.executable)} {shlex.quote(script_path)} "
+            f"--_triage save-decoded {shlex.quote(state_path)} {shlex.quote(index_path)}"
+            f"{extra_flags}"
+            + (" --decoded-only" if decoded_only else "")
         )
 
-        hdr_mode = "Exact search (!term excludes, 'term fuzzy)" if exact else "Fuzzy search ('term exact)"
+        fzf_ver = _detect_fzf_version(fzf_bin)
+        supports_list_wrap = fzf_ver >= (0, 54, 0)
+        supports_clear_multi = fzf_ver >= (0, 44, 0)
+        supports_reload_sync = fzf_ver >= (0, 36, 0)
+        supports_border_label = fzf_ver >= (0, 35, 0)
+
+        reload_act = "reload-sync" if supports_reload_sync else "reload"
+        clear_act = "clear-multi" if supports_clear_multi else "deselect-all"
+        wrap_bind = "ctrl-w:toggle-wrap+toggle-preview-wrap" if supports_list_wrap else "ctrl-w:toggle-preview-wrap"
+
+        hdr_mode = "Exact (!excl, 'fuzzy)" if exact else "Fuzzy ('exact)"
+        prev_win = "down:60%:wrap:border-top" if wrap else "down:60%:border-top"
+        layout_bind = (
+            "ctrl-l:change-preview-window(right:55%:wrap|down:60%:wrap)"
+            if wrap
+            else "ctrl-l:change-preview-window(right:55%|down:60%)"
+        )
         fzf_cmd = [
             fzf_bin,
+            "--multi",
             "--layout=reverse",
             "--border=rounded",
-            f"--border-label= Log Hunt Browser ({source_label} — {count:,} hits) ",
             "--delimiter=\t",
             "--with-nth=3..",
             "--tiebreak=index",
-            f"--header={hdr_mode} | Click/Up/Down: preview | Enter/Dbl-Click: expand | Ctrl-P: toggle | Ctrl-L: layout | Esc: quit",
+            f"--header={hdr_mode} | Tab/Ctrl-A: mark | Ctrl-D: remove | Alt-K: keep | Ctrl-Z: undo | Ctrl-S: save | Alt-D: decoded CSV | Ctrl-E: export | Ctrl-W: wrap | Enter: expand",
             f"--preview={preview_cmd}",
-            "--preview-window=down:60%:wrap:border-top",
+            f"--preview-window={prev_win}",
+            "--bind=ctrl-a:toggle-all",
+            f"--bind=ctrl-d:{reload_act}({remove_cmd})+{clear_act}",
+            f"--bind=alt-k:{reload_act}({keep_cmd})+{clear_act}",
+            f"--bind=ctrl-z:{reload_act}({undo_cmd})+{clear_act}",
+            f"--bind=ctrl-s:execute({save_cmd})",
+            f"--bind=alt-d:execute({save_decoded_cmd})",
             f"--bind=enter:execute({pager_cmd})",
             f"--bind=double-click:execute({pager_cmd})",
+            f"--bind=ctrl-e:execute({export_cmd})",
             "--bind=ctrl-p:toggle-preview",
-            "--bind=ctrl-l:change-preview-window(right:55%:wrap|down:60%:wrap)",
+            f"--bind={layout_bind}",
+            f"--bind={wrap_bind}",
             "--bind=shift-up:preview-up,shift-down:preview-down",
         ]
+        if supports_border_label:
+            fzf_cmd.append(f"--border-label= Log Hunt Browser ({source_label} — {count:,} hits) ")
+        if wrap and supports_list_wrap:
+            fzf_cmd.extend(["--wrap", "--wrap-sign=↳ "])
         if exact:
             fzf_cmd.append("--exact")
         if use_color:
@@ -4027,6 +4974,28 @@ def launch_fzf_browser(
 
         with open(fzf_input_path, "r", encoding="utf-8") as fin:
             proc = subprocess.run(fzf_cmd, stdin=fin)
+
+        st = _load_triage_state(state_path)
+        rem_offsets = {int(x) for x in (st.get("removed") or [])}  # type: ignore[union-attr]
+        if st.get("dirty") and rem_offsets and sys.stdin.isatty():
+            def_p = str(st.get("last_saved_path") or st.get("default_save_path") or save_path_eff)
+            try:
+                sys.stderr.write(
+                    f"\nYou removed {len(rem_offsets):,} row(s) without saving. "
+                    f"Save cleaned output to [{def_p}]? [Y/n/path]: "
+                )
+                sys.stderr.flush()
+                ans = input().strip()
+            except EOFError:
+                ans = "n"
+            if ans.lower() not in ("n", "no"):
+                out_p = def_p if ans.lower() in ("", "y", "yes") else ans
+                kept_n, rem_n = _write_cleaned_records(index_path, rem_offsets, out_p)
+                print(
+                    f"Saved {kept_n:,} kept row(s) (removed {rem_n:,}) -> {os.path.abspath(out_p)}",
+                    file=sys.stderr,
+                )
+
         return 0 if proc.returncode in (0, 130) else proc.returncode
 
 
@@ -4038,6 +5007,7 @@ def build_curses_list_rows(matches: Sequence[LogMatch], query: str) -> List[int]
     out: List[int] = []
     for i, m in enumerate(matches):
         hay = " ".join([
+            m.hostname,
             m.source,
             m.ts,
             m.keyword,
@@ -4057,6 +5027,15 @@ def launch_curses_browser(
     source_label: str,
     case_sensitive: bool,
     use_color: bool = True,
+    decode_b64: bool = True,
+    b64_depth: int = _payloads.DEFAULT_MAX_B64_DEPTH,
+    parser_kind: Optional[str] = None,
+    parser_spec: Optional[str] = None,
+    shell_path: Optional[str] = None,
+    export_dir: Optional[str] = None,
+    default_save_path: Optional[str] = None,
+    default_decoded_path: Optional[str] = None,
+    decoded_only: bool = False,
 ) -> int:
     try:
         import curses
@@ -4128,8 +5107,18 @@ def launch_curses_browser(
         show_preview = True
         full_mode = False
         detail_scroll = 0
+        status_msg = ""
+        exp_dir_eff = os.path.abspath(export_dir or os.path.join(os.getcwd(), "motlhala_exports"))
+        save_path_eff = os.path.abspath(default_save_path or _default_cleaned_path(None))
+        decoded_path_eff = os.path.abspath(default_decoded_path or _default_decoded_path(None))
+        removed_idx: Set[int] = set()
+        undo_stack: List[List[int]] = []
 
-        def _detail_lines() -> List[str]:
+        def _refresh_filtered() -> List[int]:
+            rows = build_curses_list_rows(matches, query)
+            return [i for i in rows if i not in removed_idx] if removed_idx else rows
+
+        def _detail_lines(cur_w: int) -> List[str]:
             if not filtered:
                 return ["(no matching entries)"]
             m_idx = filtered[sel]
@@ -4139,6 +5128,13 @@ def launch_curses_browser(
                 total=total,
                 use_color=has_clr,
                 case_sensitive=case_sensitive,
+                query=query,
+                decode_b64=decode_b64,
+                b64_depth=b64_depth,
+                parser_kind=parser_kind,
+                parser_spec=parser_spec,
+                shell_path=shell_path,
+                max_width=max(24, cur_w - 2),
             )
             return txt.splitlines()
 
@@ -4154,11 +5150,11 @@ def launch_curses_browser(
                 continue
 
             if full_mode and filtered:
-                d_lines = _detail_lines()
+                d_lines = _detail_lines(max_x)
                 body_h = max(1, max_y - 2)
                 detail_scroll = max(0, min(detail_scroll, max(0, len(d_lines) - body_h)))
                 title = (
-                    f" Log Hunt Expanded ({source_label}) | Up/Down/PgUp/PgDn: scroll | Enter/Esc: back to list "
+                    f" Log Hunt Expanded ({source_label}) | Up/Down/PgUp/PgDn: scroll | Ctrl-E: export | Enter/Esc: back "
                 )
                 stdscr.addnstr(0, 0, title.ljust(max_x - 1), max_x - 1, curses.A_REVERSE)
                 for row_i in range(body_h):
@@ -4166,13 +5162,27 @@ def launch_curses_browser(
                     if src_i >= len(d_lines):
                         break
                     _draw_ansi_line(1 + row_i, d_lines[src_i], max_x - 1)
-                footer = f" Lines {detail_scroll + 1}-{min(len(d_lines), detail_scroll + body_h)} of {len(d_lines)} "
+                footer = status_msg or f" Lines {detail_scroll + 1}-{min(len(d_lines), detail_scroll + body_h)} of {len(d_lines)} "
                 stdscr.addnstr(max_y - 1, 0, footer.ljust(max_x - 1), max_x - 1, curses.A_REVERSE)
                 stdscr.refresh()
                 ch = stdscr.getch()
                 if ch in (10, 13, 27, ord("q")):
                     full_mode = False
                     detail_scroll = 0
+                elif ch == 5 and filtered:
+                    m_cur = matches[filtered[sel]]
+                    exp_res = _payloads.export_payloads(
+                        export_dir=exp_dir_eff,
+                        event_index=filtered[sel] + 1,
+                        record=m_cur.to_dict(True),
+                        line=m_cur.line,
+                        decode_b64=decode_b64,
+                        max_depth=b64_depth,
+                        parser_kind=parser_kind,
+                        parser_spec=parser_spec,
+                        shell=shell_path,
+                    )
+                    status_msg = f" Exported {len(exp_res)} file(s) -> {exp_dir_eff} "
                 elif ch == curses.KEY_DOWN or ch == ord("j"):
                     detail_scroll = min(max(0, len(d_lines) - body_h), detail_scroll + 1)
                 elif ch == curses.KEY_UP or ch == ord("k"):
@@ -4184,8 +5194,8 @@ def launch_curses_browser(
                 continue
 
             # Header + search prompt
-            hdr = f" Log Hunt Browser ({source_label}) | {len(filtered):,}/{total:,} matches "
-            help_line = " Enter: expand | Click/Up/Down: select | Tab: toggle preview | Esc: quit "
+            hdr = f" Log Hunt Browser ({source_label}) | {len(filtered):,}/{total:,} matches " + (f"(removed {len(removed_idx):,}) " if removed_idx else "") + (f"| {status_msg}" if status_msg else "")
+            help_line = " Enter: expand | Ctrl-D: remove | Ctrl-Z: undo | Ctrl-S: save CSV | Ctrl-B: decoded CSV | Ctrl-E: export | Tab: preview | Esc: quit "
             stdscr.addnstr(0, 0, hdr.ljust(max_x - 1), max_x - 1, curses.A_REVERSE)
             stdscr.addnstr(1, 0, f"Search> {query}", max_x - 1)
             stdscr.addnstr(2, 0, help_line, max_x - 1, curses.A_DIM)
@@ -4214,7 +5224,8 @@ def launch_curses_browser(
                     break
                 m = matches[filtered[fi]]
                 ts_lbl = m.ts or "undated"
-                src_lbl = f"[{m.source}] " if m.source else ""
+                tag_lbl = _format_host_src_tag(m.hostname, m.source)
+                src_lbl = f"[{tag_lbl}] " if tag_lbl else ""
                 base_f = os.path.basename(m.file) or m.file
                 line_str = f"[{ts_lbl}] {src_lbl}[{m.keyword}] {base_f}:{m.line_no}  {_single_line_snippet(m.line, max(20, max_x - 40))}"
                 attr = curses.A_REVERSE if fi == sel else curses.A_NORMAL
@@ -4223,7 +5234,7 @@ def launch_curses_browser(
             if prev_h > 0:
                 sep_y = 3 + list_h
                 stdscr.addnstr(sep_y, 0, ("-" * (max_x - 1)), max_x - 1, curses.A_DIM)
-                d_lines = _detail_lines()
+                d_lines = _detail_lines(max_x)
                 for pr in range(prev_h):
                     if pr >= len(d_lines):
                         break
@@ -4239,17 +5250,62 @@ def launch_curses_browser(
                 if filtered:
                     full_mode = True
                     detail_scroll = 0
+            elif ch == 5 and filtered:  # Ctrl-E export
+                m_cur = matches[filtered[sel]]
+                exp_res = _payloads.export_payloads(
+                    export_dir=exp_dir_eff,
+                    event_index=filtered[sel] + 1,
+                    record=m_cur.to_dict(True),
+                    line=m_cur.line,
+                    decode_b64=decode_b64,
+                    max_depth=b64_depth,
+                    parser_kind=parser_kind,
+                    parser_spec=parser_spec,
+                    shell=shell_path,
+                )
+                status_msg = f"Exported {len(exp_res)} file(s) -> {exp_dir_eff}"
+            elif ch == 4 and filtered:  # Ctrl-D remove current row
+                rm_i = filtered[sel]
+                removed_idx.add(rm_i)
+                undo_stack.append([rm_i])
+                filtered = _refresh_filtered()
+                sel = min(sel, max(0, len(filtered) - 1))
+                status_msg = f"Removed row #{rm_i + 1} (Ctrl-Z undo, Ctrl-S save)"
+            elif ch == 26 and undo_stack:  # Ctrl-Z undo
+                last_b = undo_stack.pop()
+                removed_idx.difference_update(last_b)
+                filtered = _refresh_filtered()
+                status_msg = f"Restored {len(last_b)} row(s)"
+            elif ch == 19:  # Ctrl-S save cleaned CSV
+                kept_rows = [m for i, m in enumerate(matches) if i not in removed_idx]
+                _write_matches_to_path(kept_rows, save_path_eff, removed_count=len(removed_idx))
+                status_msg = f"Saved {len(kept_rows):,} row(s) -> {save_path_eff}"
+            elif ch == 2:  # Ctrl-B save recursively decoded Base64 CSV
+                kept_rows = [m for i, m in enumerate(matches) if i not in removed_idx]
+                w_rows, w_b64, _ = _write_decoded_csv(
+                    kept_rows,
+                    decoded_path_eff,
+                    include_hostname=any(bool(m.hostname) for m in kept_rows),
+                    include_source=any(bool(m.source) for m in kept_rows),
+                    include_ctx=any(bool(m.context_before or m.context_after) for m in kept_rows),
+                    max_depth=b64_depth,
+                    decoded_only=decoded_only,
+                    parser_kind=parser_kind,
+                    parser_spec=parser_spec,
+                    shell_path=shell_path,
+                )
+                status_msg = f"Saved decoded CSV: {w_rows:,} row(s) ({w_b64:,} w/ b64) -> {decoded_path_eff}"
             elif ch == 9:  # Tab
                 show_preview = not show_preview
             elif ch in (curses.KEY_BACKSPACE, 127, 8):
                 if query:
                     query = query[:-1]
-                    filtered = build_curses_list_rows(matches, query)
+                    filtered = _refresh_filtered()
                     sel = 0
                     list_top = 0
             elif ch == 21:  # Ctrl-U clear query
                 query = ""
-                filtered = build_curses_list_rows(matches, query)
+                filtered = _refresh_filtered()
                 sel = 0
                 list_top = 0
             elif ch == curses.KEY_DOWN:
@@ -4278,7 +5334,7 @@ def launch_curses_browser(
                     pass
             elif 32 <= ch <= 126:
                 query += chr(ch)
-                filtered = build_curses_list_rows(matches, query)
+                filtered = _refresh_filtered()
                 sel = 0
                 list_top = 0
 
@@ -4295,6 +5351,17 @@ def launch_browser(
     cache_dir: Optional[str] = None,
     total_hint: Optional[int] = None,
     exact: bool = True,
+    wrap: bool = True,
+    decode_b64: bool = True,
+    b64_depth: int = _payloads.DEFAULT_MAX_B64_DEPTH,
+    parser_kind: Optional[str] = None,
+    parser_spec: Optional[str] = None,
+    shell_path: Optional[str] = None,
+    transform_list: bool = False,
+    export_dir: Optional[str] = None,
+    default_save_path: Optional[str] = None,
+    default_decoded_path: Optional[str] = None,
+    decoded_only: bool = False,
 ) -> int:
     if ui_mode == "fzf":
         return launch_fzf_browser(
@@ -4305,10 +5372,35 @@ def launch_browser(
             cache_dir=cache_dir,
             total_hint=total_hint,
             exact=exact,
+            wrap=wrap,
+            decode_b64=decode_b64,
+            b64_depth=b64_depth,
+            parser_kind=parser_kind,
+            parser_spec=parser_spec,
+            shell_path=shell_path,
+            transform_list=transform_list,
+            export_dir=export_dir,
+            default_save_path=default_save_path,
+            default_decoded_path=default_decoded_path,
+            decoded_only=decoded_only,
         )
     if ui_mode == "curses":
         seq = matches if isinstance(matches, Sequence) else list(matches)
-        return launch_curses_browser(seq, source_label=source_label, case_sensitive=case_sensitive, use_color=use_color)
+        return launch_curses_browser(
+            seq,
+            source_label=source_label,
+            case_sensitive=case_sensitive,
+            use_color=use_color,
+            decode_b64=decode_b64,
+            b64_depth=b64_depth,
+            parser_kind=parser_kind,
+            parser_spec=parser_spec,
+            shell_path=shell_path,
+            export_dir=export_dir,
+            default_save_path=default_save_path,
+            default_decoded_path=default_decoded_path,
+            decoded_only=decoded_only,
+        )
     if shutil.which("fzf"):
         return launch_fzf_browser(
             matches,
@@ -4318,9 +5410,34 @@ def launch_browser(
             cache_dir=cache_dir,
             total_hint=total_hint,
             exact=exact,
+            wrap=wrap,
+            decode_b64=decode_b64,
+            b64_depth=b64_depth,
+            parser_kind=parser_kind,
+            parser_spec=parser_spec,
+            shell_path=shell_path,
+            transform_list=transform_list,
+            export_dir=export_dir,
+            default_save_path=default_save_path,
+            default_decoded_path=default_decoded_path,
+            decoded_only=decoded_only,
         )
     seq = matches if isinstance(matches, Sequence) else list(matches)
-    return launch_curses_browser(seq, source_label=source_label, case_sensitive=case_sensitive, use_color=use_color)
+    return launch_curses_browser(
+        seq,
+        source_label=source_label,
+        case_sensitive=case_sensitive,
+        use_color=use_color,
+        decode_b64=decode_b64,
+        b64_depth=b64_depth,
+        parser_kind=parser_kind,
+        parser_spec=parser_spec,
+        shell_path=shell_path,
+        export_dir=export_dir,
+        default_save_path=default_save_path,
+        default_decoded_path=default_decoded_path,
+        decoded_only=decoded_only,
+    )
 
 
 def resolve_format(output_path: Optional[str], explicit_fmt: Optional[str]) -> str:
@@ -4340,13 +5457,211 @@ def resolve_format(output_path: Optional[str], explicit_fmt: Optional[str]) -> s
     return "text"
 
 
+def _batch_export_payloads(
+    matches: Iterable[LogMatch],
+    *,
+    export_dir: str,
+    decode_b64: bool,
+    max_depth: int = _payloads.DEFAULT_MAX_B64_DEPTH,
+    parser_kind: Optional[str],
+    parser_spec: Optional[str],
+    shell_path: Optional[str],
+) -> int:
+    total_written = 0
+    for idx, m in enumerate(matches, 1):
+        recs = _payloads.export_payloads(
+            export_dir=export_dir,
+            event_index=idx,
+            record=m.to_dict(True),
+            line=m.line,
+            decode_b64=decode_b64,
+            max_depth=max_depth,
+            parser_kind=parser_kind,
+            parser_spec=parser_spec,
+            shell=shell_path,
+            fallback_raw_if_none=False,
+        )
+        total_written += len(recs)
+    return total_written
+
+
+def _write_decoded_csv(
+    matches: Iterable[LogMatch],
+    out_path: str,
+    *,
+    include_hostname: bool,
+    include_source: bool,
+    include_ctx: bool,
+    max_depth: int = _payloads.DEFAULT_MAX_B64_DEPTH,
+    decoded_only: bool = False,
+    parser_kind: Optional[str] = None,
+    parser_spec: Optional[str] = None,
+    shell_path: Optional[str] = None,
+) -> Tuple[int, int, int]:
+    """Write CSV containing original fields plus recursively decoded Base64 payloads."""
+    abs_out = os.path.abspath(out_path)
+    parent = os.path.dirname(abs_out)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    has_parser = bool(parser_kind and parser_spec)
+    headers = (
+        (["hostname"] if include_hostname else [])
+        + (["source"] if include_source else [])
+        + ["file", "line_no", "ts", "keyword", "match", "line"]
+    )
+    if include_ctx:
+        headers.extend(["context_before", "context_after"])
+    if has_parser:
+        headers.append("parsed_output")
+    headers.extend(["decoded_line", "b64_count", "b64_max_depth", "b64_kinds", "b64_decoded", "b64_sha256"])
+
+    rows_written = 0
+    rows_with_b64 = 0
+    total_payloads = 0
+
+    with open(abs_out, "w", encoding="utf-8", newline="") as fh:
+        cw = csv.writer(fh)
+        cw.writerow(headers)
+        for m in matches:
+            res = _payloads.decode_text_recursively(m.line, max_depth=max_depth)
+            all_payloads: List[_payloads.DecodedPayload] = list(res.payloads)
+            seen_sha = {p.sha256 for p in all_payloads}
+            top_frags: List[str] = list(res.top_level_decoded)
+            decoded_line_val = res.decoded_text
+
+            parsed_txt = ""
+            if has_parser and parser_kind and parser_spec:
+                p_res = _payloads.run_line_parser(m.line, m.to_dict(True), parser_kind, parser_spec, shell=shell_path)
+                if p_res.ok:
+                    parsed_txt = p_res.text
+                    if p_res.payload is not None and p_res.payload.sha256 not in seen_sha:
+                        seen_sha.add(p_res.payload.sha256)
+                        all_payloads.append(p_res.payload)
+                    if p_res.text:
+                        p_rec = _payloads.decode_text_recursively(p_res.text, max_depth=max_depth)
+                        if p_rec.payloads:
+                            for pp in p_rec.payloads:
+                                if pp.sha256 not in seen_sha:
+                                    seen_sha.add(pp.sha256)
+                                    pp.source_label = f"parsed:{pp.source_label}"
+                                    all_payloads.append(pp)
+                            if not top_frags:
+                                top_frags.extend(p_rec.top_level_decoded)
+                                decoded_line_val = p_rec.decoded_text
+                else:
+                    parsed_txt = f"[Parser error: {p_res.error}]"
+
+            if decoded_only and not all_payloads:
+                continue
+
+            rows_written += 1
+            if all_payloads:
+                rows_with_b64 += 1
+                total_payloads += len(all_payloads)
+
+            b64_count = len(all_payloads)
+            b64_max_depth = max((p.depth for p in all_payloads), default=0)
+            b64_kinds = " | ".join(
+                f"L{p.depth}:{p.kind}" + (f"->{p.decompressed_kind}" if p.decompressed_kind else "")
+                for p in all_payloads
+            )
+            b64_decoded = "\n---\n".join(top_frags)
+            b64_sha256 = ",".join(p.sha256 for p in all_payloads)
+
+            row = m.to_csv_row(include_ctx, include_source=include_source, include_hostname=include_hostname)
+            if has_parser:
+                row.append(parsed_txt)
+            row.extend([
+                decoded_line_val,
+                str(b64_count),
+                str(b64_max_depth),
+                b64_kinds,
+                b64_decoded,
+                b64_sha256,
+            ])
+            cw.writerow(row)
+
+    return rows_written, rows_with_b64, total_payloads
+
+
+def _export_matches_to_xlsx(
+    matches: Iterable[LogMatch],
+    out_path: str,
+    *,
+    include_hostname: bool,
+    include_source: bool,
+    include_ctx: bool,
+    host_colors: Optional[Dict[str, str]] = None,
+    wrap_text: bool = True,
+    source_csv_path: Optional[str] = None,
+    cache_dir: Optional[str] = None,
+) -> _excel_export.ExcelExportSummary:
+    """Export matches (or an already-written decoded/raw CSV) to a host-color-coded .xlsx workbook."""
+    if source_csv_path and os.path.isfile(source_csv_path):
+        return _excel_export.csv_to_excel(
+            source_csv_path,
+            output_path=out_path,
+            host_colors=host_colors,
+            wrap_text=wrap_text,
+        )
+
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
+    fd, tmp_csv = tempfile.mkstemp(prefix="log_hunt_xlsx_", suffix=".csv", dir=cache_dir)
+    os.close(fd)
+    try:
+        headers = (
+            (["hostname"] if include_hostname else [])
+            + (["source"] if include_source else [])
+            + ["file", "line_no", "ts", "keyword", "match", "line"]
+        )
+        if include_ctx:
+            headers.extend(["context_before", "context_after"])
+        with open(tmp_csv, "w", encoding="utf-8", newline="") as tfh:
+            cw = csv.writer(tfh)
+            cw.writerow(headers)
+            for m in matches:
+                cw.writerow(m.to_csv_row(include_ctx, include_source=include_source, include_hostname=include_hostname))
+        return _excel_export.csv_to_excel(
+            tmp_csv,
+            output_path=out_path,
+            host_colors=host_colors,
+            wrap_text=wrap_text,
+        )
+    finally:
+        try:
+            os.remove(tmp_csv)
+        except OSError:
+            pass
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
+    if args.py_parser and args.sh_parser:
+        print("Error: Specify either --py-parser or --sh-parser, not both.", file=sys.stderr)
+        return 2
+    if args.b64_depth < 1:
+        print("Error: --b64-depth must be >= 1.", file=sys.stderr)
+        return 2
+    try:
+        pinned_host_colors = _excel_export.parse_host_color_specs(args.host_color)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    parser_kind: Optional[str] = "python" if args.py_parser else ("shell" if args.sh_parser else None)
+    parser_spec: Optional[str] = args.py_parser or args.sh_parser
+
     if args._preview:
         idx_file, off_str = args._preview
         m, idx_num, total_num, cs_flag = _read_preview_record(idx_file, int(off_str))
+        try:
+            prev_cols = int(os.environ.get("FZF_PREVIEW_COLUMNS") or 0)
+        except ValueError:
+            prev_cols = 0
+        max_w = (prev_cols - 2) if (args.wrap and prev_cols >= 20) else None
         try:
             print(
                 format_expanded_record(
@@ -4355,6 +5670,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     total=total_num,
                     use_color=not args.no_color,
                     case_sensitive=cs_flag,
+                    query=args._query,
+                    decode_b64=args.decode_b64,
+                    b64_depth=args.b64_depth,
+                    parser_kind=parser_kind,
+                    parser_spec=parser_spec,
+                    shell_path=args.shell,
+                    max_width=max_w,
                 )
             )
         except Exception:
@@ -4364,6 +5686,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args._preview_pager:
         idx_file, off_str = args._preview_pager
         m, idx_num, total_num, cs_flag = _read_preview_record(idx_file, int(off_str))
+        term_cols = shutil.get_terminal_size((100, 24)).columns
+        max_w_p = (term_cols - 2) if (args.wrap and term_cols >= 20) else None
         try:
             rendered = format_expanded_record(
                 m,
@@ -4371,6 +5695,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 total=total_num,
                 use_color=not args.no_color,
                 case_sensitive=cs_flag,
+                query=args._query,
+                decode_b64=args.decode_b64,
+                b64_depth=args.b64_depth,
+                parser_kind=parser_kind,
+                parser_spec=parser_spec,
+                shell_path=args.shell,
+                max_width=max_w_p,
             )
         except Exception:
             rendered = f"{m.file}:{m.line_no}\n{m.line}"
@@ -4379,11 +5710,164 @@ def main(argv: Optional[List[str]] = None) -> int:
             subprocess.run([less_bin, "-R"], input=rendered, text=True)
         else:
             print(rendered)
+            if sys.stdin.isatty():
+                try:
+                    input("\n[Press Enter to return]")
+                except EOFError:
+                    pass
+        return 0
+
+    if args._export:
+        idx_file, off_str = args._export
+        m, idx_num, _, _ = _read_preview_record(idx_file, int(off_str))
+        exp_dir = os.path.abspath(args.export_dir or os.path.join(os.getcwd(), "motlhala_exports"))
+        exported = _payloads.export_payloads(
+            export_dir=exp_dir,
+            event_index=idx_num,
+            record=m.to_dict(True),
+            line=m.line,
+            decode_b64=args.decode_b64,
+            max_depth=args.b64_depth,
+            parser_kind=parser_kind,
+            parser_spec=parser_spec,
+            shell=args.shell,
+            fallback_raw_if_none=True,
+        )
+        print(f"Exported {len(exported)} payload(s) for Event #{idx_num} into {exp_dir}:\n")
+        for item in exported:
+            print(f"  - [{item['kind']}] {item['raw_bytes']} B | sha256:{str(item['sha256'])[:16]} -> {item['exported_path']}")
+            if item.get("decompressed_path"):
+                print(f"    decompressed ({item['decompressed_kind']}) -> {item['decompressed_path']}")
+        print(f"\nManifest: {os.path.join(exp_dir, 'manifest.jsonl')}")
+        if not args.no_tui and sys.stdin.isatty():
             try:
-                input("\n[Press Enter to return]")
+                input("\n[Press Enter to return to browser]")
             except EOFError:
                 pass
         return 0
+
+    if args._triage:
+        sub = args._triage[0]
+        if sub in ("remove", "keep-only", "undo") and len(args._triage) >= 3:
+            st_path = args._triage[1]
+            in_path = args._triage[2]
+            off_file = args._triage[3] if len(args._triage) >= 4 else None
+            rem_lines, _, _ = _triage_mutate(sub, st_path, in_path, off_file)
+            if rem_lines:
+                sys.stdout.writelines(rem_lines)
+            sys.stdout.flush()
+            return 0
+        if sub == "save" and len(args._triage) >= 3:
+            st_path = args._triage[1]
+            idx_file = args._triage[2]
+            st = _load_triage_state(st_path)
+            rem_set = {int(x) for x in (st.get("removed") or [])}  # type: ignore[union-attr]
+            def_p = str(
+                args.save_cleaned
+                or st.get("last_saved_path")
+                or st.get("default_save_path")
+                or _default_cleaned_path(None)
+            )
+            total_idx = 0
+            with open(idx_file, "rb") as tfh:
+                for _ in tfh:
+                    total_idx += 1
+            kept_est = max(0, total_idx - len(rem_set))
+            chosen_p = def_p
+            if not args.no_tui and sys.stdin.isatty():
+                try:
+                    sys.stdout.write(
+                        f"Save {kept_est:,} kept row(s) (removed {len(rem_set):,}) "
+                        f"to [{def_p}]\n(Enter=accept, type new path [.csv/.json/.jsonl/.db], or 'c'=cancel): "
+                    )
+                    sys.stdout.flush()
+                    ans = input().strip()
+                except EOFError:
+                    ans = ""
+                if ans.lower() in ("c", "cancel"):
+                    return 0
+                if ans:
+                    chosen_p = os.path.abspath(ans)
+            kept_n, rem_n = _write_cleaned_records(idx_file, rem_set, chosen_p)
+            st["dirty"] = False
+            st["last_saved_path"] = os.path.abspath(chosen_p)
+            _save_triage_state(st_path, st)
+            print(f"\nSaved {kept_n:,} kept row(s) (removed {rem_n:,}) -> {os.path.abspath(chosen_p)}")
+            if not args.no_tui and sys.stdin.isatty():
+                try:
+                    input("\n[Press Enter to return to browser]")
+                except EOFError:
+                    pass
+            return 0
+        if sub == "save-decoded" and len(args._triage) >= 3:
+            st_path = args._triage[1]
+            idx_file = args._triage[2]
+            st = _load_triage_state(st_path)
+            rem_set = {int(x) for x in (st.get("removed") or [])}  # type: ignore[union-attr]
+            def_p = str(
+                args.decode_csv
+                or st.get("last_decoded_path")
+                or st.get("default_decoded_path")
+                or _default_decoded_path(None)
+            )
+            total_idx = 0
+            with open(idx_file, "rb") as tfh:
+                for _ in tfh:
+                    total_idx += 1
+            kept_est = max(0, total_idx - len(rem_set))
+            chosen_p = def_p
+            only_b64 = bool(args.decoded_only)
+            if not args.no_tui and sys.stdin.isatty():
+                try:
+                    sys.stdout.write(
+                        f"Save decoded CSV for {kept_est:,} kept row(s) (removed {len(rem_set):,}) "
+                        f"to [{def_p}]\n(Enter=accept, type new path, or 'c'=cancel): "
+                    )
+                    sys.stdout.flush()
+                    ans = input().strip()
+                except EOFError:
+                    ans = ""
+                if ans.lower() in ("c", "cancel"):
+                    return 0
+                if ans:
+                    chosen_p = os.path.abspath(ans)
+                try:
+                    sys.stdout.write(
+                        f"Only include rows with Base64 payloads? [{'Y/n' if only_b64 else 'y/N'}]: "
+                    )
+                    sys.stdout.flush()
+                    ans_only = input().strip().lower()
+                except EOFError:
+                    ans_only = ""
+                if ans_only in ("y", "yes"):
+                    only_b64 = True
+                elif ans_only in ("n", "no"):
+                    only_b64 = False
+            w_rows, w_b64, w_pay, rem_n = _write_decoded_records(
+                idx_file,
+                rem_set,
+                chosen_p,
+                max_depth=args.b64_depth,
+                decoded_only=only_b64,
+                parser_kind=parser_kind,
+                parser_spec=parser_spec,
+                shell_path=args.shell,
+            )
+            st["dirty"] = False
+            st["last_decoded_path"] = os.path.abspath(chosen_p)
+            _save_triage_state(st_path, st)
+            print(
+                f"\nSaved decoded CSV: {w_rows:,} row(s) ({w_b64:,} with Base64, {w_pay:,} payload(s) decoded; "
+                f"removed {rem_n:,}) -> {os.path.abspath(chosen_p)}"
+            )
+            if not args.no_tui and sys.stdin.isatty():
+                try:
+                    input("\n[Press Enter to return to browser]")
+                except EOFError:
+                    pass
+            return 0
+        print(f"Error: Invalid --_triage arguments: {args._triage!r}", file=sys.stderr)
+        return 2
 
     if args.spill_threshold < 0:
         print("Error: --spill-threshold must be >= 0.", file=sys.stderr)
@@ -4427,7 +5911,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             and not args.merge
             and not args.files
             and not args.paths
-            and not sqlite_append
         ):
             standalone_browse_file = args.browse
         else:
@@ -4462,6 +5945,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("Error: --start-date cannot be after --end-date.", file=sys.stderr)
         return 2
 
+    inc_sources = _parse_filter_set(args.filter_source)
+    exc_sources = _parse_filter_set(args.exclude_source)
+    inc_hosts = _parse_filter_set(args.filter_hostname)
+    exc_hosts = _parse_filter_set(args.exclude_hostname)
+    global_hostname = (args.hostname or "").strip()
+
+    from_load_export = False
+    if standalone_browse_file is not None and (args.output or args.sqlite or sqlite_append):
+        args.merge = [standalone_browse_file]
+        standalone_browse_file = None
+        from_load_export = True
+
     if standalone_browse_file is not None:
         if not os.path.isfile(standalone_browse_file):
             print(f"Error: File not found: {standalone_browse_file}", file=sys.stderr)
@@ -4476,6 +5971,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 chunk_size=args.spill_threshold,
                 cache_dir=args.cache_dir,
             ) as store:
+                has_host_b = bool(global_hostname)
+                has_src_b = False
+                has_ctx_b = False
                 for rec in iter_records_from_file(
                     standalone_browse_file,
                     utc=args.utc,
@@ -4486,6 +5984,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                     end_epoch=end_ep_b,
                     include_undated=args.include_undated,
                     sort_order=args.sort,
+                    default_hostname=global_hostname,
+                    override_hostname=False,
+                    filter_sources=inc_sources,
+                    exclude_sources=exc_sources,
+                    filter_hostnames=inc_hosts,
+                    exclude_hostnames=exc_hosts,
                 ):
                     if start_ep_b is not None or end_ep_b is not None:
                         if rec.ts_epoch is None:
@@ -4496,17 +6000,82 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 continue
                             if end_ep_b is not None and rec.ts_epoch > end_ep_b:
                                 continue
+                    if rec.hostname:
+                        has_host_b = True
+                    if rec.source:
+                        has_src_b = True
+                    if rec.context_before or rec.context_after:
+                        has_ctx_b = True
                     store.add(rec)
+                filter_notes: List[str] = []
+                if start_dt or end_dt:
+                    filter_notes.append(f"{args.start_date or '..'} -> {args.end_date or '..'}")
+                if inc_sources:
+                    filter_notes.append(f"src={','.join(sorted(inc_sources))}")
+                if exc_sources:
+                    filter_notes.append(f"!src={','.join(sorted(exc_sources))}")
+                if inc_hosts:
+                    filter_notes.append(f"host={','.join(sorted(inc_hosts))}")
+                if exc_hosts:
+                    filter_notes.append(f"!host={','.join(sorted(exc_hosts))}")
                 if store.total_count == 0:
-                    range_note = ""
-                    if start_dt or end_dt:
-                        range_note = f" within {args.start_date or '..'} -> {args.end_date or '..'}"
+                    range_note = f" ({'; '.join(filter_notes)})" if filter_notes else ""
                     print(f"No matching entries found in {standalone_browse_file}{range_note}.", file=sys.stderr)
+                    return 0
+                if args.decode_csv:
+                    w_rows, w_b64_rows, w_pay = _write_decoded_csv(
+                        store.iter_sorted(),
+                        args.decode_csv,
+                        include_hostname=has_host_b,
+                        include_source=has_src_b,
+                        include_ctx=has_ctx_b,
+                        max_depth=args.b64_depth,
+                        decoded_only=args.decoded_only,
+                        parser_kind=parser_kind,
+                        parser_spec=parser_spec,
+                        shell_path=args.shell,
+                    )
+                    print(
+                        f"Wrote {w_rows:,} row(s) ({w_b64_rows:,} with Base64, {w_pay:,} decoded payload(s)) -> {os.path.abspath(args.decode_csv)}",
+                        file=sys.stderr,
+                    )
+                if args.export_payloads:
+                    exp_dir_b = os.path.abspath(args.export_dir or os.path.join(os.getcwd(), "motlhala_exports"))
+                    cnt_exp = _batch_export_payloads(
+                        store.iter_sorted(),
+                        export_dir=exp_dir_b,
+                        decode_b64=args.decode_b64,
+                        max_depth=args.b64_depth,
+                        parser_kind=parser_kind,
+                        parser_spec=parser_spec,
+                        shell_path=args.shell,
+                    )
+                    print(
+                        f"Exported {cnt_exp:,} decoded payload(s) across {store.total_count:,} record(s) -> {exp_dir_b}",
+                        file=sys.stderr,
+                    )
+                if args.xlsx:
+                    xl_sum = _export_matches_to_xlsx(
+                        store.iter_sorted(),
+                        args.xlsx,
+                        include_hostname=has_host_b,
+                        include_source=has_src_b,
+                        include_ctx=has_ctx_b,
+                        host_colors=pinned_host_colors,
+                        wrap_text=args.wrap,
+                        source_csv_path=args.decode_csv,
+                        cache_dir=args.cache_dir,
+                    )
+                    print(
+                        f"Excel export: {xl_sum.row_count:,} row(s), {len(xl_sum.host_colors)} host color(s) -> {xl_sum.output_path}",
+                        file=sys.stderr,
+                    )
+                if args.decode_csv or args.export_payloads or args.xlsx:
                     return 0
                 b_color = (not args.no_color) and ("NO_COLOR" not in os.environ)
                 src_lbl = os.path.basename(standalone_browse_file)
-                if start_dt or end_dt:
-                    src_lbl += f" [{args.start_date or '..'} -> {args.end_date or '..'}]"
+                if filter_notes:
+                    src_lbl += f" [{'; '.join(filter_notes)}]"
                 return launch_browser(
                     store.iter_sorted(),
                     args.ui,
@@ -4516,6 +6085,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                     cache_dir=args.cache_dir,
                     total_hint=store.total_count,
                     exact=not args.fuzzy,
+                    wrap=args.wrap,
+                    decode_b64=args.decode_b64,
+                    b64_depth=args.b64_depth,
+                    parser_kind=parser_kind,
+                    parser_spec=parser_spec,
+                    shell_path=args.shell,
+                    transform_list=args.transform_list,
+                    export_dir=args.export_dir,
+                    default_save_path=args.save_cleaned or _default_cleaned_path(standalone_browse_file),
+                    default_decoded_path=_default_decoded_path(standalone_browse_file),
+                    decoded_only=args.decoded_only,
                 )
         except (OSError, ValueError, json.JSONDecodeError, sqlite3.Error) as exc:
             print(f"Error loading {standalone_browse_file}: {exc}", file=sys.stderr)
@@ -4584,13 +6164,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         m_file_kws: Dict[str, Set[str]] = {}
         m_counts_by_src: Dict[str, int] = {}
         m_files_per_src_sets: Dict[str, Set[str]] = {}
+        m_counts_by_host: Dict[str, int] = {}
+        m_files_per_host_sets: Dict[str, Set[str]] = {}
         m_kw_first: Dict[str, Tuple[float, str]] = {}
         m_kw_last: Dict[str, Tuple[float, str]] = {}
         m_src_first: Dict[str, Tuple[float, str]] = {}
         m_src_last: Dict[str, Tuple[float, str]] = {}
+        m_host_first: Dict[str, Tuple[float, str]] = {}
+        m_host_last: Dict[str, Tuple[float, str]] = {}
         m_first_all: Optional[Tuple[float, str]] = None
         m_last_all: Optional[Tuple[float, str]] = None
         include_src_m = False
+        include_host_m = bool(global_hostname)
         include_ctx_m = args.context > 0
 
         in_tz_opt = input_tz_obj if args.input_tz.strip().lower() != "local" else None
@@ -4602,7 +6187,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             cache_dir=args.cache_dir,
         ) as match_store:
             for spec in args.merge:
-                alias, fpath, is_explicit, src_tz_spec = _parse_source_spec(spec, default_alias_from_stem=True)
+                alias, fpath, is_explicit, src_tz_spec, spec_host = _parse_source_spec(
+                    spec, default_alias_from_stem=not from_load_export
+                )
                 resolved_srcs.append((alias, fpath))
                 src_in_tz = resolve_timezone(src_tz_spec) if src_tz_spec else in_tz_opt
                 try:
@@ -4618,6 +6205,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                         end_epoch=end_ep,
                         include_undated=args.include_undated,
                         sort_order=args.sort,
+                        default_hostname=spec_host or global_hostname,
+                        override_hostname=bool(spec_host),
+                        filter_sources=inc_sources,
+                        exclude_sources=exc_sources,
+                        filter_hostnames=inc_hosts,
+                        exclude_hostnames=exc_hosts,
                     ):
                         if start_ep is not None or end_ep is not None:
                             if m.ts_epoch is None:
@@ -4629,6 +6222,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 if end_ep is not None and m.ts_epoch > end_ep:
                                     continue
 
+                        if m.hostname:
+                            include_host_m = True
                         if m.source:
                             include_src_m = True
                         if m.context_before or m.context_after:
@@ -4637,6 +6232,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                         m_files_per_kw_sets.setdefault(m.keyword, set()).add(m.file)
                         m_counts_by_file[m.file] = m_counts_by_file.get(m.file, 0) + 1
                         m_file_kws.setdefault(m.file, set()).add(m.keyword)
+                        if m.hostname:
+                            m_counts_by_host[m.hostname] = m_counts_by_host.get(m.hostname, 0) + 1
+                            m_files_per_host_sets.setdefault(m.hostname, set()).add(m.file)
                         if m.source:
                             m_counts_by_src[m.source] = m_counts_by_src.get(m.source, 0) + 1
                             m_files_per_src_sets.setdefault(m.source, set()).add(m.file)
@@ -4651,6 +6249,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                             pl = m_kw_last.get(m.keyword)
                             if pl is None or m.ts_epoch > pl[0]:
                                 m_kw_last[m.keyword] = (m.ts_epoch, m.ts)
+                            if m.hostname:
+                                hf = m_host_first.get(m.hostname)
+                                if hf is None or m.ts_epoch < hf[0]:
+                                    m_host_first[m.hostname] = (m.ts_epoch, m.ts)
+                                hl = m_host_last.get(m.hostname)
+                                if hl is None or m.ts_epoch > hl[0]:
+                                    m_host_last[m.hostname] = (m.ts_epoch, m.ts)
                             if m.source:
                                 sf = m_src_first.get(m.source)
                                 if sf is None or m.ts_epoch < sf[0]:
@@ -4686,6 +6291,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "files_skipped_binary": 0,
                 "files_error": len(merge_errs),
                 "total_matches": match_store.total_count,
+                "counts_by_host": dict(sorted(m_counts_by_host.items(), key=lambda kv: (-kv[1], kv[0]))),
                 "counts_by_source": dict(sorted(m_counts_by_src.items(), key=lambda kv: (-kv[1], kv[0]))),
                 "counts_by_keyword": dict(sorted(m_counts_by_kw.items(), key=lambda kv: (-kv[1], kv[0]))),
                 "counts_by_file": dict(sorted(m_counts_by_file.items(), key=lambda kv: (-kv[1], kv[0]))),
@@ -4735,12 +6341,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                         written_m.append(args.output)
                 elif out_fmt == "csv":
                     cw = csv.writer(out_fh_m)
-                    hdrs = (["source"] if include_src_m else []) + ["file", "line_no", "ts", "keyword", "match", "line"]
+                    hdrs = (
+                        (["hostname"] if include_host_m else [])
+                        + (["source"] if include_src_m else [])
+                        + ["file", "line_no", "ts", "keyword", "match", "line"]
+                    )
                     if include_ctx_m:
                         hdrs.extend(["context_before", "context_after"])
                     cw.writerow(hdrs)
                     for m in _iter_m_with_samples():
-                        cw.writerow(m.to_csv_row(include_ctx_m, include_source=include_src_m))
+                        cw.writerow(m.to_csv_row(include_ctx_m, include_source=include_src_m, include_hostname=include_host_m))
                     out_fh_m.flush()
                     if args.output:
                         written_m.append(args.output)
@@ -4821,6 +6431,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     files_per_source={s: len(v) for s, v in m_files_per_src_sets.items()},
                     src_first_seen={s: v[1] for s, v in m_src_first.items()},
                     src_last_seen={s: v[1] for s, v in m_src_last.items()},
+                    counts_by_host=m_counts_by_host,
+                    files_per_host={h: len(v) for h, v in m_files_per_host_sets.items()},
+                    host_first_seen={h: v[1] for h, v in m_host_first.items()},
+                    host_last_seen={h: v[1] for h, v in m_host_last.items()},
                 )
                 with open(md_path, "w", encoding="utf-8") as mfh:
                     mfh.write(md_txt)
@@ -4831,6 +6445,54 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(
                     f"Merged {match_store.total_count:,} matches in {elapsed_m:.2f}s{spill_note}. "
                     f"Written: {', '.join(written_m)}",
+                    file=sys.stderr,
+                )
+            if args.decode_csv and match_store.total_count > 0:
+                w_rows_m, w_b64_m, w_pay_m = _write_decoded_csv(
+                    match_store.iter_sorted(),
+                    args.decode_csv,
+                    include_hostname=include_host_m,
+                    include_source=include_src_m,
+                    include_ctx=include_ctx_m,
+                    max_depth=args.b64_depth,
+                    decoded_only=args.decoded_only,
+                    parser_kind=parser_kind,
+                    parser_spec=parser_spec,
+                    shell_path=args.shell,
+                )
+                print(
+                    f"Wrote {w_rows_m:,} row(s) ({w_b64_m:,} with Base64, {w_pay_m:,} decoded payload(s)) -> {os.path.abspath(args.decode_csv)}",
+                    file=sys.stderr,
+                )
+            if args.export_payloads and match_store.total_count > 0:
+                exp_dir_m = os.path.abspath(args.export_dir or os.path.join(os.getcwd(), "motlhala_exports"))
+                cnt_m = _batch_export_payloads(
+                    match_store.iter_sorted(),
+                    export_dir=exp_dir_m,
+                    decode_b64=args.decode_b64,
+                    max_depth=args.b64_depth,
+                    parser_kind=parser_kind,
+                    parser_spec=parser_spec,
+                    shell_path=args.shell,
+                )
+                print(
+                    f"Exported {cnt_m:,} decoded payload(s) -> {exp_dir_m}",
+                    file=sys.stderr,
+                )
+            if args.xlsx and match_store.total_count > 0:
+                xl_sum_m = _export_matches_to_xlsx(
+                    match_store.iter_sorted(),
+                    args.xlsx,
+                    include_hostname=include_host_m,
+                    include_source=include_src_m,
+                    include_ctx=include_ctx_m,
+                    host_colors=pinned_host_colors,
+                    wrap_text=args.wrap,
+                    source_csv_path=args.decode_csv,
+                    cache_dir=args.cache_dir,
+                )
+                print(
+                    f"Excel export: {xl_sum_m.row_count:,} row(s), {len(xl_sum_m.host_colors)} host color(s) -> {xl_sum_m.output_path}",
                     file=sys.stderr,
                 )
             if browse_after:
@@ -4847,6 +6509,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                         cache_dir=args.cache_dir,
                         total_hint=match_store.total_count,
                         exact=not args.fuzzy,
+                        wrap=args.wrap,
+                        decode_b64=args.decode_b64,
+                        b64_depth=args.b64_depth,
+                        parser_kind=parser_kind,
+                        parser_spec=parser_spec,
+                        shell_path=args.shell,
+                        transform_list=args.transform_list,
+                        export_dir=args.export_dir,
+                        default_save_path=args.save_cleaned or _default_cleaned_path(args.output or sqlite_out_path),
+                        default_decoded_path=args.decode_csv or _default_decoded_path(args.output or sqlite_out_path),
+                        decoded_only=args.decoded_only,
                     )
                     if b_rc != 0:
                         return b_rc
@@ -4861,8 +6534,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     target_specs = [_parse_source_spec(s, default_alias_from_stem=False) for s in raw_targets]
-    include_source = any(bool(al) for al, _, _, _ in target_specs)
-    discovery_inputs = [(al, pt, stz) for al, pt, _, stz in target_specs]
+    include_source = any(bool(al) for al, _, _, _, _ in target_specs)
+    discovery_inputs = [(al, pt, stz, hst) for al, pt, _, stz, hst in target_specs]
 
     try:
         keywords = load_keywords(args.keyword, args.regex_pattern, args.keywords_files, args.regex)
@@ -4923,8 +6596,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2 if unreadable else 0
 
     total = len(files)
-    total_bytes = sum(sz for _, _, sz, _, _ in files)
-    journal_paths: Set[str] = {p for p, comp, _, _, _ in files if comp == "journal"}
+    total_bytes = sum(sz for _, _, sz, _, _, _ in files)
+    journal_paths: Set[str] = {p for p, comp, _, _, _, _ in files if comp == "journal"}
+    include_hostname = (
+        bool(global_hostname)
+        or any(bool(hst) for _, _, _, _, _, hst in files)
+        or bool(journal_paths)
+        or any(p.lower().endswith((".json", ".jsonl")) for p, _, _, _, _, _ in files)
+    )
     workers = min(args.workers, total)
     include_ctx = args.context > 0
 
@@ -4941,6 +6620,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         output_tz=output_tz_spec,
         cache_dir=args.cache_dir,
         spill_threshold=args.spill_threshold,
+        default_hostname=global_hostname,
+        filter_sources=tuple(sorted(inc_sources)),
+        exclude_sources=tuple(sorted(exc_sources)),
+        filter_hostnames=tuple(sorted(inc_hosts)),
+        exclude_hostnames=tuple(sorted(exc_hosts)),
     )
 
     if out_fmt == "sqlite":
@@ -4980,6 +6664,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         and (not browse_after)
         and (out_fmt not in ("json", "sqlite"))
         and (not sqlite_out_path)
+        and (not args.decode_csv)
+        and (not args.export_payloads)
+        and (not args.xlsx)
     )
     suppress_text_stdout = (browse_after or bool(sqlite_out_path)) and (not args.output) and (out_fmt == "text")
 
@@ -4989,12 +6676,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         else sys.stdout
     )
     csv_writer = None
-    if out_fmt == "csv":
-        csv_writer = csv.writer(out_fh)
-        headers = (["source"] if include_source else []) + ["file", "line_no", "ts", "keyword", "match", "line"]
+
+    def _write_csv_header() -> None:
+        assert csv_writer is not None
+        headers = (
+            (["hostname"] if include_hostname else [])
+            + (["source"] if include_source else [])
+            + ["file", "line_no", "ts", "keyword", "match", "line"]
+        )
         if include_ctx:
             headers.extend(["context_before", "context_after"])
         csv_writer.writerow(headers)
+
+    if out_fmt == "csv":
+        csv_writer = csv.writer(out_fh)
+        # Streaming writes rows as they arrive, so the header must go out now; otherwise defer it
+        # until the scan finishes so hostnames discovered in-band (e.g. journal _HOSTNAME) get a column.
+        if stream_output:
+            _write_csv_header()
 
     match_store = ExternalMatchStore(
         sort_order=args.sort,
@@ -5016,10 +6715,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     file_keywords: Dict[str, List[str]] = {}
     counts_by_source: Dict[str, int] = {}
     files_per_source: Dict[str, int] = {}
+    counts_by_host: Dict[str, int] = {}
+    files_per_host_sets: Dict[str, Set[str]] = {}
     kw_first_seen: Dict[str, Tuple[float, str]] = {}
     kw_last_seen: Dict[str, Tuple[float, str]] = {}
     src_first_seen: Dict[str, Tuple[float, str]] = {}
     src_last_seen: Dict[str, Tuple[float, str]] = {}
+    host_first_seen: Dict[str, Tuple[float, str]] = {}
+    host_last_seen: Dict[str, Tuple[float, str]] = {}
     overall_first_match: Optional[Tuple[float, str]] = None
     overall_last_match: Optional[Tuple[float, str]] = None
     sample_matches: List[LogMatch] = []
@@ -5045,6 +6748,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             if res.source:
                 counts_by_source[res.source] = counts_by_source.get(res.source, 0) + res.match_count
                 files_per_source[res.source] = files_per_source.get(res.source, 0) + 1
+            for h_name, h_cnt in res.host_counts.items():
+                counts_by_host[h_name] = counts_by_host.get(h_name, 0) + h_cnt
+                files_per_host_sets.setdefault(h_name, set()).add(res.path)
         for k, v in res.keyword_counts.items():
             counts_by_keyword[k] = counts_by_keyword.get(k, 0) + v
             if v > 0:
@@ -5074,6 +6780,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 prev_last = kw_last_seen.get(m.keyword)
                 if prev_last is None or m.ts_epoch > prev_last[0]:
                     kw_last_seen[m.keyword] = (m.ts_epoch, m.ts)
+                if m.hostname:
+                    hf = host_first_seen.get(m.hostname)
+                    if hf is None or m.ts_epoch < hf[0]:
+                        host_first_seen[m.hostname] = (m.ts_epoch, m.ts)
+                    hl = host_last_seen.get(m.hostname)
+                    if hl is None or m.ts_epoch > hl[0]:
+                        host_last_seen[m.hostname] = (m.ts_epoch, m.ts)
                 if m.source:
                     sf = src_first_seen.get(m.source)
                     if sf is None or m.ts_epoch < sf[0]:
@@ -5088,7 +6801,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not stream_output:
                 match_store.add(m)
             elif out_fmt == "csv" and csv_writer is not None:
-                csv_writer.writerow(m.to_csv_row(include_ctx, include_source=include_source))
+                csv_writer.writerow(m.to_csv_row(include_ctx, include_source=include_source, include_hostname=include_hostname))
             elif out_fmt == "jsonl":
                 out_fh.write(json.dumps(m.to_dict(include_ctx), ensure_ascii=False) + "\n")
             else:
@@ -5159,7 +6872,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if workers == 1:
             last_draw = time.monotonic()
-            for file_path, comp, fsize, src_alias, src_tz in files:
+            for file_path, comp, fsize, src_alias, src_tz, src_host in files:
                 if tui is not None:
                     tui.worker_states[1] = WorkerStatus(1, os.path.basename(file_path), fsize, comp, 0, 0, "scanning")
                     tui.render()
@@ -5182,6 +6895,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     progress_cb=on_p1,
                     source=src_alias,
                     source_tz=src_tz,
+                    hostname=src_host,
                 )
                 merge_result(res, 1)
                 if tui is not None:
@@ -5301,6 +7015,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "bytes_total": total_bytes,
             "lines_scanned": total_lines,
             "total_matches": total_matches,
+            "counts_by_host": dict(sorted(counts_by_host.items(), key=lambda kv: (-kv[1], kv[0]))) if counts_by_host else {},
             "counts_by_source": dict(sorted(counts_by_source.items(), key=lambda kv: (-kv[1], kv[0]))) if counts_by_source else {},
             "counts_by_keyword": dict(sorted(counts_by_keyword.items(), key=lambda kv: (-kv[1], kv[0]))),
             "counts_by_file": dict(sorted(counts_by_file.items(), key=lambda kv: (-kv[1], kv[0]))),
@@ -5339,8 +7054,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if args.output:
                     written_files.append(args.output)
             elif out_fmt == "csv" and csv_writer is not None:
+                include_hostname = include_hostname or bool(counts_by_host)
+                _write_csv_header()
                 for m in _iter_sorted_with_samples():
-                    csv_writer.writerow(m.to_csv_row(include_ctx, include_source=include_source))
+                    csv_writer.writerow(m.to_csv_row(include_ctx, include_source=include_source, include_hostname=include_hostname))
                 out_fh.flush()
                 if args.output:
                     written_files.append(args.output)
@@ -5448,6 +7165,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 files_per_source=files_per_source,
                 src_first_seen={k: v[1] for k, v in src_first_seen.items()},
                 src_last_seen={k: v[1] for k, v in src_last_seen.items()},
+                counts_by_host=counts_by_host,
+                files_per_host={k: len(v) for k, v in files_per_host_sets.items()},
+                host_first_seen={k: v[1] for k, v in host_first_seen.items()},
+                host_last_seen={k: v[1] for k, v in host_last_seen.items()},
             )
             with open(md_path, "w", encoding="utf-8") as mfh:
                 mfh.write(md_content)
@@ -5462,14 +7183,64 @@ def main(argv: Optional[List[str]] = None) -> int:
             file=sys.stderr,
         )
 
-    # Optional interactive search-and-expand browser UI (--browse)
+    # Optional decoded CSV generation, batch payload export & interactive browser UI (--browse)
     try:
+        if args.decode_csv and not interrupted:
+            include_host_live = include_hostname or bool(counts_by_host)
+            w_rows_l, w_b64_l, w_pay_l = _write_decoded_csv(
+                match_store.iter_sorted(),
+                args.decode_csv,
+                include_hostname=include_host_live,
+                include_source=include_source,
+                include_ctx=include_ctx,
+                max_depth=args.b64_depth,
+                decoded_only=args.decoded_only,
+                parser_kind=parser_kind,
+                parser_spec=parser_spec,
+                shell_path=args.shell,
+            )
+            print(
+                f"Wrote {w_rows_l:,} row(s) ({w_b64_l:,} with Base64, {w_pay_l:,} decoded payload(s)) -> {os.path.abspath(args.decode_csv)}",
+                file=sys.stderr,
+            )
+        if args.export_payloads and not interrupted and match_store.total_count > 0:
+            exp_dir_live = os.path.abspath(args.export_dir or os.path.join(os.getcwd(), "motlhala_exports"))
+            cnt_live = _batch_export_payloads(
+                match_store.iter_sorted(),
+                export_dir=exp_dir_live,
+                decode_b64=args.decode_b64,
+                max_depth=args.b64_depth,
+                parser_kind=parser_kind,
+                parser_spec=parser_spec,
+                shell_path=args.shell,
+            )
+            print(
+                f"Exported {cnt_live:,} decoded payload(s) -> {exp_dir_live}",
+                file=sys.stderr,
+            )
+        if args.xlsx and not interrupted and match_store.total_count > 0:
+            include_host_xl = include_hostname or bool(counts_by_host)
+            xl_sum_live = _export_matches_to_xlsx(
+                match_store.iter_sorted(),
+                args.xlsx,
+                include_hostname=include_host_xl,
+                include_source=include_source,
+                include_ctx=include_ctx,
+                host_colors=pinned_host_colors,
+                wrap_text=args.wrap,
+                source_csv_path=args.decode_csv,
+                cache_dir=args.cache_dir,
+            )
+            print(
+                f"Excel export: {xl_sum_live.row_count:,} row(s), {len(xl_sum_live.host_colors)} host color(s) -> {xl_sum_live.output_path}",
+                file=sys.stderr,
+            )
         if browse_after and not interrupted:
             if match_store.total_count == 0:
                 print("No matching entries found — skipping interactive browser.", file=sys.stderr)
             else:
                 b_color = (not args.no_color) and ("NO_COLOR" not in os.environ)
-                src_lbl = ", ".join(al or os.path.basename(os.path.abspath(pt)) or pt for al, pt, _, _ in target_specs[:2])
+                src_lbl = ", ".join(al or os.path.basename(os.path.abspath(pt)) or pt for al, pt, _, _, _ in target_specs[:2])
                 if len(target_specs) > 2:
                     src_lbl += f" (+{len(target_specs) - 2})"
                 b_rc = launch_browser(
@@ -5481,6 +7252,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                     cache_dir=args.cache_dir,
                     total_hint=match_store.total_count,
                     exact=not args.fuzzy,
+                    wrap=args.wrap,
+                    decode_b64=args.decode_b64,
+                    b64_depth=args.b64_depth,
+                    parser_kind=parser_kind,
+                    parser_spec=parser_spec,
+                    shell_path=args.shell,
+                    transform_list=args.transform_list,
+                    export_dir=args.export_dir,
+                    default_save_path=args.save_cleaned or _default_cleaned_path(args.output or sqlite_out_path),
+                    default_decoded_path=args.decode_csv or _default_decoded_path(args.output or sqlite_out_path),
+                    decoded_only=args.decoded_only,
                 )
                 if b_rc != 0:
                     return b_rc

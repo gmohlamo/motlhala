@@ -13,6 +13,7 @@ produces structured JSON, JSONL, or CSV reports covering:
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import deque
 import csv
 from dataclasses import dataclass, field
@@ -49,6 +50,7 @@ ENCRYPTED_BINLOG_MAGIC = b"\xfd\x62\x69\x6e"
 GZIP_MAGIC = b"\x1f\x8b"
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 MAX_STORED_COL_BYTES = 65_536
+MAX_QUERY_B64_RAW_BYTES = 65_536
 LARGE_COL_CHUNK_BYTES = 262_144
 LARGE_COL_OVERLAP = 4096
 BYTE_PREFILTER_BATCH_SIZE = 64
@@ -127,6 +129,8 @@ def format_binlog_ts(raw_ts: str, dt: Optional[datetime], ts_format: str) -> str
 # Byte-level hot-loop regexes
 RE_TS = re.compile(rb"^#(\d{6}\s+\d{1,2}:\d{2}:\d{2})\b")
 RE_POS = re.compile(rb"^# at (\d+)\b")
+RE_THREAD_ID = re.compile(rb"\bthread_id=(\d+)\b")
+RE_PSEUDO_THREAD_ID = re.compile(rb"^\s*SET\s+@@(?:SESSION\.)?PSEUDO_THREAD_ID\s*=\s*(\d+)", re.IGNORECASE)
 RE_ROW_HEADER = re.compile(
     rb"^### (INSERT INTO|UPDATE|DELETE FROM)\s+(?:`([^`]+)`\.)?`([^`]+)`\s*$"
 )
@@ -298,6 +302,8 @@ class HuntEvent:
     ips: List[str] = field(default_factory=list)
     keyword: str = ""
     detail: str = ""
+    thread_id: str = ""
+    query_b64: str = ""
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -316,6 +322,8 @@ class HuntEvent:
             "ips": self.ips,
             "keyword": self.keyword,
             "detail": self.detail,
+            "thread_id": self.thread_id,
+            "query_b64": self.query_b64,
         }
 
     def to_csv_row(self) -> List[str]:
@@ -334,6 +342,8 @@ class HuntEvent:
             ";".join(self.ips),
             self.keyword,
             self.detail,
+            self.thread_id,
+            self.query_b64,
         ]
 
 
@@ -352,6 +362,8 @@ CSV_EVENT_HEADERS = [
     "ips",
     "keyword",
     "detail",
+    "thread_id",
+    "query_b64",
 ]
 
 CSV_AUTH_HEADERS = [
@@ -966,6 +978,16 @@ def unescape_mysql_bytes(raw: bytes) -> str:
     return RE_MYSQL_ESCAPE.sub(_replace_mysql_escape, raw).decode("utf-8", errors="replace")
 
 
+def _encode_query_b64(text: str) -> str:
+    """Base64-encode a SQL statement or decoded row image, capped for bounded memory."""
+    if not text:
+        return ""
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) > MAX_QUERY_B64_RAW_BYTES:
+        raw = raw[:MAX_QUERY_B64_RAW_BYTES]
+    return base64.b64encode(raw).decode("ascii")
+
+
 def extract_ips(text: str) -> List[str]:
     """Extract valid IPv4/IPv6 addresses from a CEF src= value or comma-separated list."""
     ips: List[str] = []
@@ -1342,6 +1364,8 @@ def parse_hunt_stream(
     last_ts_line = b""
     last_pos_line = b""
     current_db = ""
+    current_thread_id = ""
+    last_rows_query = ""
     line_count = 0
     last_hb = time.monotonic()
 
@@ -1435,6 +1459,11 @@ def parse_hunt_stream(
     set_cols: Dict[int, ColVal] = {}
     row_id_fast = ""
     row_kw_hits: List[Tuple[str, int, str, str]] = []  # (kw, col_idx, section, snippet)
+    row_thread_id = ""
+    row_orig_query = ""
+    row_query_lines: List[bytes] = []
+    row_query_bytes = 0
+    row_query_truncated = False
 
     # Statement accumulator
     in_binlog_b64 = False
@@ -1443,9 +1472,33 @@ def parse_hunt_stream(
     stmt_dt: Optional[datetime] = None
     stmt_ts = ""
     stmt_pos = ""
+    stmt_thread_id = ""
+
+    def _append_row_query_line(raw_line_b: bytes) -> None:
+        nonlocal row_query_bytes, row_query_truncated
+        clean_b = RE_VV_COMMENT.sub(b"", raw_line_b[4:].rstrip(b"\r\n"))
+        if row_query_bytes < MAX_QUERY_B64_RAW_BYTES:
+            rem = MAX_QUERY_B64_RAW_BYTES - row_query_bytes
+            if len(clean_b) > rem:
+                row_query_lines.append(clean_b[:rem])
+                row_query_bytes = MAX_QUERY_B64_RAW_BYTES
+                row_query_truncated = True
+            else:
+                row_query_lines.append(clean_b)
+                row_query_bytes += len(clean_b) + 1
+        else:
+            row_query_truncated = True
 
     def run_keyword_check_on_text(
-        text: str, operation: str, source: str, ts: str, pos: str, table: str = "", row_id: str = ""
+        text: str,
+        operation: str,
+        source: str,
+        ts: str,
+        pos: str,
+        table: str = "",
+        row_id: str = "",
+        thread_id: str = "",
+        query_b64: str = "",
     ) -> None:
         if not kw_matchers:
             return
@@ -1468,11 +1521,20 @@ def parse_hunt_stream(
                         row_id=row_id,
                         keyword=kw,
                         detail=snippet,
+                        thread_id=thread_id,
+                        query_b64=query_b64,
                     )
                 )
 
     def analyze_audit_cef_row(
-        cols: Dict[int, ColVal], op: str, ts: str, dt: Optional[datetime], pos: str, full_tbl: str
+        cols: Dict[int, ColVal],
+        op: str,
+        ts: str,
+        dt: Optional[datetime],
+        pos: str,
+        full_tbl: str,
+        thread_id: str = "",
+        query_b64: str = "",
     ) -> None:
         cef_str: Optional[str] = None
         for _, (is_q, raw) in cols.items():
@@ -1550,6 +1612,8 @@ def parse_hunt_stream(
                     user_id=user_id,
                     ips=ips,
                     detail=cef_str[:500],
+                    thread_id=thread_id,
+                    query_b64=query_b64,
                 ),
                 store_event=not config.auth_summary_only,
             )
@@ -1571,6 +1635,8 @@ def parse_hunt_stream(
                     user_id=user_id,
                     ips=ips,
                     detail=cef_str[:500],
+                    thread_id=thread_id,
+                    query_b64=query_b64,
                 )
             )
 
@@ -1597,6 +1663,8 @@ def parse_hunt_stream(
                         user_id=user_id,
                         ips=ips,
                         detail=cef_str[:500],
+                        thread_id=thread_id,
+                        query_b64=query_b64,
                     )
                 )
 
@@ -1618,12 +1686,15 @@ def parse_hunt_stream(
                     user_id=user_id,
                     ips=ips,
                     detail=cef_str[:500],
+                    thread_id=thread_id,
+                    query_b64=query_b64,
                 )
             )
 
     def flush_row() -> None:
         nonlocal in_row, collect_full_row, row_op, row_db, row_tbl, row_full_tbl
         nonlocal row_dt, row_section, where_cols, set_cols, row_id_fast, row_kw_hits
+        nonlocal row_thread_id, row_orig_query, row_query_lines, row_query_bytes, row_query_truncated
         if not in_row:
             return
         if not in_date_range(row_dt):
@@ -1639,11 +1710,32 @@ def parse_hunt_stream(
             set_cols = {}
             row_id_fast = ""
             row_kw_hits = []
+            row_thread_id = ""
+            row_orig_query = ""
+            row_query_lines = []
+            row_query_bytes = 0
+            row_query_truncated = False
             return
 
         tbl_l = row_tbl.lower()
         primary_cols = set_cols if set_cols else where_cols
         row_id = _extract_row_id(primary_cols) or _extract_row_id(where_cols) or row_id_fast
+        cached_row_q_b64: Optional[str] = None
+
+        def _get_row_query_b64() -> str:
+            nonlocal cached_row_q_b64
+            if cached_row_q_b64 is not None:
+                return cached_row_q_b64
+            if row_orig_query:
+                cached_row_q_b64 = _encode_query_b64(row_orig_query)
+            elif row_query_lines:
+                txt = b"\n".join(row_query_lines).decode("utf-8", errors="replace")
+                if row_query_truncated:
+                    txt = txt[: max(0, MAX_QUERY_B64_RAW_BYTES - 16)] + "\n... [truncated]"
+                cached_row_q_b64 = _encode_query_b64(txt)
+            else:
+                cached_row_q_b64 = ""
+            return cached_row_q_b64
 
         # Emit any keyword hits captured on this row (works across ALL tables!).
         if row_kw_hits:
@@ -1665,12 +1757,23 @@ def parse_hunt_stream(
                         row_id=row_id,
                         keyword=kw,
                         detail=f"@{cidx}={snippet}",
+                        thread_id=row_thread_id,
+                        query_b64=_get_row_query_b64(),
                     )
                 )
 
         if collect_full_row:
             if tbl_l in AUDIT_TABLES and row_op == "INSERT":
-                analyze_audit_cef_row(set_cols, row_op, row_ts, row_dt, row_pos, row_full_tbl)
+                analyze_audit_cef_row(
+                    set_cols,
+                    row_op,
+                    row_ts,
+                    row_dt,
+                    row_pos,
+                    row_full_tbl,
+                    thread_id=row_thread_id,
+                    query_b64=_get_row_query_b64(),
+                )
 
             elif tbl_l in USER_TABLES:
                 user_hint, uid_hint = _extract_user_hint_from_row(row_db, primary_cols)
@@ -1690,6 +1793,8 @@ def parse_hunt_stream(
                             user=user_hint,
                             user_id=uid_hint,
                             detail=f"new_user={user_hint or '<unknown>'} id={row_id}",
+                            thread_id=row_thread_id,
+                            query_b64=_get_row_query_b64(),
                         )
                     )
                 elif row_op == "UPDATE" and want_creds:
@@ -1717,6 +1822,8 @@ def parse_hunt_stream(
                             user=user_hint,
                             user_id=uid_hint,
                             detail=f"changed_cols=[{diff}]",
+                            thread_id=row_thread_id,
+                            query_b64=_get_row_query_b64(),
                         )
                     )
 
@@ -1737,6 +1844,8 @@ def parse_hunt_stream(
                         table=row_full_tbl,
                         row_id=row_id,
                         detail=sample,
+                        thread_id=row_thread_id,
+                        query_b64=_get_row_query_b64(),
                     )
                 )
 
@@ -1757,6 +1866,8 @@ def parse_hunt_stream(
                         table=row_full_tbl,
                         row_id=row_id,
                         detail=sample,
+                        thread_id=row_thread_id,
+                        query_b64=_get_row_query_b64(),
                     )
                 )
 
@@ -1771,8 +1882,13 @@ def parse_hunt_stream(
         set_cols = {}
         row_id_fast = ""
         row_kw_hits = []
+        row_thread_id = ""
+        row_orig_query = ""
+        row_query_lines = []
+        row_query_bytes = 0
+        row_query_truncated = False
 
-    def analyze_sql_text(sql_text: str, source: str, ts: str, pos: str) -> None:
+    def analyze_sql_text(sql_text: str, source: str, ts: str, pos: str, thread_id: str = "") -> None:
         cleaned = re.sub(r"/\*!\*/;\s*$", "", sql_text).rstrip(";").strip()
         if not cleaned:
             return
@@ -1780,6 +1896,7 @@ def parse_hunt_stream(
         snippet = re.sub(r"\s+", " ", cleaned)
         if len(snippet) > 400:
             snippet = snippet[:397] + "..."
+        q_b64 = _encode_query_b64(cleaned)
 
         # 1. MySQL user creation statements
         if want_users and (RE_SQL_CREATE_USER.match(cleaned) or RE_SQL_GRANT_IDENTIFIED.match(cleaned)):
@@ -1797,6 +1914,8 @@ def parse_hunt_stream(
                     table=current_db,
                     user=usr_s,
                     detail=snippet,
+                    thread_id=thread_id,
+                    query_b64=q_b64,
                 )
             )
 
@@ -1816,6 +1935,8 @@ def parse_hunt_stream(
                     table=current_db,
                     user=usr_s,
                     detail=snippet,
+                    thread_id=thread_id,
+                    query_b64=q_b64,
                 )
             )
 
@@ -1833,6 +1954,8 @@ def parse_hunt_stream(
                         pos=pos,
                         table=current_db,
                         detail=snippet,
+                        thread_id=thread_id,
+                        query_b64=q_b64,
                     )
                 )
             if RE_SQL_FILE_READ.search(cleaned):
@@ -1847,28 +1970,39 @@ def parse_hunt_stream(
                         pos=pos,
                         table=current_db,
                         detail=snippet,
+                        thread_id=thread_id,
+                        query_b64=q_b64,
                     )
                 )
 
         # 4. User-specified keyword search across SQL statements
         if want_kw:
             run_keyword_check_on_text(
-                cleaned, operation=op, source=source, ts=ts, pos=pos, table=current_db
+                cleaned,
+                operation=op,
+                source=source,
+                ts=ts,
+                pos=pos,
+                table=current_db,
+                thread_id=thread_id,
+                query_b64=q_b64,
             )
 
     def flush_statement() -> None:
-        nonlocal stmt_chunks, stmt_len
+        nonlocal stmt_chunks, stmt_len, stmt_thread_id
         if not stmt_chunks:
             return
         raw_stmt = b" ".join(stmt_chunks)
         stmt_chunks = []
         stmt_len = 0
+        tid_snap = stmt_thread_id
+        stmt_thread_id = ""
         if not in_date_range(stmt_dt):
             return
         if not want_any_non_kw and kw_bytes_res is not None and not _any_bytes_re_match(kw_bytes_res, raw_stmt):
             return
         stmt_text = raw_stmt.decode("utf-8", errors="replace").strip()
-        analyze_sql_text(stmt_text, source="sql_stmt", ts=stmt_ts, pos=stmt_pos)
+        analyze_sql_text(stmt_text, source="sql_stmt", ts=stmt_ts, pos=stmt_pos, thread_id=tid_snap)
 
     try:
         for raw_line in stream:
@@ -1924,12 +2058,19 @@ def parse_hunt_stream(
                         set_cols = {}
                         row_id_fast = ""
                         row_kw_hits = []
+                        row_thread_id = current_thread_id
+                        row_orig_query = last_rows_query
+                        row_query_lines = []
+                        row_query_bytes = 0
+                        row_query_truncated = False
+                        _append_row_query_line(raw_line)
                         continue
 
                 if not in_row:
                     continue
 
                 stripped = raw_line.rstrip(b"\r\n")
+                _append_row_query_line(raw_line)
                 if stripped == b"### WHERE":
                     row_section = "WHERE"
                     continue
@@ -1989,6 +2130,14 @@ def parse_hunt_stream(
                     last_pos_line = raw_line
                 elif len(raw_line) > 1 and 48 <= raw_line[1] <= 57:
                     last_ts_line = raw_line
+                    m_tid = RE_THREAD_ID.search(raw_line)
+                    if m_tid:
+                        current_thread_id = m_tid.group(1).decode("ascii")
+                    if b"\tQuery\t" in raw_line or b" Query\t" in raw_line:
+                        last_rows_query = ""
+                    elif b"\tXid " in raw_line or b"\tXid\t" in raw_line:
+                        last_rows_query = ""
+                        current_thread_id = ""
                 elif config.use_vv and raw_line.startswith(b"# "):
                     # Under -vv, Rows_query_log_event emits "# <original SQL query>"!
                     body = raw_line[2:].strip()
@@ -2013,13 +2162,16 @@ def parse_hunt_stream(
                                 b"WITH ",
                             )
                         ):
+                            rq_str = body.decode("utf-8", errors="replace")
+                            last_rows_query = rq_str
                             dt_rq, ts_rq, pos_rq = current_ts_pos()
                             if in_date_range(dt_rq):
                                 analyze_sql_text(
-                                    body.decode("utf-8", errors="replace"),
+                                    rq_str,
                                     source="rows_query",
                                     ts=ts_rq,
                                     pos=pos_rq,
+                                    thread_id=current_thread_id,
                                 )
                 continue
 
@@ -2046,6 +2198,15 @@ def parse_hunt_stream(
                 continue
 
             if not stmt_chunks:
+                m_ptid = RE_PSEUDO_THREAD_ID.match(stripped)
+                if m_ptid:
+                    current_thread_id = m_ptid.group(1).decode("ascii")
+                    continue
+                if stripped.startswith((b"COMMIT", b"ROLLBACK")):
+                    last_rows_query = ""
+                    current_thread_id = ""
+                elif stripped.startswith(b"BEGIN"):
+                    last_rows_query = ""
                 if stripped.startswith(STMT_BOILERPLATE_PREFIXES):
                     continue
                 if stripped[:4].lower() == b"use ":
@@ -2054,6 +2215,7 @@ def parse_hunt_stream(
                         current_db = m_use.group(1).decode("utf-8", errors="replace")
                     continue
                 stmt_dt, stmt_ts, stmt_pos = current_ts_pos()
+                stmt_thread_id = current_thread_id
 
             if stmt_len < 65536:
                 stmt_chunks.append(stripped)
@@ -2805,7 +2967,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "    binlog-hunt /var/lib/mysql -o hits.csv --keywords-only \\\n"
         "      -k admin -e '/etc/(passwd|shadow)' -e '198\\.51\\.100\\.\\d+'\n\n"
         "  Show detailed regex syntax & threat-hunting recipes:\n"
-        "    binlog-hunt --regex-help\n"
+        "    binlog-hunt --regex-help\n\n"
+        "  Discover which tables/columns are in the binlogs (no -o: print to terminal):\n"
+        "    binlog-hunt /var/lib/mysql --list-tables\n"
+        "    binlog-hunt /var/lib/mysql --list-tables --schema schema.sql --table 'app.*script*' -o schema.md\n"
     )
     parser = argparse.ArgumentParser(
         description=(
@@ -2832,11 +2997,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-o",
         "--output",
-        required=True,
+        default=None,
         help=(
-            "Output path. Format auto-detects from extension (.json, .jsonl, .csv) "
+            "Output path (required for hunts). Format auto-detects from extension (.json, .jsonl, .csv) "
             "unless --format is explicitly specified. For .csv, companion "
-            "<stem>_auth_ips.csv (when auth is enabled) and <stem>_stats.json files are also created."
+            "<stem>_auth_ips.csv (when auth is enabled) and <stem>_stats.json files are also created. "
+            "With --list-tables: optional; .json, .csv, .md or text (default: print to terminal)."
         ),
     )
     parser.add_argument(
@@ -3000,6 +3166,47 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="Max events buffered in RAM per worker/report before spilling to temp disk cache (default: 10000; 0 disables).",
     )
+    schema_grp = parser.add_argument_group(
+        "schema discovery",
+        "List the tables and columns present in the binlogs so you know what can be queried.",
+    )
+    schema_grp.add_argument(
+        "--list-tables",
+        "--schema-report",
+        dest="list_tables",
+        action="store_true",
+        help=(
+            "Instead of hunting, list every table with row changes/DDL in the binlogs: INSERT/UPDATE/DELETE "
+            "counts, first/last seen, and per column (@1, @2, ...) its name/type when recoverable, value counts, "
+            "max length, content hints and sample values."
+        ),
+    )
+    schema_grp.add_argument(
+        "--schema",
+        dest="schema_files",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help=(
+            "SQL file with CREATE TABLE statements (e.g. `mysqldump --no-data` or SHOW CREATE TABLE output) "
+            "used to name columns when the binlogs don't carry names (repeatable)."
+        ),
+    )
+    schema_grp.add_argument(
+        "--table",
+        dest="table_globs",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help="Only include matching tables, e.g. 'appdb.*script*' or 'user*' (repeatable, case-insensitive).",
+    )
+    schema_grp.add_argument(
+        "--samples",
+        type=int,
+        default=3,
+        metavar="N",
+        help="Sample values shown per column (default: 3; 0 hides samples, e.g. when sharing reports).",
+    )
     return parser
 
 
@@ -3021,6 +3228,8 @@ def _event_dict_to_csv_row(d: Dict[str, object]) -> List[object]:
         ips_s,
         d.get("keyword", ""),
         d.get("detail", ""),
+        d.get("thread_id", ""),
+        d.get("query_b64", ""),
     ]
 
 
@@ -3096,6 +3305,51 @@ def resolve_format(output_path: str, explicit_fmt: Optional[str]) -> str:
     return "json"
 
 
+def _run_list_tables(args: argparse.Namespace, start_dt: Optional[datetime], end_dt: Optional[datetime]) -> int:
+    """--list-tables: schema discovery instead of a hunt."""
+    from .binlog_schema import SchemaConfig, run_schema_discovery
+
+    if args.samples < 0:
+        print("Error: --samples must be >= 0.", file=sys.stderr)
+        return 2
+    mysqlbinlog_path = find_mysqlbinlog(args.mysqlbinlog)
+    if not mysqlbinlog_path:
+        print(
+            "Error: 'mysqlbinlog' not found in PATH or standard locations. "
+            "Pass --mysqlbinlog /path/to/mysqlbinlog.",
+            file=sys.stderr,
+        )
+        return 2
+    binlogs, skipped_other, encrypted_files, unreadable = discover_binlogs(args.paths, recursive=args.recursive)
+    warnings_list: List[str] = []
+    for bad_path, reason in unreadable:
+        warnings_list.append(f"Cannot read {bad_path}: {reason}")
+    for enc_path in encrypted_files:
+        warnings_list.append(f"Encrypted binlog cannot be decoded offline: {enc_path}")
+    if not binlogs:
+        for w in warnings_list:
+            print(f"[WARN] {w}", file=sys.stderr)
+        print(f"No MySQL binary log files found (skipped {skipped_other} non-binlog file(s)).", file=sys.stderr)
+        return 2 if warnings_list else 0
+    config = SchemaConfig(
+        mysqlbinlog=mysqlbinlog_path,
+        database=args.database,
+        start_dt=start_dt,
+        end_dt=end_dt,
+        table_globs=tuple(args.table_globs),
+        max_samples=args.samples,
+    )
+    return run_schema_discovery(
+        binlogs,
+        config,
+        workers=args.workers,
+        schema_files=args.schema_files,
+        output=args.output,
+        warnings=warnings_list,
+        show_progress=sys.stderr.isatty() and not args.no_tui,
+    )
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -3145,6 +3399,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if start_dt is not None and end_dt is not None and start_dt > end_dt:
         print("Error: --start-date cannot be after --end-date.", file=sys.stderr)
         return 2
+
+    if args.list_tables:
+        return _run_list_tables(args, start_dt, end_dt)
+    if not args.output:
+        parser.error("the following arguments are required: -o/--output (or use --list-tables)")
 
     try:
         keywords = load_keywords(args.keyword, args.regex_pattern, args.keywords_file, args.regex)

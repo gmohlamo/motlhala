@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import csv
 import gzip
 import io
@@ -224,6 +225,9 @@ class TestBinlogHunt(unittest.TestCase):
         fc_evs = [e for e in res_blob.events if e.category == "file_activity"]
         self.assertEqual(len(fc_evs), 1)
         self.assertLess(len(fc_evs[0].detail), 1000)
+        decoded_fc_q = base64.b64decode(fc_evs[0].query_b64)
+        self.assertLessEqual(len(decoded_fc_q), bh.MAX_QUERY_B64_RAW_BYTES + 32)
+        self.assertTrue(decoded_fc_q.endswith(b"... [truncated]"))
 
         # 3. Worker & JSON report disk-spill with --spill-threshold 2 --cache-dir across 2 workers -> clean cache dir
         with tempfile.TemporaryDirectory(prefix="mh_binlog_spill_") as tmp:
@@ -275,6 +279,120 @@ class TestBinlogHunt(unittest.TestCase):
         self.assertEqual(len(res_75), 2)
         self.assertTrue(bh._any_bytes_re_match(res_75, b"payload=beacon_stage2_marker"))
         self.assertFalse(bh._any_bytes_re_match(res_75, b"clean payload"))
+
+    def test_query_b64_and_thread_id(self) -> None:
+        stream = (
+            b"# at 100\n"
+            b"#261210 10:00:00 server id 1  end_log_pos 180 \tQuery\tthread_id=42\texec_time=0\n"
+            b"use `appdb`/*!*/;\n"
+            b"CREATE USER 'audit_user'@'%' IDENTIFIED BY 'Secret123!'/*!*/;\n"
+            b"# at 200\n"
+            b"#261210 10:01:00 server id 1  end_log_pos 240 \tQuery\tthread_id=77\texec_time=0\n"
+            b"BEGIN\n"
+            b"/*!*/;\n"
+            b"# at 300\n"
+            b"#261210 10:01:01 server id 1  end_log_pos 420 \tWrite_rows: table id 92\n"
+            b"### INSERT INTO `appdb`.`script_store`\n"
+            b"### SET\n"
+            b"###   @1=10 /* INT meta=0 nullable=0 is_null=0 */\n"
+            b"###   @2='eval_script' /* VARSTRING(255) meta=255 nullable=1 is_null=0 */\n"
+            b"###   @3='import groovy.json.JsonSlurper\\nprintln \"id\".execute().text' /* LONGTEXT meta=4 nullable=1 is_null=0 */\n"
+            b"# at 420\n"
+            b"#261210 10:01:02 server id 1  end_log_pos 450 \tXid = 999\n"
+            b"COMMIT/*!*/;\n"
+            b"# at 500\n"
+            b"#261210 10:02:00 server id 1  end_log_pos 590 \tWrite_rows: table id 93\n"
+            b"### INSERT INTO `appdb`.`script_store`\n"
+            b"### SET\n"
+            b"###   @1=11\n"
+            b"###   @3='GroovyShell no_thread'\n"
+            b"# at 600\n"
+            b"#261210 10:03:00 server id 1  end_log_pos 660 \tQuery\tthread_id=88\texec_time=0\n"
+            b"# UPDATE appdb.script_store SET body='updated groovy' WHERE id=10\n"
+            b"### UPDATE `appdb`.`script_store`\n"
+            b"### WHERE\n"
+            b"###   @1=10\n"
+            b"### SET\n"
+            b"###   @1=10\n"
+            b"###   @3='updated groovy'\n"
+        )
+
+        # 1. Standard mode (use_vv=False)
+        cfg = bh.HuntConfig(
+            mysqlbinlog="/usr/bin/mysqlbinlog",
+            database=None,
+            keywords=(("groovy", False),),
+            case_sensitive=False,
+            use_vv=False,
+            auth_summary_only=False,
+            categories=("user_created", "credential_change", "file_activity", "auth_event", "keyword_match"),
+        )
+        res = bh.parse_hunt_stream(io.BytesIO(stream), "bin.0001", cfg, file_size=len(stream))
+
+        sql_ev = [e for e in res.events if e.category == "user_created"][0]
+        self.assertEqual(sql_ev.thread_id, "42")
+        self.assertEqual(
+            base64.b64decode(sql_ev.query_b64).decode("utf-8"),
+            "CREATE USER 'audit_user'@'%' IDENTIFIED BY 'Secret123!'",
+        )
+
+        kw_evs = [e for e in res.events if e.category == "keyword_match"]
+        self.assertEqual(len(kw_evs), 3)
+        self.assertEqual(kw_evs[0].thread_id, "77")
+        decoded_row = base64.b64decode(kw_evs[0].query_b64).decode("utf-8")
+        self.assertIn("INSERT INTO `appdb`.`script_store`", decoded_row)
+        self.assertIn("Groovy", decoded_row.replace("groovy", "Groovy"))
+        # Meta comment stripped and thread_id cleared after Xid/COMMIT
+        self.assertNotIn("meta=4", decoded_row)
+        self.assertEqual(kw_evs[1].thread_id, "")
+        self.assertEqual(kw_evs[2].thread_id, "88")
+
+        # 2. --rows-query mode (use_vv=True) prefers original "# UPDATE ..." SQL on subsequent row event
+        cfg_vv = bh.HuntConfig(
+            mysqlbinlog="/usr/bin/mysqlbinlog",
+            database=None,
+            keywords=(("groovy", False),),
+            case_sensitive=False,
+            use_vv=True,
+            auth_summary_only=False,
+            categories=("user_created", "credential_change", "file_activity", "auth_event", "keyword_match"),
+        )
+        res_vv = bh.parse_hunt_stream(io.BytesIO(stream), "bin.0001", cfg_vv, file_size=len(stream))
+        vv_rows = [e for e in res_vv.events if e.source == "db_row" and e.thread_id == "88"]
+        self.assertEqual(len(vv_rows), 1)
+        self.assertEqual(
+            base64.b64decode(vv_rows[0].query_b64).decode("utf-8"),
+            "UPDATE appdb.script_store SET body='updated groovy' WHERE id=10",
+        )
+
+        # 3. End-to-end JSON & CSV output include thread_id and query_b64
+        with tempfile.TemporaryDirectory(prefix="mh_qb64_") as tmp:
+            bin_p = os.path.join(tmp, "mysql-bin.000001")
+            with open(bin_p, "wb") as fh:
+                fh.write(bh.BINLOG_MAGIC + b"\x00" * 64)
+            mock_mbl = os.path.join(tmp, "mysqlbinlog")
+            with open(mock_mbl, "w", encoding="utf-8") as fh:
+                fh.write(
+                    f"#!{sys.executable}\n"
+                    "import sys\n"
+                    f"sys.stdout.buffer.write({stream!r})\n"
+                )
+            os.chmod(mock_mbl, os.stat(mock_mbl).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            out_csv = os.path.join(tmp, "events.csv")
+            rc = bh.main([bin_p, "--mysqlbinlog", mock_mbl, "-k", "groovy", "-w", "1", "--no-tui", "-o", out_csv])
+            self.assertEqual(rc, 0)
+            with open(out_csv, encoding="utf-8", newline="") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertTrue(rows)
+            self.assertIn("thread_id", rows[0])
+            self.assertIn("query_b64", rows[0])
+            cu_row = [r for r in rows if r["category"] == "user_created"][0]
+            self.assertEqual(cu_row["thread_id"], "42")
+            self.assertEqual(
+                base64.b64decode(cu_row["query_b64"]).decode("utf-8"),
+                "CREATE USER 'audit_user'@'%' IDENTIFIED BY 'Secret123!'",
+            )
 
 
 if __name__ == "__main__":
