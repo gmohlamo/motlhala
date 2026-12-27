@@ -724,6 +724,261 @@ class TestPayloadsAndBrowser(unittest.TestCase):
             self.assertEqual(c_rows[0]["hostname"], "web01")
             self.assertEqual(c_rows[0]["b64_max_depth"], "2")
 
+    def test_browse_focus_column_list_and_preview(self) -> None:
+        b64_cmd = base64.b64encode(b"whoami && id > /tmp/check").decode("ascii")
+        with tempfile.TemporaryDirectory(prefix="mh_focus_") as tmp:
+            def_csv = os.path.join(tmp, "defender.csv")
+            with open(def_csv, "w", encoding="utf-8", newline="") as fh:
+                w = csv.writer(fh)
+                w.writerow(["Timestamp", "DeviceId", "DeviceName", "Account", "CommandLine"])
+                w.writerow(["2026-12-27 10:00:00Z", "dev-uuid-000111222333", "web01", "svc_app", f"powershell -enc {b64_cmd}"])
+                w.writerow(["2026-12-27 10:01:00Z", "dev-uuid-999888777666", "db01", "mysql", "mysqld --user=mysql"])
+
+            # 1. iter_records_from_file extracts focus_text while preserving full flattened row in line
+            recs = lh.load_records_from_file(def_csv, focus_col="CommandLine")
+            self.assertEqual(len(recs), 2)
+            self.assertEqual(recs[0].focus_text, f"powershell -enc {b64_cmd}")
+            self.assertIn("dev-uuid-000111222333", recs[0].line)
+
+            # Unknown focus column fails clearly listing available headers
+            with self.assertRaises(ValueError) as ctx:
+                lh.load_records_from_file(def_csv, focus_col="NoSuchColumn")
+            self.assertIn("CommandLine", str(ctx.exception))
+
+            # 2. ExternalMatchStore disk spill preserves focus_text
+            with lh.ExternalMatchStore(sort_order="asc", chunk_size=1, cache_dir=tmp) as store:
+                for r in recs:
+                    store.add(r)
+                self.assertGreaterEqual(store.spilled_runs, 1)
+                spilled = list(store.iter_sorted())
+            self.assertEqual([r.focus_text for r in spilled], [r.focus_text for r in recs])
+
+            # 3. launch_fzf_browser puts CommandLine right after [ts] [host] and forwards --focus-col
+            seen_cmds = []
+            seen_stdins = []
+
+            def fake_run(cmd, stdin=None, **kwargs):
+                seen_cmds.append(list(cmd))
+                seen_stdins.append(stdin.read() if stdin is not None else "")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch("shutil.which", return_value="/usr/bin/fzf"), mock.patch("subprocess.run", side_effect=fake_run):
+                rc = lh.launch_fzf_browser(
+                    recs,
+                    source_label="defender",
+                    case_sensitive=False,
+                    use_color=False,
+                    focus_col="CommandLine",
+                )
+            self.assertEqual(rc, 0)
+            lines_in = seen_stdins[0].splitlines()
+            self.assertEqual(len(lines_in), 2)
+            disp0 = lines_in[0].split("\t", 2)[2]
+            self.assertTrue(disp0.endswith(f"powershell -enc {b64_cmd}"), disp0)
+            self.assertNotIn("dev-uuid-000111222333", disp0)
+            self.assertNotIn("Account=", disp0)
+
+            cmd0 = seen_cmds[0]
+            self.assertTrue(any(a.startswith("--preview=") and "--focus-col CommandLine" in a for a in cmd0), cmd0)
+            self.assertTrue(any(a.startswith("--bind=enter:execute(") and "--focus-col CommandLine" in a for a in cmd0), cmd0)
+            self.assertTrue(any(a.startswith("--border-label=") and "focus=CommandLine" in a for a in cmd0), cmd0)
+
+            # 4. format_expanded_record renders Focused Column block ahead of Pretty-Printed
+            #    and decodes Base64 inside focus_text even when absent from line
+            focus_only_rec = lh.LogMatch(
+                file="hits.csv",
+                line_no=5,
+                ts="2026-12-27 10:00:00",
+                keyword="k",
+                match_text="k",
+                line="plain outer line without b64",
+                focus_text=f"cmd={b64_cmd}",
+            )
+            rendered = lh.format_expanded_record(
+                focus_only_rec,
+                index=1,
+                total=1,
+                use_color=False,
+                decode_b64=True,
+                focus_col="decoded_line",
+            )
+            self.assertIn("Focus   : decoded_line", rendered)
+            self.assertIn("── Focused Column (decoded_line) ──", rendered)
+            self.assertIn("whoami && id > /tmp/check", rendered)
+            self.assertLess(
+                rendered.index("── Focused Column (decoded_line) ──"),
+                rendered.index("── Pretty-Printed"),
+            )
+
+            # 5. build_curses_list_rows searches focus_text
+            self.assertEqual(lh.build_curses_list_rows([focus_only_rec], b64_cmd[:10]), [0])
+
+    def test_browse_mode_ctrl_n_notes_dialog_preview_and_persistence(self) -> None:
+        script = os.path.abspath(lh.__file__)
+        b64_payload = base64.b64encode(b"id && uname -a").decode("ascii")
+        matches = [
+            lh.LogMatch(
+                file="web.log", line_no=1, ts="2026-12-27 09:00:00", keyword="ioc", match_text="ioc",
+                line=f"2026-12-27 09:00:00 ioc p={b64_payload}",
+                ts_epoch=1798354800.0, source="nginx", hostname="web01", notes="existing",
+            ),
+            lh.LogMatch(
+                file="app.log", line_no=2, ts="2026-12-27 09:01:00", keyword="ioc", match_text="ioc",
+                line="2026-12-27 09:01:00 ioc suspicious POST /exec",
+                ts_epoch=1798354860.0, source="jboss", hostname="app01",
+            ),
+            lh.LogMatch(
+                file="db.log", line_no=3, ts="2026-12-27 09:02:00", keyword="ioc", match_text="ioc",
+                line="2026-12-27 09:02:00 ioc query SELECT 1",
+                ts_epoch=1798354920.0, source="mysql", hostname="db01",
+            ),
+        ]
+
+        # 1. launch_fzf_browser wires ctrl-n, --_triage-state, and initial [NOTE: ...] badge without mutating clean input
+        seen_cmds = []
+        seen_stdins = []
+
+        def fake_run(cmd, stdin=None, **kwargs):
+            seen_cmds.append(list(cmd))
+            seen_stdins.append(stdin.read() if stdin is not None else "")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch("shutil.which", return_value="/usr/bin/fzf"), mock.patch("subprocess.run", side_effect=fake_run):
+            rc = lh.launch_fzf_browser(matches, source_label="notes_test", case_sensitive=False, use_color=False)
+        self.assertEqual(rc, 0)
+        cmd0 = seen_cmds[0]
+        self.assertTrue(any(a.startswith("--bind=ctrl-n:execute(") and "--_triage note" in a and "--_triage refresh" in a for a in cmd0), cmd0)
+        self.assertTrue(any(a.startswith("--preview=") and "--_triage-state" in a for a in cmd0), cmd0)
+        self.assertTrue(any(a.startswith("--header=") and "Ctrl-N: note" in a for a in cmd0), cmd0)
+        self.assertIn("[NOTE: existing]", seen_stdins[0].splitlines()[0])
+
+        # 2. Exercise --_triage note (set, multi-row, + append, clear), refresh idempotence, preview, save CSV/SQLite/decoded
+        with tempfile.TemporaryDirectory(prefix="mh_notes_") as tmp:
+            idx_path = os.path.join(tmp, "records.jsonl")
+            fzf_in = os.path.join(tmp, "fzf_input.txt")
+            state_path = os.path.join(tmp, "triage_state.json")
+            saved_csv = os.path.join(tmp, "noted.csv")
+            saved_db = os.path.join(tmp, "noted.db")
+            saved_dec = os.path.join(tmp, "noted_decoded.csv")
+
+            offsets = []
+            with open(idx_path, "wb") as ifh, open(fzf_in, "w", encoding="utf-8") as ffh:
+                for i, m in enumerate(matches, 1):
+                    off = ifh.tell()
+                    offsets.append(off)
+                    rec = {
+                        "idx": i, "total": len(matches), "file": m.file, "line_no": m.line_no,
+                        "ts": m.ts, "ts_epoch": m.ts_epoch, "keyword": m.keyword, "match": m.match_text,
+                        "line": m.line, "context_before": [], "context_after": [], "case_sensitive": False,
+                        "source": m.source, "hostname": m.hostname, "notes": m.notes,
+                    }
+                    ifh.write((json.dumps(rec) + "\n").encode("utf-8"))
+                    ffh.write(f"{i}\t{off}\t{m.line}\n")
+
+            lh._save_triage_state(state_path, {
+                "removed": [], "history": [], "dirty": False, "notes_dirty": False,
+                "notes": {str(offsets[0]): "existing"},
+                "default_save_path": saved_csv, "last_saved_path": "",
+                "default_decoded_path": saved_dec, "last_decoded_path": "",
+            })
+
+            def _run_note(target_offs: list[int], text: str) -> None:
+                off_f = os.path.join(tmp, "note_offs.txt")
+                with open(off_f, "w", encoding="utf-8") as ofh:
+                    for o in target_offs:
+                        ofh.write(f"{o}\n")
+                p = subprocess.run(
+                    [sys.executable, "-B", script, "--_triage", "note", state_path, idx_path, off_f, "--no-tui"],
+                    input=f"{text}\n", capture_output=True, text=True,
+                )
+                self.assertEqual(p.returncode, 0, p.stderr)
+
+            # Set note on row 2, append on row 1, multi-tag rows 2 & 3, clear row 3
+            _run_note([offsets[1]], "confirmed web shell")
+            _run_note([offsets[0]], "+ decoded payload")
+            _run_note([offsets[1], offsets[2]], "+ escalated_triage")
+            _run_note([offsets[2]], "clear")
+
+            st_after = lh._load_triage_state(state_path)
+            self.assertTrue(st_after["notes_dirty"])
+            self.assertEqual(st_after["notes"][str(offsets[0])], "existing; decoded payload")
+            self.assertEqual(st_after["notes"][str(offsets[1])], "confirmed web shell; escalated_triage")
+            self.assertEqual(st_after["notes"][str(offsets[2])], "")
+
+            # Refresh twice -> badges appear cleanly with ZERO duplication
+            r1 = subprocess.run(
+                [sys.executable, "-B", script, "--_triage", "refresh", state_path, fzf_in],
+                capture_output=True, text=True,
+            )
+            r2 = subprocess.run(
+                [sys.executable, "-B", script, "--_triage", "refresh", state_path, fzf_in],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertEqual(r1.stdout, r2.stdout)
+            ref_lines = r1.stdout.splitlines()
+            self.assertEqual(ref_lines[0].count("[NOTE:"), 1)
+            self.assertIn("[NOTE: existing; decoded payload]", ref_lines[0])
+            self.assertEqual(ref_lines[1].count("[NOTE:"), 1)
+            self.assertIn("[NOTE: confirmed web shell; escalated_triage]", ref_lines[1])
+            self.assertNotIn("[NOTE:", ref_lines[2])
+
+            # Preview overlays live note from --_triage-state
+            prev = subprocess.run(
+                [
+                    sys.executable, "-B", script, "--_preview", idx_path, str(offsets[1]),
+                    "--_triage-state", state_path, "--no-color",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(prev.returncode, 0, prev.stderr)
+            self.assertIn("Note    : confirmed web shell; escalated_triage", prev.stdout)
+
+            # Save to CSV, SQLite (+ FTS5), and decoded CSV
+            p_sc = subprocess.run(
+                [sys.executable, "-B", script, "--_triage", "save", state_path, idx_path, "--save-cleaned", saved_csv, "--no-tui"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            )
+            self.assertEqual(p_sc.returncode, 0, p_sc.stderr)
+            self.assertFalse(lh._load_triage_state(state_path)["notes_dirty"])
+
+            p_sd = subprocess.run(
+                [sys.executable, "-B", script, "--_triage", "save-decoded", state_path, idx_path, "--decode-csv", saved_dec, "--no-tui"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            )
+            self.assertEqual(p_sd.returncode, 0, p_sd.stderr)
+
+            p_sq = subprocess.run(
+                [sys.executable, "-B", script, "--_triage", "save", state_path, idx_path, "--save-cleaned", saved_db, "--no-tui"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            )
+            self.assertEqual(p_sq.returncode, 0, p_sq.stderr)
+
+            # Reload CSV, decoded CSV, and SQLite DB and verify notes survived round-trip
+            reloaded_csv = lh.load_records_from_file(saved_csv)
+            self.assertEqual(reloaded_csv[0].notes, "existing; decoded payload")
+            self.assertEqual(reloaded_csv[1].notes, "confirmed web shell; escalated_triage")
+            self.assertEqual(reloaded_csv[2].notes, "")
+
+            with open(saved_dec, encoding="utf-8", newline="") as dfh:
+                dec_rows = list(csv.DictReader(dfh))
+            self.assertEqual(dec_rows[0]["notes"], "existing; decoded payload")
+            self.assertIn("id && uname -a", dec_rows[0]["decoded_line"])
+            self.assertEqual(dec_rows[1]["notes"], "confirmed web shell; escalated_triage")
+
+            reloaded_db = lh.load_records_from_file(saved_db)
+            self.assertEqual([r.notes for r in reloaded_db], [r.notes for r in reloaded_csv])
+
+            # FTS5 indexes analyst notes directly
+            conn = sqlite3.connect(saved_db)
+            try:
+                hits = conn.execute(
+                    "SELECT m.hostname FROM matches_fts f JOIN matches m ON m.id = f.rowid WHERE matches_fts MATCH 'escalated_triage'"
+                ).fetchall()
+            finally:
+                conn.close()
+            self.assertEqual(hits, [("app01",)])
+
 
 if __name__ == "__main__":
     unittest.main()

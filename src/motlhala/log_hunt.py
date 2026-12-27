@@ -252,6 +252,8 @@ class LogMatch:
     ts_epoch: Optional[float] = None
     source: str = ""
     hostname: str = ""
+    focus_text: str = ""
+    notes: str = ""
 
     def to_dict(self, include_context: bool) -> Dict[str, object]:
         d: Dict[str, object] = {
@@ -267,6 +269,8 @@ class LogMatch:
             d["hostname"] = self.hostname
         if self.source:
             d["source"] = self.source
+        if self.notes:
+            d["notes"] = self.notes
         if include_context:
             d["context_before"] = self.context_before
             d["context_after"] = self.context_after
@@ -277,6 +281,7 @@ class LogMatch:
         include_context: bool,
         include_source: bool = False,
         include_hostname: bool = False,
+        include_notes: bool = False,
     ) -> List[object]:
         row: List[object] = []
         if include_hostname:
@@ -294,6 +299,8 @@ class LogMatch:
         if include_context:
             row.append("\n".join(self.context_before))
             row.append("\n".join(self.context_after))
+        if include_notes:
+            row.append(self.notes)
         return row
 
 
@@ -1733,6 +1740,10 @@ class ExternalMatchStore:
             "s": m.source,
             "h": m.hostname,
         }
+        if m.focus_text:
+            obj["ft"] = m.focus_text
+        if m.notes:
+            obj["nt"] = m.notes
         return (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
     @staticmethod
@@ -1750,6 +1761,8 @@ class ExternalMatchStore:
             ts_epoch=obj.get("e"),
             source=str(obj.get("s") or ""),
             hostname=str(obj.get("h") or ""),
+            focus_text=str(obj.get("ft") or ""),
+            notes=str(obj.get("nt") or ""),
         )
 
     def _ensure_tmpdir(self) -> str:
@@ -1966,7 +1979,8 @@ def _write_sqlite_db(
                 match_text TEXT NOT NULL,
                 line TEXT NOT NULL,
                 context_before TEXT NOT NULL,
-                context_after TEXT NOT NULL
+                context_after TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS errors (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1984,6 +1998,8 @@ def _write_sqlite_db(
                     conn.execute(f"ALTER TABLE {tbl_name} ADD COLUMN run_id INTEGER")
                 if tbl_name == "matches" and "hostname" not in cols:
                     conn.execute("ALTER TABLE matches ADD COLUMN hostname TEXT NOT NULL DEFAULT ''")
+                if tbl_name == "matches" and "notes" not in cols:
+                    conn.execute("ALTER TABLE matches ADD COLUMN notes TEXT NOT NULL DEFAULT ''")
 
         cur = conn.execute(
             """
@@ -2017,10 +2033,10 @@ def _write_sqlite_db(
 
         insert_sql = (
             "INSERT INTO matches "
-            "(run_id, ts, ts_epoch, hostname, source, file, line_no, keyword, match_text, line, context_before, context_after) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "(run_id, ts, ts_epoch, hostname, source, file, line_no, keyword, match_text, line, context_before, context_after, notes) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
-        batch: List[Tuple[int, str, Optional[float], str, str, str, int, str, str, str, str, str]] = []
+        batch: List[Tuple[int, str, Optional[float], str, str, str, int, str, str, str, str, str, str]] = []
         for m in matches_iter:
             batch.append((
                 run_id,
@@ -2035,6 +2051,7 @@ def _write_sqlite_db(
                 m.line,
                 "\n".join(m.context_before),
                 "\n".join(m.context_after),
+                m.notes,
             ))
             if len(batch) >= 5000:
                 conn.executemany(insert_sql, batch)
@@ -2060,12 +2077,12 @@ def _write_sqlite_db(
             ).fetchone()
             if fts_tbl is not None:
                 fts_cols = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(matches_fts)").fetchall()}
-                if "hostname" not in fts_cols:
+                if "hostname" not in fts_cols or "notes" not in fts_cols:
                     conn.execute("DROP TABLE IF EXISTS matches_fts")
             conn.executescript(
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS matches_fts USING fts5(
-                    hostname, source, file, keyword, match_text, line,
+                    hostname, source, file, keyword, match_text, line, notes,
                     content='matches', content_rowid='id'
                 );
                 INSERT INTO matches_fts(matches_fts) VALUES('rebuild');
@@ -3058,9 +3075,16 @@ def format_expanded_record(
     parser_spec: Optional[str] = None,
     shell_path: Optional[str] = None,
     max_width: Optional[int] = None,
+    focus_col: Optional[str] = None,
 ) -> str:
     """Render an expanded multi-format inspection view for interactive fzf/curses preview."""
     fmt_label, body_lines = prettify_log_payload(m.line, context_after=m.context_after)
+    focus_col_clean = (focus_col or "").strip()
+    focus_val = (
+        m.focus_text
+        if m.focus_text
+        else (_extract_field_from_line(m.line, focus_col_clean) if focus_col_clean else "")
+    )
     ts_label = m.ts if m.ts else "undated"
     q_terms = _parse_fzf_query_terms(query)
     hl = (
@@ -3088,6 +3112,10 @@ def format_expanded_record(
         lines.append(f"Host    : {c_green}{m.hostname}{c_reset}")
     if m.source:
         lines.append(f"Source  : {c_mag}{m.source}{c_reset}")
+    if focus_col_clean:
+        lines.append(f"Focus   : {c_cyan}{focus_col_clean}{c_reset}")
+    if m.notes:
+        lines.append(f"Note    : {c_mag}{c_bold}{m.notes}{c_reset}")
     lines.extend([
         f"File    : {m.file}:{m.line_no}",
         f"Keyword : {c_yellow}{m.keyword}{c_reset}" + (f"  (Match: {m.match_text})" if m.match_text and m.match_text != m.keyword else ""),
@@ -3168,6 +3196,22 @@ def format_expanded_record(
         )
     elif decode_b64:
         decoded_list = _payloads.extract_base64_payloads(m.line, max_depth=b64_depth)
+
+    if decode_b64 and focus_val and focus_val != m.line:
+        seen_fsha = {p.sha256 for p in decoded_list}
+        for fp in _payloads.extract_base64_payloads(focus_val, max_depth=b64_depth):
+            if fp.sha256 not in seen_fsha:
+                seen_fsha.add(fp.sha256)
+                fp.source_label = f"focus:{fp.source_label}"
+                decoded_list.append(fp)
+
+    if focus_col_clean:
+        lines.append(f"{c_bold}── Focused Column ({focus_col_clean}) ──{c_reset}")
+        if focus_val:
+            _render_pretty_block(focus_val, lines)
+        else:
+            lines.append(f"  {c_dim}(empty){c_reset}")
+        lines.append("")
 
     if parsed_res is not None:
         lines.append(f"{c_bold}── Parsed Output ({parser_kind}) ──{c_reset}")
@@ -3879,6 +3923,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Interactive browser backend for --browse (default: auto, prefers fzf with ncurses fallback).",
     )
     parser.add_argument(
+        "--focus-col",
+        "--browse-col",
+        "--display-col",
+        dest="focus_col",
+        default=None,
+        metavar="COLUMN",
+        help="Focus on a specific CSV column (or JSON key / embedded field in 'line') as the primary text shown and searched in --browse list and preview.",
+    )
+    parser.add_argument(
         "--fuzzy",
         action="store_true",
         help="Use fuzzy character matching in the fzf browser instead of exact substring matching (default: exact).",
@@ -3992,6 +4045,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--_triage",
         nargs="+",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--_triage-state",
+        dest="_triage_state",
+        default=None,
         help=argparse.SUPPRESS,
     )
     parser.add_argument(
@@ -4184,6 +4243,7 @@ def iter_records_from_file(
     filter_hostnames: Optional[Set[str]] = None,
     exclude_hostnames: Optional[Set[str]] = None,
     ts_col: Optional[str] = None,
+    focus_col: Optional[str] = None,
 ) -> Iterator[LogMatch]:
     """Stream saved IOC match entries from CSV (incl. Defender KQL CSV), JSON, JSONL, SQLite, or systemd .journal files."""
     if not os.path.isfile(path):
@@ -4223,6 +4283,8 @@ def iter_records_from_file(
     has_meta_filter = bool(inc_src or exc_src or inc_host or exc_host)
     ts_col_clean = (ts_col or "").strip()
     ts_col_low = ts_col_clean.lower()
+    focus_col_clean = (focus_col or "").strip()
+    focus_col_low = focus_col_clean.lower()
 
     def _resolve_explicit_ts(raw_val: str) -> Tuple[str, Optional[float]]:
         dt = _parse_ts_cell_value(raw_val, fb_year, fb_month, in_tz, out_tz)
@@ -4271,6 +4333,7 @@ def iter_records_from_file(
             mcols = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(matches)").fetchall()}
             host_col_name = "hostname" if "hostname" in mcols else ("host" if "host" in mcols else None)
             host_select = host_col_name if host_col_name else "''"
+            notes_select = "notes" if "notes" in mcols else "''"
             where_clauses: List[str] = []
             params: List[object] = []
             if not ts_col_low and input_tz is None and (start_epoch is not None or end_epoch is not None):
@@ -4315,11 +4378,11 @@ def iter_records_from_file(
             else:
                 order_sql = " ORDER BY id ASC"
             sql = (
-                f"SELECT {host_select}, source, file, line_no, ts, ts_epoch, keyword, match_text, line, context_before, context_after "
+                f"SELECT {host_select}, source, file, line_no, ts, ts_epoch, keyword, match_text, line, context_before, context_after, {notes_select} "
                 f"FROM matches{where_sql}{order_sql}"
             )
             cur = conn.execute(sql, params)
-            for row_host, row_src, row_file, row_lno, row_ts, row_ep, row_kw, row_mt, row_line, row_cb, row_ca in cur:
+            for row_host, row_src, row_file, row_lno, row_ts, row_ep, row_kw, row_mt, row_line, row_cb, row_ca, row_notes in cur:
                 line_s = str(row_line or "")
                 ts_raw = str(row_ts or "")
                 if ts_col_low:
@@ -4338,6 +4401,24 @@ def iter_records_from_file(
                     ep_f = ep_f_opt  # type: ignore[assignment]
                 cb_s = str(row_cb or "")
                 ca_s = str(row_ca or "")
+                focus_s = ""
+                if focus_col_low:
+                    std_map = {
+                        "hostname": str(row_host or ""),
+                        "host": str(row_host or ""),
+                        "source": str(row_src or ""),
+                        "file": str(row_file or ""),
+                        "line_no": str(row_lno or ""),
+                        "ts": resolved_ts,
+                        "keyword": str(row_kw or ""),
+                        "match": str(row_mt or ""),
+                        "match_text": str(row_mt or ""),
+                        "line": line_s,
+                        "context_before": cb_s,
+                        "context_after": ca_s,
+                        "notes": str(row_notes or ""),
+                    }
+                    focus_s = std_map.get(focus_col_low) if focus_col_low in std_map else _extract_field_from_line(line_s, focus_col_clean)
                 rec = LogMatch(
                     file=str(row_file or path),
                     line_no=int(row_lno or 0),
@@ -4350,6 +4431,8 @@ def iter_records_from_file(
                     ts_epoch=ep_f if (ts_col_low or row_ep is not None or input_tz is not None) else None,
                     source=_resolve_src(row_src),
                     hostname=_resolve_host(row_host),
+                    focus_text=focus_s,
+                    notes=str(row_notes or ""),
                 )
                 if not has_meta_filter or _match_passes_filters(rec, inc_src, exc_src, inc_host, exc_host):
                     yield rec
@@ -4395,6 +4478,13 @@ def iter_records_from_file(
             or obj.get("Computer")
             or ""
         )
+        focus_s = ""
+        if focus_col_low:
+            low_obj_f = {str(k).strip().lower(): v for k, v in obj.items()}
+            if focus_col_low in low_obj_f and low_obj_f[focus_col_low] is not None:
+                focus_s = str(low_obj_f[focus_col_low])
+            elif line_s:
+                focus_s = _extract_field_from_line(line_s, focus_col_clean)
         return LogMatch(
             file=file_s,
             line_no=lno,
@@ -4407,6 +4497,8 @@ def iter_records_from_file(
             ts_epoch=ts_ep,
             source=_resolve_src(obj.get("source")),
             hostname=_resolve_host(raw_host),
+            focus_text=focus_s,
+            notes=str(obj.get("notes") or obj.get("note") or ""),
         )
 
     if fmt == "journal":
@@ -4465,13 +4557,17 @@ def iter_records_from_file(
                         yield rec
         return
 
-    with open(path, "r", encoding="utf-8-sig", errors="replace", newline="") as fh:
-        reader = csv.DictReader(fh)
-        fieldnames = [str(f).strip() for f in (reader.fieldnames or []) if f is not None]
+    raw_headers, reader = _excel_export.iter_csv_dicts_resilient(path, encoding="utf-8-sig")
+    if True:
+        fieldnames = [str(f).strip() for f in raw_headers if f is not None]
         low_fields = {f.lower() for f in fieldnames}
         if ts_col_low and ts_col_low not in low_fields and "line" not in low_fields:
             raise ValueError(
                 f"Timestamp column {ts_col_clean!r} not found in CSV headers: {', '.join(fieldnames)}"
+            )
+        if focus_col_low and focus_col_low not in low_fields and "line" not in low_fields:
+            raise ValueError(
+                f"Focus column {focus_col_clean!r} not found in CSV headers: {', '.join(fieldnames)}"
             )
         for idx, row in enumerate(reader, 1):
             low_row = {str(k).strip().lower(): v for k, v in row.items() if k is not None}
@@ -4525,11 +4621,25 @@ def iter_records_from_file(
                     raw_host = str(val).strip()
                     break
 
+            notes_s = ""
+            for n_col in ("notes", "note", "analyst_notes", "comment", "comments"):
+                val = low_row.get(n_col)
+                if val is not None and str(val).strip():
+                    notes_s = str(val).strip()
+                    break
+
             if ts_col_low:
                 raw_col_ts = ts_s if ts_col_low in low_fields else _extract_field_from_line(line_s, ts_col_clean)
                 resolved_ts, ts_ep = _resolve_explicit_ts(raw_col_ts)
             else:
                 resolved_ts, ts_ep = _resolve_ts(ts_s, line_s, prefer_ts_col=not has_line_col)
+            focus_s = ""
+            if focus_col_low:
+                focus_s = (
+                    str(low_row.get(focus_col_low) or "")
+                    if focus_col_low in low_fields
+                    else _extract_field_from_line(line_s, focus_col_clean)
+                )
             rec = LogMatch(
                 file=file_s,
                 line_no=lno,
@@ -4542,6 +4652,8 @@ def iter_records_from_file(
                 ts_epoch=ts_ep,
                 source=_resolve_src(low_row.get("source")),
                 hostname=_resolve_host(raw_host),
+                focus_text=focus_s,
+                notes=notes_s,
             )
             if not has_meta_filter or _match_passes_filters(rec, inc_src, exc_src, inc_host, exc_host):
                 yield rec
@@ -4562,6 +4674,7 @@ def load_records_from_file(
     filter_hostnames: Optional[Set[str]] = None,
     exclude_hostnames: Optional[Set[str]] = None,
     ts_col: Optional[str] = None,
+    focus_col: Optional[str] = None,
 ) -> List[LogMatch]:
     """Load saved IOC match entries from CSV, JSON, or JSONL output files."""
     return list(
@@ -4580,6 +4693,7 @@ def load_records_from_file(
             filter_hostnames=filter_hostnames,
             exclude_hostnames=exclude_hostnames,
             ts_col=ts_col,
+            focus_col=focus_col,
         )
     )
 
@@ -4603,6 +4717,7 @@ def merge_output_files(
     filter_hostnames: Optional[Set[str]] = None,
     exclude_hostnames: Optional[Set[str]] = None,
     ts_col: Optional[str] = None,
+    focus_col: Optional[str] = None,
 ) -> Tuple[List[LogMatch], List[Tuple[str, str]], List[Dict[str, str]]]:
     """Load, tag with source aliases, date-filter, and sort records from multiple output files."""
     sources_resolved: List[Tuple[str, str]] = []
@@ -4631,6 +4746,7 @@ def merge_output_files(
                     filter_hostnames=filter_hostnames,
                     exclude_hostnames=exclude_hostnames,
                     ts_col=ts_col,
+                    focus_col=focus_col,
                 ):
                     if start_ep is not None or end_ep is not None:
                         if m.ts_epoch is None:
@@ -4872,49 +4988,48 @@ def fix_file_timestamps(
                     out_fh.write(json.dumps(sum_obj, ensure_ascii=False) + "\n")
 
         else:
-            with open(abs_in, "r", encoding="utf-8-sig", errors="replace", newline="") as fh:
-                reader = csv.DictReader(fh)
-                orig_fields = [str(f) for f in (reader.fieldnames or []) if f is not None]
-                if not orig_fields:
-                    raise ValueError(f"CSV file {abs_in!r} has no header columns.")
-                low_to_orig = {f.strip().lower(): f for f in orig_fields}
-                has_ts_hdr = "ts" in low_to_orig
-                has_line_hdr = "line" in low_to_orig
-                if ts_col_low and ts_col_low not in low_to_orig and not has_line_hdr:
-                    raise ValueError(
-                        f"Timestamp column {ts_col_clean!r} not found in CSV headers: {', '.join(orig_fields)}"
-                    )
-                ts_hdr_name = low_to_orig["ts"] if has_ts_hdr else "ts"
-                out_fields = list(orig_fields) if has_ts_hdr else ["ts", *orig_fields]
+            orig_fields_raw, reader = _excel_export.iter_csv_dicts_resilient(abs_in, encoding="utf-8-sig")
+            orig_fields = [str(f) for f in orig_fields_raw if f is not None]
+            if not orig_fields:
+                raise ValueError(f"CSV file {abs_in!r} has no header columns.")
+            low_to_orig = {f.strip().lower(): f for f in orig_fields}
+            has_ts_hdr = "ts" in low_to_orig
+            has_line_hdr = "line" in low_to_orig
+            if ts_col_low and ts_col_low not in low_to_orig and not has_line_hdr:
+                raise ValueError(
+                    f"Timestamp column {ts_col_clean!r} not found in CSV headers: {', '.join(orig_fields)}"
+                )
+            ts_hdr_name = low_to_orig["ts"] if has_ts_hdr else "ts"
+            out_fields = list(orig_fields) if has_ts_hdr else ["ts", *orig_fields]
 
-                sortable_csv: List[Tuple[int, Optional[float], object]] = []
-                for idx, row in enumerate(reader):
-                    total_n += 1
-                    low_row = {str(k).strip().lower(): ("" if v is None else str(v)) for k, v in row.items() if k is not None}
-                    old_ts = low_row.get("ts", "")
-                    line_s = low_row.get("line", "") if has_line_hdr else ""
+            sortable_csv: List[Tuple[int, Optional[float], object]] = []
+            for idx, row in enumerate(reader):
+                total_n += 1
+                low_row = {str(k).strip().lower(): ("" if v is None else str(v)) for k, v in row.items() if k is not None}
+                old_ts = low_row.get("ts", "")
+                line_s = low_row.get("line", "") if has_line_hdr else ""
 
-                    if ts_col_low:
-                        raw_col = low_row.get(ts_col_low, "").strip() if ts_col_low in low_to_orig else _extract_field_from_line(line_s, ts_col_clean)
-                        new_ts, new_ep = _compute_ts(old_ts, raw_col, line_s, strict_col=True)
-                    else:
-                        cand_val = ""
-                        for c_name in _TS_CSV_CANDIDATES:
-                            if c_name != "ts" and c_name in low_row and low_row[c_name].strip():
-                                cand_val = low_row[c_name].strip()
-                                break
-                        new_ts, new_ep = _compute_ts(old_ts, cand_val, line_s, strict_col=False)
+                if ts_col_low:
+                    raw_col = low_row.get(ts_col_low, "").strip() if ts_col_low in low_to_orig else _extract_field_from_line(line_s, ts_col_clean)
+                    new_ts, new_ep = _compute_ts(old_ts, raw_col, line_s, strict_col=True)
+                else:
+                    cand_val = ""
+                    for c_name in _TS_CSV_CANDIDATES:
+                        if c_name != "ts" and c_name in low_row and low_row[c_name].strip():
+                            cand_val = low_row[c_name].strip()
+                            break
+                    new_ts, new_ep = _compute_ts(old_ts, cand_val, line_s, strict_col=False)
 
-                    if new_ep is not None:
-                        dated_n += 1
-                    else:
-                        undated_n += 1
-                    if new_ts != old_ts:
-                        updated_n += 1
+                if new_ep is not None:
+                    dated_n += 1
+                else:
+                    undated_n += 1
+                if new_ts != old_ts:
+                    updated_n += 1
 
-                    clean_row = {f: ("" if row.get(f) is None else str(row.get(f))) for f in orig_fields}
-                    clean_row[ts_hdr_name] = new_ts
-                    sortable_csv.append((idx, new_ep, clean_row))
+                clean_row = {f: ("" if row.get(f) is None else str(row.get(f))) for f in orig_fields}
+                clean_row[ts_hdr_name] = new_ts
+                sortable_csv.append((idx, new_ep, clean_row))
 
             sorted_csv = _sort_items(sortable_csv)
             with open(tmp_path, "w", encoding="utf-8", newline="") as out_fh:
@@ -4987,62 +5102,61 @@ def cut_csv_column(
     trimmed_n = 0
 
     try:
-        with open(abs_in, "r", encoding="utf-8-sig", errors="replace", newline="") as fh:
-            reader = csv.DictReader(fh)
-            orig_fields = [str(f) for f in (reader.fieldnames or []) if f is not None]
-            if not orig_fields:
-                raise ValueError(f"CSV file {abs_in!r} has no header columns.")
+        orig_fields_raw, reader = _excel_export.iter_csv_dicts_resilient(abs_in, encoding="utf-8-sig")
+        orig_fields = [str(f) for f in orig_fields_raw if f is not None]
+        if not orig_fields:
+            raise ValueError(f"CSV file {abs_in!r} has no header columns.")
 
-            low_to_orig = {f.strip().lower(): f for f in orig_fields}
-            if cut_col is not None and cut_col.strip():
-                col_key = cut_col.strip().lower()
-                if col_key not in low_to_orig:
-                    raise ValueError(
-                        f"Column {cut_col!r} not found in CSV headers: {', '.join(orig_fields)}"
-                    )
-                target_hdr = low_to_orig[col_key]
-            elif "line" in low_to_orig:
-                target_hdr = low_to_orig["line"]
-            else:
+        low_to_orig = {f.strip().lower(): f for f in orig_fields}
+        if cut_col is not None and cut_col.strip():
+            col_key = cut_col.strip().lower()
+            if col_key not in low_to_orig:
                 raise ValueError(
-                    f"Column 'line' not found in {os.path.basename(abs_in)!r}. "
-                    f"Please specify the target column with --cut-col COLUMN "
-                    f"(available: {', '.join(orig_fields)})."
+                    f"Column {cut_col!r} not found in CSV headers: {', '.join(orig_fields)}"
                 )
+            target_hdr = low_to_orig[col_key]
+        elif "line" in low_to_orig:
+            target_hdr = low_to_orig["line"]
+        else:
+            raise ValueError(
+                f"Column 'line' not found in {os.path.basename(abs_in)!r}. "
+                f"Please specify the target column with --cut-col COLUMN "
+                f"(available: {', '.join(orig_fields)})."
+            )
 
-            if out_col is not None and out_col.strip():
-                out_hdr_req = out_col.strip()
-            elif target_hdr.strip().lower() == "line":
-                out_hdr_req = "trimmed_line"
-            else:
-                out_hdr_req = f"{target_hdr}_trimmed"
+        if out_col is not None and out_col.strip():
+            out_hdr_req = out_col.strip()
+        elif target_hdr.strip().lower() == "line":
+            out_hdr_req = "trimmed_line"
+        else:
+            out_hdr_req = f"{target_hdr}_trimmed"
 
-            out_hdr_low = out_hdr_req.lower()
-            if out_hdr_low in low_to_orig:
-                out_hdr = low_to_orig[out_hdr_low]
-                out_fields = list(orig_fields)
-            else:
-                out_hdr = out_hdr_req
-                out_fields = [*orig_fields, out_hdr]
+        out_hdr_low = out_hdr_req.lower()
+        if out_hdr_low in low_to_orig:
+            out_hdr = low_to_orig[out_hdr_low]
+            out_fields = list(orig_fields)
+        else:
+            out_hdr = out_hdr_req
+            out_fields = [*orig_fields, out_hdr]
 
-            with open(tmp_path, "w", encoding="utf-8", newline="") as out_fh:
-                cw = csv.DictWriter(out_fh, fieldnames=out_fields)
-                cw.writeheader()
-                for row in reader:
-                    total_n += 1
-                    clean_row = {f: ("" if row.get(f) is None else str(row.get(f))) for f in orig_fields}
-                    val = clean_row.get(target_hdr, "")
-                    earliest: Optional[int] = None
-                    for pat in compiled:
-                        m = pat.search(val)
-                        if m is not None and (earliest is None or m.start() < earliest):
-                            earliest = m.start()
-                    if earliest is not None:
-                        clean_row[out_hdr] = val[:earliest].rstrip()
-                        trimmed_n += 1
-                    else:
-                        clean_row[out_hdr] = val
-                    cw.writerow(clean_row)
+        with open(tmp_path, "w", encoding="utf-8", newline="") as out_fh:
+            cw = csv.DictWriter(out_fh, fieldnames=out_fields)
+            cw.writeheader()
+            for row in reader:
+                total_n += 1
+                clean_row = {f: ("" if row.get(f) is None else str(row.get(f))) for f in orig_fields}
+                val = clean_row.get(target_hdr, "")
+                earliest: Optional[int] = None
+                for pat in compiled:
+                    m = pat.search(val)
+                    if m is not None and (earliest is None or m.start() < earliest):
+                        earliest = m.start()
+                if earliest is not None:
+                    clean_row[out_hdr] = val[:earliest].rstrip()
+                    trimmed_n += 1
+                else:
+                    clean_row[out_hdr] = val
+                cw.writerow(clean_row)
 
         os.replace(tmp_path, dst_path)
     except Exception:
@@ -5079,6 +5193,8 @@ def _read_preview_record(index_file: str, offset: int) -> Tuple[LogMatch, int, i
         ts_epoch=obj.get("ts_epoch"),
         source=str(obj.get("source") or ""),
         hostname=str(obj.get("hostname") or ""),
+        focus_text=str(obj.get("focus_text") or ""),
+        notes=str(obj.get("notes") or ""),
     )
     return m, int(obj.get("idx") or 1), int(obj.get("total") or 1), bool(obj.get("case_sensitive"))
 
@@ -5124,10 +5240,21 @@ def _read_triage_offsets_file(offsets_file: Optional[str]) -> Set[int]:
 
 def _load_triage_state(state_path: str) -> Dict[str, object]:
     if not os.path.isfile(state_path):
-        return {"removed": [], "history": [], "dirty": False, "default_save_path": _default_cleaned_path(None), "last_saved_path": ""}
+        return {
+            "removed": [],
+            "history": [],
+            "notes": {},
+            "dirty": False,
+            "default_save_path": _default_cleaned_path(None),
+            "last_saved_path": "",
+        }
     with open(state_path, "r", encoding="utf-8", errors="replace") as fh:
         data = json.load(fh)
-    return data if isinstance(data, dict) else {"removed": [], "history": [], "dirty": False}
+    if isinstance(data, dict):
+        if not isinstance(data.get("notes"), dict):
+            data["notes"] = {}
+        return data
+    return {"removed": [], "history": [], "notes": {}, "dirty": False}
 
 
 def _save_triage_state(state_path: str, state: Dict[str, object]) -> None:
@@ -5140,19 +5267,36 @@ def _save_triage_state(state_path: str, state: Dict[str, object]) -> None:
     os.replace(tmp_path, state_path)
 
 
+def _annotate_fzf_line_with_note(line: str, note: str) -> str:
+    """Append a concise [NOTE: ...] badge to a single fzf list line without mutating the source file."""
+    clean_note = _single_line_snippet(note, 100)
+    if not clean_note:
+        return line
+    body = line.rstrip("\r\n")
+    eol = line[len(body):]
+    if "\x1b[" in body:
+        badge = f"  \x1b[1;35m[NOTE: {clean_note}]\x1b[0m"
+    else:
+        badge = f"  [NOTE: {clean_note}]"
+    return body + badge + eol
+
+
 def _triage_mutate(
     action: str,
     state_path: str,
     fzf_input_path: str,
     offsets_file: Optional[str] = None,
 ) -> Tuple[List[str], int, int]:
-    """Apply remove / keep-only / undo against triage state and return remaining fzf list lines."""
+    """Apply remove / keep-only / undo / refresh against triage state and return annotated fzf list lines."""
     state = _load_triage_state(state_path)
     removed_set: Set[int] = {int(x) for x in (state.get("removed") or [])}  # type: ignore[union-attr]
     history: List[List[int]] = [
         [int(x) for x in batch] for batch in (state.get("history") or [])  # type: ignore[union-attr]
     ]
+    raw_notes = state.get("notes")
+    notes_map: Dict[str, str] = {str(k): str(v) for k, v in raw_notes.items()} if isinstance(raw_notes, dict) else {}
 
+    mutated = False
     if action == "remove":
         target = _read_triage_offsets_file(offsets_file)
         newly = sorted(target - removed_set)
@@ -5160,6 +5304,7 @@ def _triage_mutate(
             removed_set.update(newly)
             history.append(newly)
             state["dirty"] = True
+            mutated = True
     elif action == "keep-only":
         keep = _read_triage_offsets_file(offsets_file)
         active: Set[int] = set()
@@ -5178,27 +5323,35 @@ def _triage_mutate(
             removed_set.update(newly)
             history.append(newly)
             state["dirty"] = True
+            mutated = True
     elif action == "undo":
         if history:
             last_batch = history.pop()
             removed_set.difference_update(last_batch)
-            state["dirty"] = bool(removed_set)
+            has_any_notes = any(bool(v.strip()) for v in notes_map.values())
+            state["dirty"] = bool(removed_set) or bool(state.get("notes_dirty") and has_any_notes)
+            mutated = True
 
-    state["removed"] = sorted(removed_set)
-    state["history"] = history
-    _save_triage_state(state_path, state)
+    if mutated:
+        state["removed"] = sorted(removed_set)
+        state["history"] = history
+        _save_triage_state(state_path, state)
 
     remaining: List[str] = []
     with open(fzf_input_path, "r", encoding="utf-8", errors="replace") as ffh:
         for ln in ffh:
             parts = ln.rstrip("\r\n").split("\t", 2)
+            off_key = ""
             if len(parts) >= 2:
                 try:
-                    if int(parts[1]) in removed_set:
+                    off_i = int(parts[1])
+                    if off_i in removed_set:
                         continue
+                    off_key = str(off_i)
                 except ValueError:
                     pass
-            remaining.append(ln)
+            note_val = notes_map.get(off_key, "") if off_key else ""
+            remaining.append(_annotate_fzf_line_with_note(ln, note_val) if note_val else ln)
     return remaining, len(remaining), len(removed_set)
 
 
@@ -5223,6 +5376,7 @@ def _write_matches_to_path(matches: Sequence[LogMatch], out_path: str, removed_c
     include_hostname = any(bool(m.hostname) for m in matches)
     include_source = any(bool(m.source) for m in matches)
     include_ctx = any(bool(m.context_before or m.context_after) for m in matches)
+    include_notes = any(bool(m.notes) for m in matches)
     finished_iso = datetime.now().astimezone().isoformat(timespec="seconds")
     summary_obj: Dict[str, object] = {
         "started_at": finished_iso,
@@ -5262,16 +5416,30 @@ def _write_matches_to_path(matches: Sequence[LogMatch], out_path: str, removed_c
             )
             if include_ctx:
                 hdrs.extend(["context_before", "context_after"])
+            if include_notes:
+                hdrs.append("notes")
             cw.writerow(hdrs)
             for m in matches:
-                cw.writerow(m.to_csv_row(include_ctx, include_source=include_source, include_hostname=include_hostname))
+                cw.writerow(
+                    m.to_csv_row(
+                        include_ctx,
+                        include_source=include_source,
+                        include_hostname=include_hostname,
+                        include_notes=include_notes,
+                    )
+                )
     return len(matches)
 
 
-def _read_kept_records(index_path: str, removed_offsets: Set[int]) -> Tuple[List[LogMatch], int]:
-    """Read kept LogMatch records from FZF records.jsonl, skipping removed byte offsets."""
+def _read_kept_records(
+    index_path: str,
+    removed_offsets: Set[int],
+    notes_map: Optional[Dict[str, str]] = None,
+) -> Tuple[List[LogMatch], int]:
+    """Read kept LogMatch records from FZF records.jsonl, applying removed offsets and live notes."""
     kept: List[LogMatch] = []
     removed_actual = 0
+    nmap = notes_map if isinstance(notes_map, dict) else {}
     with open(index_path, "rb") as fh:
         while True:
             off = fh.tell()
@@ -5282,6 +5450,8 @@ def _read_kept_records(index_path: str, removed_offsets: Set[int]) -> Tuple[List
                 removed_actual += 1
                 continue
             obj = json.loads(raw.decode("utf-8", errors="replace"))
+            off_key = str(off)
+            note_val = str(nmap[off_key]) if off_key in nmap else str(obj.get("notes") or "")
             kept.append(
                 LogMatch(
                     file=str(obj.get("file") or ""),
@@ -5295,14 +5465,21 @@ def _read_kept_records(index_path: str, removed_offsets: Set[int]) -> Tuple[List
                     ts_epoch=obj.get("ts_epoch"),
                     source=str(obj.get("source") or ""),
                     hostname=str(obj.get("hostname") or ""),
+                    focus_text=str(obj.get("focus_text") or ""),
+                    notes=note_val,
                 )
             )
     return kept, removed_actual
 
 
-def _write_cleaned_records(index_path: str, removed_offsets: Set[int], out_path: str) -> Tuple[int, int]:
+def _write_cleaned_records(
+    index_path: str,
+    removed_offsets: Set[int],
+    out_path: str,
+    notes_map: Optional[Dict[str, str]] = None,
+) -> Tuple[int, int]:
     """Read kept records from FZF records.jsonl (excluding removed byte offsets) and save to out_path."""
-    kept, removed_actual = _read_kept_records(index_path, removed_offsets)
+    kept, removed_actual = _read_kept_records(index_path, removed_offsets, notes_map=notes_map)
     _write_matches_to_path(kept, out_path, removed_count=removed_actual)
     return len(kept), removed_actual
 
@@ -5317,18 +5494,21 @@ def _write_decoded_records(
     parser_kind: Optional[str] = None,
     parser_spec: Optional[str] = None,
     shell_path: Optional[str] = None,
+    notes_map: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, int, int, int]:
     """Read kept records from FZF records.jsonl and write a recursively decoded CSV."""
-    kept, removed_actual = _read_kept_records(index_path, removed_offsets)
+    kept, removed_actual = _read_kept_records(index_path, removed_offsets, notes_map=notes_map)
     include_hostname = any(bool(m.hostname) for m in kept)
     include_source = any(bool(m.source) for m in kept)
     include_ctx = any(bool(m.context_before or m.context_after) for m in kept)
+    include_notes = any(bool(m.notes) for m in kept)
     rows_written, rows_with_b64, total_payloads = _write_decoded_csv(
         kept,
         out_path,
         include_hostname=include_hostname,
         include_source=include_source,
         include_ctx=include_ctx,
+        include_notes=include_notes,
         max_depth=max_depth,
         decoded_only=decoded_only,
         parser_kind=parser_kind,
@@ -5388,6 +5568,7 @@ def launch_fzf_browser(
     default_save_path: Optional[str] = None,
     default_decoded_path: Optional[str] = None,
     decoded_only: bool = False,
+    focus_col: Optional[str] = None,
 ) -> int:
     fzf_bin = shutil.which("fzf")
     if not fzf_bin:
@@ -5404,24 +5585,22 @@ def launch_fzf_browser(
     with tempfile.TemporaryDirectory(prefix="log_hunt_ui_", dir=cache_dir) as tmpdir:
         index_path = os.path.join(tmpdir, "records.jsonl")
         fzf_input_path = os.path.join(tmpdir, "fzf_input.txt")
+        fzf_initial_path = os.path.join(tmpdir, "fzf_initial.txt")
         state_path = os.path.join(tmpdir, "triage_state.json")
-        _save_triage_state(
-            state_path,
-            {
-                "removed": [],
-                "history": [],
-                "dirty": False,
-                "default_save_path": save_path_eff,
-                "last_saved_path": "",
-                "default_decoded_path": decoded_path_eff,
-                "last_decoded_path": "",
-            },
-        )
         count = 0
+        initial_notes: Dict[str, str] = {}
+        focus_col_clean = (focus_col or "").strip()
         with open(index_path, "wb") as ifh, open(fzf_input_path, "w", encoding="utf-8") as ffh:
             for idx, m in enumerate(matches, 1):
                 count = idx
                 offset = ifh.tell()
+                if m.notes:
+                    initial_notes[str(offset)] = m.notes
+                focus_val = (
+                    m.focus_text
+                    if m.focus_text
+                    else (_extract_field_from_line(m.line, focus_col_clean) if focus_col_clean else "")
+                )
                 rec = {
                     "idx": idx,
                     "total": known_total,
@@ -5437,6 +5616,8 @@ def launch_fzf_browser(
                     "case_sensitive": case_sensitive,
                     "source": m.source,
                     "hostname": m.hostname,
+                    "focus_text": focus_val,
+                    "notes": m.notes,
                 }
                 ifh.write((json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8"))
                 def _clean_tab(val: str) -> str:
@@ -5446,27 +5627,49 @@ def launch_fzf_browser(
                 base_f = _clean_tab(os.path.basename(m.file) or m.file)
                 tag_s = _clean_tab(_format_host_src_tag(m.hostname, m.source))
                 kw_s = _clean_tab(m.keyword)
-                line_for_list = m.line
+                base_line = focus_val if focus_col_clean else m.line
+                line_for_list = base_line if (base_line or not focus_col_clean) else "(empty)"
                 if transform_list and parser_kind and parser_spec:
-                    pres = _payloads.run_line_parser(m.line, rec, parser_kind, parser_spec, shell=shell_path)
+                    pres = _payloads.run_line_parser(base_line or m.line, rec, parser_kind, parser_spec, shell=shell_path)
                     if pres.ok and pres.text:
                         line_for_list = pres.text
                 snip = _single_line_snippet(line_for_list, 4000)
                 if use_color:
                     src_badge = f"\x1b[35m[{tag_s}]\x1b[0m  " if tag_s else ""
-                    disp = (
-                        f"\x1b[36m[{ts_lbl}]\x1b[0m  "
-                        f"{src_badge}"
-                        f"\x1b[33m[{kw_s}]\x1b[0m  "
-                        f"\x1b[2m{base_f}:{m.line_no}\x1b[0m  {snip}"
-                    )
+                    if focus_col_clean:
+                        disp = f"\x1b[36m[{ts_lbl}]\x1b[0m  {src_badge}{snip}"
+                    else:
+                        disp = (
+                            f"\x1b[36m[{ts_lbl}]\x1b[0m  "
+                            f"{src_badge}"
+                            f"\x1b[33m[{kw_s}]\x1b[0m  "
+                            f"\x1b[2m{base_f}:{m.line_no}\x1b[0m  {snip}"
+                        )
                 else:
                     src_badge = f"[{tag_s}]  " if tag_s else ""
-                    disp = f"[{ts_lbl}]  {src_badge}[{kw_s}]  {base_f}:{m.line_no}  {snip}"
+                    if focus_col_clean:
+                        disp = f"[{ts_lbl}]  {src_badge}{snip}"
+                    else:
+                        disp = f"[{ts_lbl}]  {src_badge}[{kw_s}]  {base_f}:{m.line_no}  {snip}"
                 ffh.write(f"{idx}\t{offset}\t{disp}\n")
 
         if count == 0:
             return 0
+
+        _save_triage_state(
+            state_path,
+            {
+                "removed": [],
+                "history": [],
+                "notes": initial_notes,
+                "notes_dirty": False,
+                "dirty": False,
+                "default_save_path": save_path_eff,
+                "last_saved_path": "",
+                "default_decoded_path": decoded_path_eff,
+                "last_decoded_path": "",
+            },
+        )
 
         extra_flags = "" if use_color else " --no-color"
         if not decode_b64:
@@ -5475,6 +5678,8 @@ def launch_fzf_browser(
             extra_flags += f" --b64-depth {b64_depth}"
         if not wrap:
             extra_flags += " --no-wrap"
+        if focus_col_clean:
+            extra_flags += f" --focus-col {shlex.quote(focus_col_clean)}"
         if parser_kind == "python" and parser_spec:
             extra_flags += f" --py-parser {shlex.quote(parser_spec)}"
         elif parser_kind == "shell" and parser_spec:
@@ -5482,13 +5687,14 @@ def launch_fzf_browser(
         if shell_path:
             extra_flags += f" --shell {shlex.quote(shell_path)}"
 
+        triage_state_flag = f" --_triage-state {shlex.quote(state_path)}"
         preview_cmd = (
             f"{shlex.quote(sys.executable)} {shlex.quote(script_path)} "
-            f"--_preview {shlex.quote(index_path)} {{2}}{extra_flags} --_query {{q}}"
+            f"--_preview {shlex.quote(index_path)} {{2}}{extra_flags}{triage_state_flag} --_query {{q}}"
         )
         pager_cmd = (
             f"{shlex.quote(sys.executable)} {shlex.quote(script_path)} "
-            f"--_preview-pager {shlex.quote(index_path)} {{2}}{extra_flags} --_query {{q}}"
+            f"--_preview-pager {shlex.quote(index_path)} {{2}}{extra_flags}{triage_state_flag} --_query {{q}}"
         )
         export_cmd = (
             f"{shlex.quote(sys.executable)} {shlex.quote(script_path)} "
@@ -5505,6 +5711,14 @@ def launch_fzf_browser(
         undo_cmd = (
             f"{shlex.quote(sys.executable)} {shlex.quote(script_path)} "
             f"--_triage undo {shlex.quote(state_path)} {shlex.quote(fzf_input_path)}"
+        )
+        note_cmd = (
+            f"{shlex.quote(sys.executable)} {shlex.quote(script_path)} "
+            f"--_triage note {shlex.quote(state_path)} {shlex.quote(index_path)} {{+f2}}"
+        )
+        refresh_cmd = (
+            f"{shlex.quote(sys.executable)} {shlex.quote(script_path)} "
+            f"--_triage refresh {shlex.quote(state_path)} {shlex.quote(fzf_input_path)}"
         )
         save_cmd = (
             f"{shlex.quote(sys.executable)} {shlex.quote(script_path)} "
@@ -5542,10 +5756,11 @@ def launch_fzf_browser(
             "--delimiter=\t",
             "--with-nth=3..",
             "--tiebreak=index",
-            f"--header={hdr_mode} | Tab/Ctrl-A: mark | Ctrl-D: remove | Alt-K: keep | Ctrl-Z: undo | Ctrl-S: save | Alt-D: decoded CSV | Ctrl-E: export | Ctrl-W: wrap | Enter: expand",
+            f"--header={hdr_mode} | Tab/Ctrl-A: mark | Ctrl-N: note | Ctrl-D: remove | Alt-K: keep | Ctrl-Z: undo | Ctrl-S: save | Alt-D: decoded CSV | Ctrl-E: export | Ctrl-W: wrap | Enter: expand",
             f"--preview={preview_cmd}",
             f"--preview-window={prev_win}",
             "--bind=ctrl-a:toggle-all",
+            f"--bind=ctrl-n:execute({note_cmd})+{reload_act}({refresh_cmd})",
             f"--bind=ctrl-d:{reload_act}({remove_cmd})+{clear_act}",
             f"--bind=alt-k:{reload_act}({keep_cmd})+{clear_act}",
             f"--bind=ctrl-z:{reload_act}({undo_cmd})+{clear_act}",
@@ -5560,7 +5775,8 @@ def launch_fzf_browser(
             "--bind=shift-up:preview-up,shift-down:preview-down",
         ]
         if supports_border_label:
-            fzf_cmd.append(f"--border-label= Log Hunt Browser ({source_label} — {count:,} hits) ")
+            focus_lbl = f", focus={focus_col_clean}" if focus_col_clean else ""
+            fzf_cmd.append(f"--border-label= Log Hunt Browser ({source_label}{focus_lbl} — {count:,} hits) ")
         if wrap and supports_list_wrap:
             fzf_cmd.extend(["--wrap", "--wrap-sign=↳ "])
         if exact:
@@ -5568,17 +5784,29 @@ def launch_fzf_browser(
         if use_color:
             fzf_cmd.append("--ansi")
 
-        with open(fzf_input_path, "r", encoding="utf-8") as fin:
+        stream_in_path = fzf_input_path
+        if initial_notes:
+            init_lines, _, _ = _triage_mutate("refresh", state_path, fzf_input_path)
+            with open(fzf_initial_path, "w", encoding="utf-8") as init_fh:
+                init_fh.writelines(init_lines)
+            stream_in_path = fzf_initial_path
+
+        with open(stream_in_path, "r", encoding="utf-8") as fin:
             proc = subprocess.run(fzf_cmd, stdin=fin)
 
         st = _load_triage_state(state_path)
         rem_offsets = {int(x) for x in (st.get("removed") or [])}  # type: ignore[union-attr]
-        if st.get("dirty") and rem_offsets and sys.stdin.isatty():
+        raw_notes_end = st.get("notes")
+        notes_end: Dict[str, str] = (
+            {str(k): str(v) for k, v in raw_notes_end.items()} if isinstance(raw_notes_end, dict) else {}
+        )
+        notes_dirty_end = bool(st.get("notes_dirty"))
+        if st.get("dirty") and (rem_offsets or notes_dirty_end) and sys.stdin.isatty():
             def_p = str(st.get("last_saved_path") or st.get("default_save_path") or save_path_eff)
             try:
                 sys.stderr.write(
-                    f"\nYou removed {len(rem_offsets):,} row(s) without saving. "
-                    f"Save cleaned output to [{def_p}]? [Y/n/path]: "
+                    f"\nUnsaved changes (removed {len(rem_offsets):,}, noted {sum(1 for v in notes_end.values() if v.strip()):,}). "
+                    f"Save output to [{def_p}]? [Y/n/path]: "
                 )
                 sys.stderr.flush()
                 ans = input().strip()
@@ -5586,7 +5814,7 @@ def launch_fzf_browser(
                 ans = "n"
             if ans.lower() not in ("n", "no"):
                 out_p = def_p if ans.lower() in ("", "y", "yes") else ans
-                kept_n, rem_n = _write_cleaned_records(index_path, rem_offsets, out_p)
+                kept_n, rem_n = _write_cleaned_records(index_path, rem_offsets, out_p, notes_map=notes_end)
                 print(
                     f"Saved {kept_n:,} kept row(s) (removed {rem_n:,}) -> {os.path.abspath(out_p)}",
                     file=sys.stderr,
@@ -5610,6 +5838,8 @@ def build_curses_list_rows(matches: Sequence[LogMatch], query: str) -> List[int]
             m.match_text,
             m.file,
             str(m.line_no),
+            m.focus_text,
+            m.notes,
             m.line,
         ]).lower()
         if all(tok in hay for tok in tokens):
@@ -5632,6 +5862,7 @@ def launch_curses_browser(
     default_save_path: Optional[str] = None,
     default_decoded_path: Optional[str] = None,
     decoded_only: bool = False,
+    focus_col: Optional[str] = None,
 ) -> int:
     try:
         import curses
@@ -5709,9 +5940,54 @@ def launch_curses_browser(
         decoded_path_eff = os.path.abspath(default_decoded_path or _default_decoded_path(None))
         removed_idx: Set[int] = set()
         undo_stack: List[List[int]] = []
+        notes_by_idx: Dict[int, str] = {i: m.notes for i, m in enumerate(matches) if m.notes}
+
+        def _with_live_note(idx_i: int) -> LogMatch:
+            rec_m = matches[idx_i]
+            n_val = notes_by_idx.get(idx_i, rec_m.notes)
+            if n_val == rec_m.notes:
+                return rec_m
+            return LogMatch(
+                file=rec_m.file,
+                line_no=rec_m.line_no,
+                ts=rec_m.ts,
+                keyword=rec_m.keyword,
+                match_text=rec_m.match_text,
+                line=rec_m.line,
+                context_before=list(rec_m.context_before),
+                context_after=list(rec_m.context_after),
+                ts_epoch=rec_m.ts_epoch,
+                source=rec_m.source,
+                hostname=rec_m.hostname,
+                focus_text=rec_m.focus_text,
+                notes=n_val,
+            )
+
+        def _prompt_note_curses(cur_note: str) -> Optional[str]:
+            buf_str = cur_note
+            while True:
+                p_y = max(0, max_y - 1)
+                prompt_txt = f"Note (Enter=save, 'clear'=delete, Esc=cancel)> {buf_str}"
+                try:
+                    stdscr.addnstr(p_y, 0, prompt_txt.ljust(max_x - 1), max_x - 1, curses.A_REVERSE)
+                    stdscr.move(p_y, min(max_x - 1, len(prompt_txt)))
+                except curses.error:
+                    pass
+                stdscr.refresh()
+                kch = stdscr.getch()
+                if kch == 27:
+                    return None
+                if kch in (10, 13):
+                    return buf_str.strip()
+                if kch in (curses.KEY_BACKSPACE, 127, 8):
+                    buf_str = buf_str[:-1]
+                elif kch == 21:
+                    buf_str = ""
+                elif 32 <= kch <= 126:
+                    buf_str += chr(kch)
 
         def _refresh_filtered() -> List[int]:
-            rows = build_curses_list_rows(matches, query)
+            rows = build_curses_list_rows([_with_live_note(i) for i in range(total)], query)
             return [i for i in rows if i not in removed_idx] if removed_idx else rows
 
         def _detail_lines(cur_w: int) -> List[str]:
@@ -5719,7 +5995,7 @@ def launch_curses_browser(
                 return ["(no matching entries)"]
             m_idx = filtered[sel]
             txt = format_expanded_record(
-                matches[m_idx],
+                _with_live_note(m_idx),
                 index=m_idx + 1,
                 total=total,
                 use_color=has_clr,
@@ -5731,6 +6007,7 @@ def launch_curses_browser(
                 parser_spec=parser_spec,
                 shell_path=shell_path,
                 max_width=max(24, cur_w - 2),
+                focus_col=focus_col,
             )
             return txt.splitlines()
 
@@ -5791,7 +6068,7 @@ def launch_curses_browser(
 
             # Header + search prompt
             hdr = f" Log Hunt Browser ({source_label}) | {len(filtered):,}/{total:,} matches " + (f"(removed {len(removed_idx):,}) " if removed_idx else "") + (f"| {status_msg}" if status_msg else "")
-            help_line = " Enter: expand | Ctrl-D: remove | Ctrl-Z: undo | Ctrl-S: save CSV | Ctrl-B: decoded CSV | Ctrl-E: export | Tab: preview | Esc: quit "
+            help_line = " Enter: expand | Ctrl-N: note | Ctrl-D: remove | Ctrl-Z: undo | Ctrl-S: save CSV | Ctrl-B: decoded CSV | Ctrl-E: export | Tab: preview | Esc: quit "
             stdscr.addnstr(0, 0, hdr.ljust(max_x - 1), max_x - 1, curses.A_REVERSE)
             stdscr.addnstr(1, 0, f"Search> {query}", max_x - 1)
             stdscr.addnstr(2, 0, help_line, max_x - 1, curses.A_DIM)
@@ -5823,7 +6100,15 @@ def launch_curses_browser(
                 tag_lbl = _format_host_src_tag(m.hostname, m.source)
                 src_lbl = f"[{tag_lbl}] " if tag_lbl else ""
                 base_f = os.path.basename(m.file) or m.file
-                line_str = f"[{ts_lbl}] {src_lbl}[{m.keyword}] {base_f}:{m.line_no}  {_single_line_snippet(m.line, max(20, max_x - 40))}"
+                focus_col_clean_c = (focus_col or "").strip()
+                if focus_col_clean_c:
+                    fval_c = m.focus_text if m.focus_text else _extract_field_from_line(m.line, focus_col_clean_c)
+                    line_str = f"[{ts_lbl}] {src_lbl}{_single_line_snippet(fval_c or '(empty)', max(20, max_x - 24))}"
+                else:
+                    line_str = f"[{ts_lbl}] {src_lbl}[{m.keyword}] {base_f}:{m.line_no}  {_single_line_snippet(m.line, max(20, max_x - 40))}"
+                cur_note_c = notes_by_idx.get(filtered[fi], "")
+                if cur_note_c:
+                    line_str += f"  [NOTE: {_single_line_snippet(cur_note_c, 60)}]"
                 attr = curses.A_REVERSE if fi == sel else curses.A_NORMAL
                 stdscr.addnstr(3 + r, 0, line_str.ljust(max_x - 1), max_x - 1, attr)
 
@@ -5860,6 +6145,16 @@ def launch_curses_browser(
                     shell=shell_path,
                 )
                 status_msg = f"Exported {len(exp_res)} file(s) -> {exp_dir_eff}"
+            elif ch == 14 and filtered:  # Ctrl-N add/edit note
+                n_idx = filtered[sel]
+                new_note = _prompt_note_curses(notes_by_idx.get(n_idx, ""))
+                if new_note is not None:
+                    if new_note.lower() in ("clear", "-", ""):
+                        notes_by_idx.pop(n_idx, None)
+                        status_msg = f"Cleared note on row #{n_idx + 1}"
+                    else:
+                        notes_by_idx[n_idx] = new_note
+                        status_msg = f"Saved note on row #{n_idx + 1}"
             elif ch == 4 and filtered:  # Ctrl-D remove current row
                 rm_i = filtered[sel]
                 removed_idx.add(rm_i)
@@ -5873,17 +6168,18 @@ def launch_curses_browser(
                 filtered = _refresh_filtered()
                 status_msg = f"Restored {len(last_b)} row(s)"
             elif ch == 19:  # Ctrl-S save cleaned CSV
-                kept_rows = [m for i, m in enumerate(matches) if i not in removed_idx]
+                kept_rows = [_with_live_note(i) for i in range(total) if i not in removed_idx]
                 _write_matches_to_path(kept_rows, save_path_eff, removed_count=len(removed_idx))
                 status_msg = f"Saved {len(kept_rows):,} row(s) -> {save_path_eff}"
             elif ch == 2:  # Ctrl-B save recursively decoded Base64 CSV
-                kept_rows = [m for i, m in enumerate(matches) if i not in removed_idx]
+                kept_rows = [_with_live_note(i) for i in range(total) if i not in removed_idx]
                 w_rows, w_b64, _ = _write_decoded_csv(
                     kept_rows,
                     decoded_path_eff,
                     include_hostname=any(bool(m.hostname) for m in kept_rows),
                     include_source=any(bool(m.source) for m in kept_rows),
                     include_ctx=any(bool(m.context_before or m.context_after) for m in kept_rows),
+                    include_notes=any(bool(m.notes) for m in kept_rows),
                     max_depth=b64_depth,
                     decoded_only=decoded_only,
                     parser_kind=parser_kind,
@@ -5958,6 +6254,7 @@ def launch_browser(
     default_save_path: Optional[str] = None,
     default_decoded_path: Optional[str] = None,
     decoded_only: bool = False,
+    focus_col: Optional[str] = None,
 ) -> int:
     if ui_mode == "fzf":
         return launch_fzf_browser(
@@ -5979,6 +6276,7 @@ def launch_browser(
             default_save_path=default_save_path,
             default_decoded_path=default_decoded_path,
             decoded_only=decoded_only,
+            focus_col=focus_col,
         )
     if ui_mode == "curses":
         seq = matches if isinstance(matches, Sequence) else list(matches)
@@ -5996,6 +6294,7 @@ def launch_browser(
             default_save_path=default_save_path,
             default_decoded_path=default_decoded_path,
             decoded_only=decoded_only,
+            focus_col=focus_col,
         )
     if shutil.which("fzf"):
         return launch_fzf_browser(
@@ -6017,6 +6316,7 @@ def launch_browser(
             default_save_path=default_save_path,
             default_decoded_path=default_decoded_path,
             decoded_only=decoded_only,
+            focus_col=focus_col,
         )
     seq = matches if isinstance(matches, Sequence) else list(matches)
     return launch_curses_browser(
@@ -6033,6 +6333,7 @@ def launch_browser(
         default_save_path=default_save_path,
         default_decoded_path=default_decoded_path,
         decoded_only=decoded_only,
+        focus_col=focus_col,
     )
 
 
@@ -6088,6 +6389,7 @@ def _write_decoded_csv(
     include_hostname: bool,
     include_source: bool,
     include_ctx: bool,
+    include_notes: bool = False,
     max_depth: int = _payloads.DEFAULT_MAX_B64_DEPTH,
     decoded_only: bool = False,
     parser_kind: Optional[str] = None,
@@ -6108,6 +6410,8 @@ def _write_decoded_csv(
     )
     if include_ctx:
         headers.extend(["context_before", "context_after"])
+    if include_notes:
+        headers.append("notes")
     if has_parser:
         headers.append("parsed_output")
     headers.extend(["decoded_line", "b64_count", "b64_max_depth", "b64_kinds", "b64_decoded", "b64_sha256"])
@@ -6165,7 +6469,12 @@ def _write_decoded_csv(
             b64_decoded = "\n---\n".join(top_frags)
             b64_sha256 = ",".join(p.sha256 for p in all_payloads)
 
-            row = m.to_csv_row(include_ctx, include_source=include_source, include_hostname=include_hostname)
+            row = m.to_csv_row(
+                include_ctx,
+                include_source=include_source,
+                include_hostname=include_hostname,
+                include_notes=include_notes,
+            )
             if has_parser:
                 row.append(parsed_txt)
             row.extend([
@@ -6188,6 +6497,7 @@ def _export_matches_to_xlsx(
     include_hostname: bool,
     include_source: bool,
     include_ctx: bool,
+    include_notes: bool = False,
     host_colors: Optional[Dict[str, str]] = None,
     wrap_text: bool = True,
     source_csv_path: Optional[str] = None,
@@ -6214,11 +6524,20 @@ def _export_matches_to_xlsx(
         )
         if include_ctx:
             headers.extend(["context_before", "context_after"])
+        if include_notes:
+            headers.append("notes")
         with open(tmp_csv, "w", encoding="utf-8", newline="") as tfh:
             cw = csv.writer(tfh)
             cw.writerow(headers)
             for m in matches:
-                cw.writerow(m.to_csv_row(include_ctx, include_source=include_source, include_hostname=include_hostname))
+                cw.writerow(
+                    m.to_csv_row(
+                        include_ctx,
+                        include_source=include_source,
+                        include_hostname=include_hostname,
+                        include_notes=include_notes,
+                    )
+                )
         return _excel_export.csv_to_excel(
             tmp_csv,
             output_path=out_path,
@@ -6263,6 +6582,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args._preview:
         idx_file, off_str = args._preview
         m, idx_num, total_num, cs_flag = _read_preview_record(idx_file, int(off_str))
+        if args._triage_state:
+            st_p = _load_triage_state(args._triage_state)
+            nm_p = st_p.get("notes")
+            if isinstance(nm_p, dict) and str(off_str) in nm_p:
+                m.notes = str(nm_p[str(off_str)])
         try:
             prev_cols = int(os.environ.get("FZF_PREVIEW_COLUMNS") or 0)
         except ValueError:
@@ -6283,6 +6607,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     parser_spec=parser_spec,
                     shell_path=args.shell,
                     max_width=max_w,
+                    focus_col=args.focus_col,
                 )
             )
         except Exception:
@@ -6292,6 +6617,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args._preview_pager:
         idx_file, off_str = args._preview_pager
         m, idx_num, total_num, cs_flag = _read_preview_record(idx_file, int(off_str))
+        if args._triage_state:
+            st_pg = _load_triage_state(args._triage_state)
+            nm_pg = st_pg.get("notes")
+            if isinstance(nm_pg, dict) and str(off_str) in nm_pg:
+                m.notes = str(nm_pg[str(off_str)])
         term_cols = shutil.get_terminal_size((100, 24)).columns
         max_w_p = (term_cols - 2) if (args.wrap and term_cols >= 20) else None
         try:
@@ -6308,6 +6638,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 parser_spec=parser_spec,
                 shell_path=args.shell,
                 max_width=max_w_p,
+                focus_col=args.focus_col,
             )
         except Exception:
             rendered = f"{m.file}:{m.line_no}\n{m.line}"
@@ -6354,7 +6685,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args._triage:
         sub = args._triage[0]
-        if sub in ("remove", "keep-only", "undo") and len(args._triage) >= 3:
+        if sub in ("remove", "keep-only", "undo", "refresh") and len(args._triage) >= 3:
             st_path = args._triage[1]
             in_path = args._triage[2]
             off_file = args._triage[3] if len(args._triage) >= 4 else None
@@ -6362,6 +6693,69 @@ def main(argv: Optional[List[str]] = None) -> int:
             if rem_lines:
                 sys.stdout.writelines(rem_lines)
             sys.stdout.flush()
+            return 0
+        if sub == "note" and len(args._triage) >= 4:
+            st_path = args._triage[1]
+            idx_file = args._triage[2]
+            off_file = args._triage[3]
+            target_offsets = sorted(_read_triage_offsets_file(off_file))
+            if not target_offsets:
+                return 0
+            st = _load_triage_state(st_path)
+            raw_notes_n = st.get("notes")
+            notes_map_n: Dict[str, str] = (
+                {str(k): str(v) for k, v in raw_notes_n.items()} if isinstance(raw_notes_n, dict) else {}
+            )
+            first_m, first_idx, _, _ = _read_preview_record(idx_file, target_offsets[0])
+            cur_note = notes_map_n.get(str(target_offsets[0]), first_m.notes)
+            if not args.no_tui and sys.stdin.isatty():
+                box_w = min(76, max(40, shutil.get_terminal_size((80, 24)).columns - 4))
+                sep_b = "─" * box_w
+                hdr_t = (
+                    f"Analyst Note — Event #{first_idx}"
+                    if len(target_offsets) == 1
+                    else f"Analyst Note — {len(target_offsets):,} Selected Row(s)"
+                )
+                sys.stdout.write(f"┌{sep_b}┐\n")
+                sys.stdout.write(f"│ {hdr_t:<{box_w - 2}} │\n")
+                sys.stdout.write(f"├{sep_b}┤\n")
+                meta_l = _single_line_snippet(f"[{first_m.ts or 'undated'}] {_format_host_src_tag(first_m.hostname, first_m.source)} {first_m.file}:{first_m.line_no}", box_w - 2)
+                sys.stdout.write(f"│ {meta_l:<{box_w - 2}} │\n")
+                snip_l = _single_line_snippet(first_m.focus_text or first_m.line, box_w - 2)
+                sys.stdout.write(f"│ {snip_l:<{box_w - 2}} │\n")
+                if cur_note:
+                    cur_l = _single_line_snippet(f"Current: {cur_note}", box_w - 2)
+                    sys.stdout.write(f"│ {cur_l:<{box_w - 2}} │\n")
+                sys.stdout.write(f"└{sep_b}┘\n")
+                sys.stdout.write(
+                    "Type note & Enter to save | '+ text' to append | 'clear' to delete | empty Enter to cancel\nNote> "
+                )
+                sys.stdout.flush()
+                try:
+                    raw_ans = input()
+                except EOFError:
+                    return 0
+            else:
+                raw_ans = sys.stdin.readline().rstrip("\r\n")
+
+            ans_n = raw_ans.strip()
+            if not ans_n:
+                return 0
+            for off_t in target_offsets:
+                ok = str(off_t)
+                prev_n = notes_map_n.get(ok, "")
+                if ans_n.lower() in ("clear", "-"):
+                    notes_map_n[ok] = ""
+                elif ans_n.startswith("+ "):
+                    add_txt = ans_n[2:].strip()
+                    if add_txt:
+                        notes_map_n[ok] = f"{prev_n}; {add_txt}" if prev_n else add_txt
+                else:
+                    notes_map_n[ok] = ans_n
+            st["notes"] = notes_map_n
+            st["notes_dirty"] = True
+            st["dirty"] = True
+            _save_triage_state(st_path, st)
             return 0
         if sub == "save" and len(args._triage) >= 3:
             st_path = args._triage[1]
@@ -6394,8 +6788,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     return 0
                 if ans:
                     chosen_p = os.path.abspath(ans)
-            kept_n, rem_n = _write_cleaned_records(idx_file, rem_set, chosen_p)
+            kept_n, rem_n = _write_cleaned_records(idx_file, rem_set, chosen_p, notes_map=st.get("notes"))  # type: ignore[arg-type]
             st["dirty"] = False
+            st["notes_dirty"] = False
             st["last_saved_path"] = os.path.abspath(chosen_p)
             _save_triage_state(st_path, st)
             print(f"\nSaved {kept_n:,} kept row(s) (removed {rem_n:,}) -> {os.path.abspath(chosen_p)}")
@@ -6458,8 +6853,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 parser_kind=parser_kind,
                 parser_spec=parser_spec,
                 shell_path=args.shell,
+                notes_map=st.get("notes"),  # type: ignore[arg-type]
             )
             st["dirty"] = False
+            st["notes_dirty"] = False
             st["last_decoded_path"] = os.path.abspath(chosen_p)
             _save_triage_state(st_path, st)
             print(
@@ -6693,6 +7090,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 has_host_b = bool(global_hostname)
                 has_src_b = False
                 has_ctx_b = False
+                has_notes_b = False
                 for rec in iter_records_from_file(
                     standalone_browse_file,
                     utc=args.utc,
@@ -6710,6 +7108,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     filter_hostnames=inc_hosts,
                     exclude_hostnames=exc_hosts,
                     ts_col=args.ts_col,
+                    focus_col=args.focus_col,
                 ):
                     if start_ep_b is not None or end_ep_b is not None:
                         if rec.ts_epoch is None:
@@ -6726,6 +7125,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         has_src_b = True
                     if rec.context_before or rec.context_after:
                         has_ctx_b = True
+                    if rec.notes:
+                        has_notes_b = True
                     store.add(rec)
                 filter_notes: List[str] = []
                 if start_dt or end_dt:
@@ -6749,6 +7150,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         include_hostname=has_host_b,
                         include_source=has_src_b,
                         include_ctx=has_ctx_b,
+                        include_notes=has_notes_b,
                         max_depth=args.b64_depth,
                         decoded_only=args.decoded_only,
                         parser_kind=parser_kind,
@@ -6796,6 +7198,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         include_hostname=has_host_b,
                         include_source=has_src_b,
                         include_ctx=has_ctx_b,
+                        include_notes=has_notes_b,
                         host_colors=pinned_host_colors,
                         wrap_text=args.wrap,
                         source_csv_path=args.decode_csv,
@@ -6831,6 +7234,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     default_save_path=args.save_cleaned or _default_cleaned_path(standalone_browse_file),
                     default_decoded_path=_default_decoded_path(standalone_browse_file),
                     decoded_only=args.decoded_only,
+                    focus_col=args.focus_col,
                 )
         except (OSError, ValueError, json.JSONDecodeError, sqlite3.Error) as exc:
             print(f"Error loading {standalone_browse_file}: {exc}", file=sys.stderr)
@@ -6912,6 +7316,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         include_src_m = False
         include_host_m = bool(global_hostname)
         include_ctx_m = args.context > 0
+        include_notes_m = False
 
         in_tz_opt = input_tz_obj if args.input_tz.strip().lower() != "local" else None
         out_tz_opt = output_tz_obj if (args.utc or args.output_tz is not None) else None
@@ -6947,6 +7352,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         filter_hostnames=inc_hosts,
                         exclude_hostnames=exc_hosts,
                         ts_col=args.ts_col,
+                        focus_col=args.focus_col,
                     ):
                         if start_ep is not None or end_ep is not None:
                             if m.ts_epoch is None:
@@ -6964,6 +7370,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                             include_src_m = True
                         if m.context_before or m.context_after:
                             include_ctx_m = True
+                        if m.notes:
+                            include_notes_m = True
                         m_counts_by_kw[m.keyword] = m_counts_by_kw.get(m.keyword, 0) + 1
                         m_files_per_kw_sets.setdefault(m.keyword, set()).add(m.file)
                         m_counts_by_file[m.file] = m_counts_by_file.get(m.file, 0) + 1
@@ -7084,9 +7492,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
                     if include_ctx_m:
                         hdrs.extend(["context_before", "context_after"])
+                    if include_notes_m:
+                        hdrs.append("notes")
                     cw.writerow(hdrs)
                     for m in _iter_m_with_samples():
-                        cw.writerow(m.to_csv_row(include_ctx_m, include_source=include_src_m, include_hostname=include_host_m))
+                        cw.writerow(
+                            m.to_csv_row(
+                                include_ctx_m,
+                                include_source=include_src_m,
+                                include_hostname=include_host_m,
+                                include_notes=include_notes_m,
+                            )
+                        )
                     out_fh_m.flush()
                     if args.output:
                         written_m.append(args.output)
@@ -7210,6 +7627,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     include_hostname=include_host_m,
                     include_source=include_src_m,
                     include_ctx=include_ctx_m,
+                    include_notes=include_notes_m,
                     max_depth=args.b64_depth,
                     decoded_only=args.decoded_only,
                     parser_kind=parser_kind,
@@ -7261,6 +7679,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     include_hostname=include_host_m,
                     include_source=include_src_m,
                     include_ctx=include_ctx_m,
+                    include_notes=include_notes_m,
                     host_colors=pinned_host_colors,
                     wrap_text=args.wrap,
                     source_csv_path=args.decode_csv,
@@ -7295,6 +7714,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         default_save_path=args.save_cleaned or _default_cleaned_path(args.output or sqlite_out_path),
                         default_decoded_path=args.decode_csv or _default_decoded_path(args.output or sqlite_out_path),
                         decoded_only=args.decoded_only,
+                        focus_col=args.focus_col,
                     )
                     if b_rc != 0:
                         return b_rc
@@ -8073,6 +8493,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     default_save_path=args.save_cleaned or _default_cleaned_path(args.output or sqlite_out_path),
                     default_decoded_path=args.decode_csv or _default_decoded_path(args.output or sqlite_out_path),
                     decoded_only=args.decoded_only,
+                    focus_col=args.focus_col,
                 )
                 if b_rc != 0:
                     return b_rc

@@ -130,6 +130,7 @@ Launch the browser during a scan (`--browse`), after a merge (`--merge ... --bro
 | `Type text` | Exact substring filter by default (use `--fuzzy` for fuzzy mode; in exact mode `'term` enables fuzzy for that term, `!term` excludes) |
 | `Tab` / `Shift-Tab` / `Ctrl-A` | Mark/unmark individual rows (`Tab`) or toggle all filtered matches (`Ctrl-A`) |
 | `Ctrl-D` | Remove the current row (or all `Tab`-marked rows) from the session list |
+| `Ctrl-N` | Add, edit, append (`+ text`), or clear (`clear`/`-`) an analyst note on the current row or all `Tab`-marked rows (persisted in `notes` column / SQLite + FTS5 / Excel) |
 | `Alt-K` | Keep **only** the currently filtered matches and remove everything else |
 | `Ctrl-Z` | Undo the last `Ctrl-D` or `Alt-K` removal batch |
 | `Ctrl-S` | Save remaining kept rows to CSV/JSON/JSONL/SQLite (defaults to `<input>_cleaned.csv` or `--save-cleaned PATH`; exiting with unsaved removals also prompts) |
@@ -142,13 +143,25 @@ Launch the browser during a scan (`--browse`), after a merge (`--merge ... --bro
 | `Ctrl-P` | Show / hide the preview pane |
 | `Shift-Up` / `Shift-Down` | Scroll the preview pane without changing selection |
 
-*(If `fzf` is not installed, `log-hunt` falls back automatically to the built-in `curses` browser, which also supports `Ctrl-D` remove, `Ctrl-Z` undo, `Ctrl-S` save, and `Ctrl-B` decoded CSV.)*
+*(If `fzf` is not installed, `log-hunt` falls back automatically to the built-in `curses` browser, which also supports `Ctrl-N` notes, `Ctrl-D` remove, `Ctrl-Z` undo, `Ctrl-S` save, and `Ctrl-B` decoded CSV.)*
+
+CSV inputs containing embedded/unescaped quotes (`"`), backslash-escaped quotes (`\"`), stray unclosed quotes, or NUL bytes are repaired automatically without swallowing subsequent rows, while legitimate multi-line RFC-4180 quoted cells are preserved.
 
 Quick CSV triage workflow:
 ```bash
 log-hunt --load hits.csv --save-cleaned hits_investigated.csv
 ```
 Filter out false positives with `Tab`/`Ctrl-A` + `Ctrl-D` (or narrow to relevant hits with `Alt-K`), then press `Ctrl-S` to write the cleaned CSV without touching `hits.csv`.
+
+Focus on a specific column when browsing wide CSVs (`--focus-col` / `--browse-col` / `--display-col`) so earlier columns don't bury the text you care about (also shows a `── Focused Column (NAME) ──` block at the top of the preview pane and still keeps full rows intact):
+```bash
+# Focus on CommandLine in a Defender KQL CSV
+log-hunt --load defender.csv --focus-col CommandLine
+
+# Focus on decoded or trimmed output from earlier runs
+log-hunt --load decoded.csv --focus-col decoded_line
+log-hunt --load hits_trimmed.csv --focus-col trimmed_line
+```
 
 ---
 

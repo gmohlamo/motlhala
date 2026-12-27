@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import colorsys
 import csv
 from dataclasses import dataclass, field
 import os
 import re
 import sys
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Deque, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 from xml.sax.saxutils import escape as _sax_escape
 import zipfile
 
@@ -69,6 +70,11 @@ WRAP_COLUMN_NAMES = {
     "query",
     "details",
     "description",
+    "notes",
+    "note",
+    "analyst_notes",
+    "comment",
+    "comments",
 }
 
 INT_COLUMN_NAMES = {
@@ -706,6 +712,220 @@ def _export_table_to_excel(
     )
 
 
+_OVERFLOW_MERGE_CANDIDATES: Tuple[str, ...] = (
+    "line",
+    "decoded_line",
+    "b64_decoded",
+    "commandline",
+    "processcommandline",
+    "message",
+    "query",
+    "parsed_output",
+    "notes",
+    "note",
+    "details",
+    "description",
+)
+
+
+def _parse_line_boundary_quotes(line: str, delimiter: str = ",") -> Tuple[List[str], bool]:
+    """Parse one CSV line treating interior quotes as literals unless followed by delimiter or EOL."""
+    s = line.rstrip("\r\n")
+    n = len(s)
+    if n == 0:
+        return [], True
+    fields: List[str] = []
+    i = 0
+    while True:
+        if i < n and s[i] == '"':
+            i += 1
+            buf: List[str] = []
+            closed = False
+            while i < n:
+                ch = s[i]
+                if ch == '"':
+                    if i + 1 == n or s[i + 1] == delimiter:
+                        i += 1
+                        closed = True
+                        break
+                    if s[i + 1] == '"':
+                        buf.append('"')
+                        i += 2
+                    else:
+                        buf.append('"')
+                        i += 1
+                else:
+                    buf.append(ch)
+                    i += 1
+            fields.append("".join(buf))
+            if not closed:
+                return fields, False
+            if i == n:
+                break
+            if s[i] == delimiter:
+                i += 1
+                if i == n:
+                    fields.append("")
+                    break
+            else:
+                # Extra trailing text after closing quote before next delimiter
+                j = s.find(delimiter, i)
+                if j == -1:
+                    fields[-1] += s[i:]
+                    break
+                fields[-1] += s[i:j]
+                i = j + 1
+                if i == n:
+                    fields.append("")
+                    break
+        else:
+            j = s.find(delimiter, i)
+            if j == -1:
+                fields.append(s[i:])
+                break
+            fields.append(s[i:j])
+            i = j + 1
+            if i == n:
+                fields.append("")
+                break
+    return fields, True
+
+
+def _repair_overflow_row(fields: List[str], headers: Sequence[str], delimiter: str) -> List[str]:
+    """Merge extra split fields back into the best free-text column so column alignment stays intact."""
+    ncols = len(headers)
+    if len(fields) <= ncols or ncols == 0:
+        return fields
+    extra = len(fields) - ncols
+    low_map = {h.strip().lower(): i for i, h in enumerate(headers)}
+    merge_idx = ncols - 1
+    for cand in _OVERFLOW_MERGE_CANDIDATES:
+        if cand in low_map:
+            merge_idx = low_map[cand]
+            break
+    merged = delimiter.join(fields[merge_idx : merge_idx + extra + 1])
+    return [*fields[:merge_idx], merged, *fields[merge_idx + extra + 1 :]]
+
+
+def iter_csv_rows_resilient(
+    csv_path: str,
+    *,
+    delimiter: str = ",",
+    encoding: str = "utf-8-sig",
+    max_multiline_lines: int = 64,
+) -> Iterator[List[str]]:
+    """Yield header row then data rows from a CSV, recovering from unescaped/unclosed quotes and NUL bytes."""
+    with open(csv_path, "r", encoding=encoding, errors="replace", newline="") as fh:
+        pending: Deque[str] = deque()
+
+        def _next_raw() -> Optional[str]:
+            if pending:
+                return pending.popleft()
+            ln = fh.readline()
+            return ln.replace("\x00", "") if ln else None
+
+        first_line = None
+        while True:
+            cand = _next_raw()
+            if cand is None:
+                return
+            if cand.strip():
+                first_line = cand
+                break
+
+        headers = next(csv.reader([first_line], delimiter=delimiter), [])
+        if not headers:
+            return
+        ncols = len(headers)
+        yield headers
+
+        def _try_strict(text: str) -> Optional[List[str]]:
+            try:
+                parsed = list(csv.reader([text], delimiter=delimiter, strict=True))
+                if len(parsed) == 1:
+                    return parsed[0]
+            except csv.Error:
+                return None
+            return None
+
+        while True:
+            raw_ln = _next_raw()
+            if raw_ln is None:
+                break
+            if not raw_ln.strip():
+                continue
+
+            # 1. Fast RFC-4180 strict single-line parse
+            row_strict = _try_strict(raw_ln)
+            if row_strict is not None and len(row_strict) == ncols:
+                yield row_strict
+                continue
+
+            # 2. Backslash-escaped quotes (e.g. \"foo, bar\")
+            if '\\"' in raw_ln:
+                try:
+                    parsed_bs = list(csv.reader([raw_ln], delimiter=delimiter, escapechar="\\"))
+                    if len(parsed_bs) == 1 and len(parsed_bs[0]) == ncols:
+                        yield parsed_bs[0]
+                        continue
+                except csv.Error:
+                    pass
+
+            # 3. Unescaped interior quotes within quoted fields
+            b_fields, b_closed = _parse_line_boundary_quotes(raw_ln, delimiter)
+            if b_closed and len(b_fields) == ncols:
+                yield b_fields
+                continue
+
+            # 4. Strict parse failed -> could be a legitimate RFC-4180 multi-line quoted cell
+            if row_strict is None:
+                lookahead: List[str] = []
+                buf = raw_ln
+                closed_row: Optional[List[str]] = None
+                for _ in range(max_multiline_lines):
+                    nxt = _next_raw()
+                    if nxt is None:
+                        break
+                    lookahead.append(nxt)
+                    buf += nxt
+                    cand_row = _try_strict(buf)
+                    if cand_row is not None and len(cand_row) == ncols:
+                        closed_row = cand_row
+                        break
+                if closed_row is not None:
+                    yield closed_row
+                    continue
+                # Never swallow subsequent lines on a genuinely malformed unclosed quote
+                for prev_ln in reversed(lookahead):
+                    pending.appendleft(prev_ln)
+                yield _repair_overflow_row(b_fields, headers, delimiter)
+                continue
+
+            # 5. Strict parse succeeded with wrong column count -> repair overflow into free-text column
+            if len(row_strict) > ncols:
+                yield _repair_overflow_row(row_strict, headers, delimiter)
+            else:
+                yield row_strict
+
+
+def iter_csv_dicts_resilient(
+    csv_path: str,
+    *,
+    delimiter: Optional[str] = None,
+    encoding: str = "utf-8-sig",
+) -> Tuple[List[str], Iterator[Dict[str, str]]]:
+    """Return (headers, dict_row_iterator) using resilient CSV parsing."""
+    delim = delimiter or _detect_csv_delimiter(csv_path, encoding=encoding)
+    row_it = iter_csv_rows_resilient(csv_path, delimiter=delim, encoding=encoding)
+    headers = next(row_it, [])
+
+    def _gen() -> Iterator[Dict[str, str]]:
+        for r in row_it:
+            yield {headers[i]: (r[i] if i < len(r) else "") for i in range(len(headers))}
+
+    return headers, _gen()
+
+
 def csv_to_excel(
     csv_path: str,
     output_path: Optional[str] = None,
@@ -726,18 +946,16 @@ def csv_to_excel(
     delim = delimiter or _detect_csv_delimiter(csv_path, encoding=encoding)
     out_p = output_path or (os.path.splitext(os.path.abspath(csv_path))[0] + ".xlsx")
 
-    with open(csv_path, "r", encoding=encoding, errors="replace", newline="") as fh:
-        reader = csv.reader(fh, delimiter=delim)
-        headers = next(reader, None)
+    head_it = iter_csv_rows_resilient(csv_path, delimiter=delim, encoding=encoding)
+    headers = next(head_it, None)
     if not headers:
         raise ValueError(f"CSV file {csv_path!r} is empty or has no header row.")
 
     def _iter_csv_rows() -> Iterable[Sequence[str]]:
-        with open(csv_path, "r", encoding=encoding, errors="replace", newline="") as rfh:
-            rdr = csv.reader(rfh, delimiter=delim)
-            next(rdr, None)
-            for row in rdr:
-                yield row
+        it = iter_csv_rows_resilient(csv_path, delimiter=delim, encoding=encoding)
+        next(it, None)
+        for row in it:
+            yield row
 
     return _export_table_to_excel(
         input_path=os.path.abspath(csv_path),

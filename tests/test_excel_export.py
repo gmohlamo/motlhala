@@ -268,6 +268,65 @@ class TestExcelExport(unittest.TestCase):
             self.assertEqual(legend_rows[1][4][2], "2026-12-20 08:15:00")
             self.assertEqual(legend_rows[1][5][2], "2026-12-21 09:30:00")
 
+    def test_resilient_csv_parsing_quotes_escapes_nul_and_multiline(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mh_resilient_csv_") as tmp:
+            csv_path = os.path.join(tmp, "messy.csv")
+            # Construct raw CSV exercising:
+            # 1) unescaped interior quotes with comma inside message
+            # 2) backslash-escaped quotes \"
+            # 3) stray unclosed quote (must NOT swallow row 4!)
+            # 4) embedded NUL byte
+            # 5) legitimate RFC-4180 multi-line quoted cell
+            raw_content = (
+                "hostname,source,ts,line\n"
+                'web01,nginx,2026-12-27 08:00:00,"GET /a?q="foo, bar" HTTP/1.1"\n'
+                'app01,jboss,2026-12-27 08:01:00,"error=\\"bad token\\", retrying"\n'
+                'db01,mysql,2026-12-27 08:02:00,"unclosed quote value | drop.java -x\n'
+                "web02,auth,2026-12-27 08:03:00,login\x00ok for alice\n"
+                'app02,jboss,2026-12-27 08:04:00,"line one\n'
+                'line two with detail"\n'
+            )
+            with open(csv_path, "w", encoding="utf-8", newline="") as fh:
+                fh.write(raw_content)
+
+            headers, dict_iter = xl.iter_csv_dicts_resilient(csv_path)
+            self.assertEqual(headers, ["hostname", "source", "ts", "line"])
+            dicts = list(dict_iter)
+            self.assertEqual(len(dicts), 5, dicts)
+            self.assertEqual(dicts[0]["hostname"], "web01")
+            self.assertIn("foo, bar", dicts[0]["line"])
+            self.assertEqual(dicts[1]["hostname"], "app01")
+            self.assertIn("bad token", dicts[1]["line"])
+            # Row 3 stray unclosed quote must NOT swallow row 4
+            self.assertEqual(dicts[2]["hostname"], "db01")
+            self.assertIn("unclosed quote value", dicts[2]["line"])
+            self.assertEqual(dicts[3]["hostname"], "web02")
+            self.assertNotIn("\x00", dicts[3]["line"])
+            self.assertIn("loginok for alice", dicts[3]["line"])
+            # Row 5 genuine multi-line cell preserved intact
+            self.assertEqual(dicts[4]["hostname"], "app02")
+            self.assertIn("line one\nline two with detail", dicts[4]["line"])
+
+            # Verify log_hunt loaders, cut_csv_column, fix_file_timestamps, and csv_to_excel
+            recs = lh.load_records_from_file(csv_path)
+            self.assertEqual(len(recs), 5)
+            self.assertEqual([r.hostname for r in recs], ["web01", "app01", "db01", "web02", "app02"])
+
+            cut_out = os.path.join(tmp, "messy_cut.csv")
+            cut_res = lh.cut_csv_column(csv_path, patterns=["| drop.java"], out_path=cut_out)
+            self.assertEqual(cut_res["total"], 5)
+            self.assertEqual(cut_res["trimmed"], 1)
+
+            fixed_out = os.path.join(tmp, "messy_fixed.csv")
+            fix_res = lh.fix_file_timestamps(csv_path, ts_col="ts", out_path=fixed_out)
+            self.assertEqual(fix_res["total"], 5)
+            self.assertEqual(fix_res["dated"], 5)
+
+            xlsx_out = os.path.join(tmp, "messy.xlsx")
+            xl_sum = xl.csv_to_excel(csv_path, xlsx_out)
+            self.assertEqual(xl_sum.row_count, 5)
+            self.assertEqual(len(xl_sum.host_colors), 5)
+
 
 if __name__ == "__main__":
     unittest.main()
