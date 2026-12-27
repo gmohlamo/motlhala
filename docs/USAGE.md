@@ -130,7 +130,7 @@ Launch the browser during a scan (`--browse`), after a merge (`--merge ... --bro
 | `Type text` | Exact substring filter by default (use `--fuzzy` for fuzzy mode; in exact mode `'term` enables fuzzy for that term, `!term` excludes) |
 | `Tab` / `Shift-Tab` / `Ctrl-A` | Mark/unmark individual rows (`Tab`) or toggle all filtered matches (`Ctrl-A`) |
 | `Ctrl-D` | Remove the current row (or all `Tab`-marked rows) from the session list |
-| `Ctrl-N` | Add, edit, append (`+ text`), or clear (`clear`/`-`) an analyst note on the current row or all `Tab`-marked rows (persisted in `notes` column / SQLite + FTS5 / Excel) |
+| `Ctrl-N` | Open a temporary `vim`/`$VISUAL`/`$EDITOR` buffer to add, edit, or clear an analyst note on the current row or all `Tab`-marked rows (`:wq` saves, deleting text + `:wq` clears, unchanged `:q` or `:cq` cancels; multi-line notes supported and persisted in `notes` / SQLite + FTS5 / Excel) |
 | `Alt-K` | Keep **only** the currently filtered matches and remove everything else |
 | `Ctrl-Z` | Undo the last `Ctrl-D` or `Alt-K` removal batch |
 | `Ctrl-S` | Save remaining kept rows to CSV/JSON/JSONL/SQLite (defaults to `<input>_cleaned.csv` or `--save-cleaned PATH`; exiting with unsaved removals also prompts) |

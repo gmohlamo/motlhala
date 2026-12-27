@@ -852,7 +852,7 @@ class TestPayloadsAndBrowser(unittest.TestCase):
         self.assertTrue(any(a.startswith("--header=") and "Ctrl-N: note" in a for a in cmd0), cmd0)
         self.assertIn("[NOTE: existing]", seen_stdins[0].splitlines()[0])
 
-        # 2. Exercise --_triage note (set, multi-row, + append, clear), refresh idempotence, preview, save CSV/SQLite/decoded
+        # 2. Exercise --_triage note via temp editor (MOTLHALA_EDITOR), unchanged :q, abort :cq, clear, multi-row, refresh, preview, persistence
         with tempfile.TemporaryDirectory(prefix="mh_notes_") as tmp:
             idx_path = os.path.join(tmp, "records.jsonl")
             fzf_in = os.path.join(tmp, "fzf_input.txt")
@@ -860,6 +860,34 @@ class TestPayloadsAndBrowser(unittest.TestCase):
             saved_csv = os.path.join(tmp, "noted.csv")
             saved_db = os.path.join(tmp, "noted.db")
             saved_dec = os.path.join(tmp, "noted_decoded.csv")
+            seen_tmp_log = os.path.join(tmp, "editor_seen.jsonl")
+            mock_editor = os.path.join(tmp, "mock_editor.py")
+
+            with open(mock_editor, "w", encoding="utf-8") as efh:
+                efh.write(
+                    "import json, os, sys\n"
+                    "path = sys.argv[1]\n"
+                    "with open(path, 'r', encoding='utf-8') as f: before = f.read()\n"
+                    "mode = os.environ.get('MOCK_ED_MODE', 'unchanged')\n"
+                    "with open(os.environ['MOCK_ED_LOG'], 'a', encoding='utf-8') as lf:\n"
+                    "    lf.write(json.dumps({'tmp': path, 'before': before, 'mode': mode}) + '\\n')\n"
+                    "if mode == 'unchanged':\n"
+                    "    sys.exit(0)\n"
+                    "if mode == 'abort':\n"
+                    "    with open(path, 'w', encoding='utf-8') as f: f.write('SHOULD NOT SAVE\\n')\n"
+                    "    sys.exit(1)\n"
+                    "if mode == 'clear':\n"
+                    "    comments = [ln for ln in before.splitlines() if ln.lstrip().startswith('#')]\n"
+                    "    with open(path, 'w', encoding='utf-8') as f: f.write('\\n'.join(comments) + '\\n')\n"
+                    "    sys.exit(0)\n"
+                    "if mode == 'write':\n"
+                    "    comments = [ln for ln in before.splitlines() if ln.lstrip().startswith('#')]\n"
+                    "    txt = os.environ.get('MOCK_ED_TEXT', '')\n"
+                    "    with open(path, 'w', encoding='utf-8') as f:\n"
+                    "        f.write(txt + '\\n\\n' + '\\n'.join(comments) + '\\n')\n"
+                    "    sys.exit(0)\n"
+                    "sys.exit(2)\n"
+                )
 
             offsets = []
             with open(idx_path, "wb") as ifh, open(fzf_in, "w", encoding="utf-8") as ffh:
@@ -882,30 +910,53 @@ class TestPayloadsAndBrowser(unittest.TestCase):
                 "default_decoded_path": saved_dec, "last_decoded_path": "",
             })
 
-            def _run_note(target_offs: list[int], text: str) -> None:
+            def _run_editor(target_offs: list[int], mode: str, text: str = "") -> None:
                 off_f = os.path.join(tmp, "note_offs.txt")
                 with open(off_f, "w", encoding="utf-8") as ofh:
                     for o in target_offs:
                         ofh.write(f"{o}\n")
+                env = os.environ.copy()
+                env["MOTLHALA_EDITOR"] = f"{sys.executable} {mock_editor}"
+                env["MOCK_ED_MODE"] = mode
+                env["MOCK_ED_TEXT"] = text
+                env["MOCK_ED_LOG"] = seen_tmp_log
                 p = subprocess.run(
                     [sys.executable, "-B", script, "--_triage", "note", state_path, idx_path, off_f, "--no-tui"],
-                    input=f"{text}\n", capture_output=True, text=True,
+                    capture_output=True, text=True, env=env,
                 )
                 self.assertEqual(p.returncode, 0, p.stderr)
 
-            # Set note on row 2, append on row 1, multi-tag rows 2 & 3, clear row 3
-            _run_note([offsets[1]], "confirmed web shell")
-            _run_note([offsets[0]], "+ decoded payload")
-            _run_note([offsets[1], offsets[2]], "+ escalated_triage")
-            _run_note([offsets[2]], "clear")
+            # Unchanged :q and abort :cq must leave row 1 untouched and NOT dirty state
+            _run_editor([offsets[0]], "unchanged")
+            _run_editor([offsets[0]], "abort")
+            st_noop = lh._load_triage_state(state_path)
+            self.assertFalse(st_noop["notes_dirty"])
+            self.assertFalse(st_noop["dirty"])
+            self.assertEqual(st_noop["notes"][str(offsets[0])], "existing")
+
+            # Write multi-line note on row 2, overwrite row 1, multi-tag rows 2 & 3, then clear row 3 by wiping buffer
+            _run_editor([offsets[1]], "write", "confirmed web shell\nstage2 C2 observed")
+            _run_editor([offsets[0]], "write", "existing; decoded payload")
+            _run_editor([offsets[1], offsets[2]], "write", "confirmed web shell\nescalated_triage")
+            _run_editor([offsets[2]], "clear")
+
+            # Verify editor saw '#' context headers and NO temp files leaked on disk
+            with open(seen_tmp_log, encoding="utf-8") as lfh:
+                ed_calls = [json.loads(ln) for ln in lfh if ln.strip()]
+            self.assertEqual(len(ed_calls), 6)
+            self.assertIn("# Analyst Note — Event #1", ed_calls[0]["before"])
+            self.assertIn("# Lines starting with '#' are ignored.", ed_calls[0]["before"])
+            self.assertIn("existing", ed_calls[0]["before"])
+            for c_entry in ed_calls:
+                self.assertFalse(os.path.exists(c_entry["tmp"]), f"Leaked temp file: {c_entry['tmp']}")
 
             st_after = lh._load_triage_state(state_path)
             self.assertTrue(st_after["notes_dirty"])
             self.assertEqual(st_after["notes"][str(offsets[0])], "existing; decoded payload")
-            self.assertEqual(st_after["notes"][str(offsets[1])], "confirmed web shell; escalated_triage")
+            self.assertEqual(st_after["notes"][str(offsets[1])], "confirmed web shell\nescalated_triage")
             self.assertEqual(st_after["notes"][str(offsets[2])], "")
 
-            # Refresh twice -> badges appear cleanly with ZERO duplication
+            # Refresh twice -> single-line badges appear cleanly with ZERO duplication
             r1 = subprocess.run(
                 [sys.executable, "-B", script, "--_triage", "refresh", state_path, fzf_in],
                 capture_output=True, text=True,
@@ -920,10 +971,10 @@ class TestPayloadsAndBrowser(unittest.TestCase):
             self.assertEqual(ref_lines[0].count("[NOTE:"), 1)
             self.assertIn("[NOTE: existing; decoded payload]", ref_lines[0])
             self.assertEqual(ref_lines[1].count("[NOTE:"), 1)
-            self.assertIn("[NOTE: confirmed web shell; escalated_triage]", ref_lines[1])
+            self.assertIn("[NOTE: confirmed web shell escalated_triage]", ref_lines[1])
             self.assertNotIn("[NOTE:", ref_lines[2])
 
-            # Preview overlays live note from --_triage-state
+            # Preview overlays live multi-line note from --_triage-state
             prev = subprocess.run(
                 [
                     sys.executable, "-B", script, "--_preview", idx_path, str(offsets[1]),
@@ -932,7 +983,7 @@ class TestPayloadsAndBrowser(unittest.TestCase):
                 capture_output=True, text=True,
             )
             self.assertEqual(prev.returncode, 0, prev.stderr)
-            self.assertIn("Note    : confirmed web shell; escalated_triage", prev.stdout)
+            self.assertIn("Note    : confirmed web shell\n          escalated_triage", prev.stdout)
 
             # Save to CSV, SQLite (+ FTS5), and decoded CSV
             p_sc = subprocess.run(
@@ -954,17 +1005,17 @@ class TestPayloadsAndBrowser(unittest.TestCase):
             )
             self.assertEqual(p_sq.returncode, 0, p_sq.stderr)
 
-            # Reload CSV, decoded CSV, and SQLite DB and verify notes survived round-trip
+            # Reload CSV, decoded CSV, and SQLite DB and verify multi-line notes survived round-trip
             reloaded_csv = lh.load_records_from_file(saved_csv)
             self.assertEqual(reloaded_csv[0].notes, "existing; decoded payload")
-            self.assertEqual(reloaded_csv[1].notes, "confirmed web shell; escalated_triage")
+            self.assertEqual(reloaded_csv[1].notes, "confirmed web shell\nescalated_triage")
             self.assertEqual(reloaded_csv[2].notes, "")
 
             with open(saved_dec, encoding="utf-8", newline="") as dfh:
                 dec_rows = list(csv.DictReader(dfh))
             self.assertEqual(dec_rows[0]["notes"], "existing; decoded payload")
             self.assertIn("id && uname -a", dec_rows[0]["decoded_line"])
-            self.assertEqual(dec_rows[1]["notes"], "confirmed web shell; escalated_triage")
+            self.assertEqual(dec_rows[1]["notes"], "confirmed web shell\nescalated_triage")
 
             reloaded_db = lh.load_records_from_file(saved_db)
             self.assertEqual([r.notes for r in reloaded_db], [r.notes for r in reloaded_csv])

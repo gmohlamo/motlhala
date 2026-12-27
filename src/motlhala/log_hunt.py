@@ -3115,7 +3115,10 @@ def format_expanded_record(
     if focus_col_clean:
         lines.append(f"Focus   : {c_cyan}{focus_col_clean}{c_reset}")
     if m.notes:
-        lines.append(f"Note    : {c_mag}{c_bold}{m.notes}{c_reset}")
+        note_lines = m.notes.splitlines() or [m.notes]
+        lines.append(f"Note    : {c_mag}{c_bold}{note_lines[0]}{c_reset}")
+        for extra_nl in note_lines[1:]:
+            lines.append(f"          {c_mag}{c_bold}{extra_nl}{c_reset}")
     lines.extend([
         f"File    : {m.file}:{m.line_no}",
         f"Keyword : {c_yellow}{m.keyword}{c_reset}" + (f"  (Match: {m.match_text})" if m.match_text and m.match_text != m.keyword else ""),
@@ -5267,6 +5270,78 @@ def _save_triage_state(state_path: str, state: Dict[str, object]) -> None:
     os.replace(tmp_path, state_path)
 
 
+def _resolve_note_editor() -> Optional[List[str]]:
+    """Resolve the editor command for Ctrl-N analyst notes (MOTLHALA_EDITOR > VISUAL > EDITOR > vim/vi/nano)."""
+    for var in ("MOTLHALA_EDITOR", "VISUAL", "EDITOR"):
+        raw = os.environ.get(var, "").strip()
+        if not raw:
+            continue
+        try:
+            parts = shlex.split(raw)
+        except ValueError:
+            parts = raw.split()
+        if parts and (shutil.which(parts[0]) or os.path.isfile(parts[0])):
+            return parts
+    for cand in ("vim", "vi", "nano"):
+        found = shutil.which(cand)
+        if found:
+            return [found]
+    return None
+
+
+def _strip_note_comments(raw_text: str) -> str:
+    """Strip '#'-comment lines and outer blank lines from an edited analyst note buffer."""
+    kept = [ln.rstrip() for ln in raw_text.splitlines() if not ln.lstrip().startswith("#")]
+    while kept and not kept[0].strip():
+        kept.pop(0)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    return "\n".join(kept)
+
+
+def _edit_note_in_editor(
+    initial_note: str,
+    *,
+    header_lines: Sequence[str],
+    editor_cmd: Optional[List[str]] = None,
+) -> Tuple[bool, str]:
+    """Open a temporary note file in vim/$EDITOR; return (accepted, new_note)."""
+    cmd = editor_cmd if editor_cmd is not None else _resolve_note_editor()
+    if not cmd:
+        return False, initial_note
+
+    parts: List[str] = []
+    if initial_note.strip():
+        parts.append(initial_note.rstrip() + "\n\n")
+    else:
+        parts.append("\n")
+    for hln in header_lines:
+        parts.append(f"# {hln}\n")
+    parts.append("# Lines starting with '#' are ignored.\n")
+    parts.append("# Save (:wq) to apply | Delete text & :wq to clear note | :cq or unchanged :q to cancel\n")
+    initial_content = "".join(parts)
+
+    fd, tmp_path = tempfile.mkstemp(prefix="motlhala_note_", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(initial_content)
+        proc = subprocess.run([*cmd, tmp_path], check=False)
+        if proc.returncode != 0:
+            return False, initial_note
+        with open(tmp_path, "r", encoding="utf-8", errors="replace") as fh:
+            after_text = fh.read()
+        if after_text == initial_content:
+            return False, initial_note
+        return True, _strip_note_comments(after_text)
+    except OSError:
+        return False, initial_note
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+
 def _annotate_fzf_line_with_note(line: str, note: str) -> str:
     """Append a concise [NOTE: ...] badge to a single fzf list line without mutating the source file."""
     clean_note = _single_line_snippet(note, 100)
@@ -6145,16 +6220,45 @@ def launch_curses_browser(
                     shell=shell_path,
                 )
                 status_msg = f"Exported {len(exp_res)} file(s) -> {exp_dir_eff}"
-            elif ch == 14 and filtered:  # Ctrl-N add/edit note
+            elif ch == 14 and filtered:  # Ctrl-N add/edit note via temp editor (or inline fallback)
                 n_idx = filtered[sel]
-                new_note = _prompt_note_curses(notes_by_idx.get(n_idx, ""))
-                if new_note is not None:
-                    if new_note.lower() in ("clear", "-", ""):
+                m_note = _with_live_note(n_idx)
+                cur_note_val = notes_by_idx.get(n_idx, m_note.notes)
+                ed_cmd = _resolve_note_editor()
+                if ed_cmd:
+                    hdr_lines_c = [
+                        f"Analyst Note — Event #{n_idx + 1}",
+                        f"[{m_note.ts or 'undated'}] {_format_host_src_tag(m_note.hostname, m_note.source)} {m_note.file}:{m_note.line_no}",
+                        f"Snippet: {_single_line_snippet(m_note.focus_text or m_note.line, 120)}",
+                    ]
+                    curses.def_prog_mode()
+                    curses.endwin()
+                    try:
+                        accepted_n, new_note_val = _edit_note_in_editor(
+                            cur_note_val,
+                            header_lines=hdr_lines_c,
+                            editor_cmd=ed_cmd,
+                        )
+                    finally:
+                        curses.reset_prog_mode()
+                        stdscr.refresh()
+                    if not accepted_n:
+                        status_msg = f"Note unchanged on row #{n_idx + 1}"
+                    elif not new_note_val:
                         notes_by_idx.pop(n_idx, None)
                         status_msg = f"Cleared note on row #{n_idx + 1}"
                     else:
-                        notes_by_idx[n_idx] = new_note
+                        notes_by_idx[n_idx] = new_note_val
                         status_msg = f"Saved note on row #{n_idx + 1}"
+                else:
+                    new_note = _prompt_note_curses(cur_note_val)
+                    if new_note is not None:
+                        if new_note.lower() in ("clear", "-", ""):
+                            notes_by_idx.pop(n_idx, None)
+                            status_msg = f"Cleared note on row #{n_idx + 1}"
+                        else:
+                            notes_by_idx[n_idx] = new_note
+                            status_msg = f"Saved note on row #{n_idx + 1}"
             elif ch == 4 and filtered:  # Ctrl-D remove current row
                 rm_i = filtered[sel]
                 removed_idx.add(rm_i)
@@ -6707,55 +6811,93 @@ def main(argv: Optional[List[str]] = None) -> int:
                 {str(k): str(v) for k, v in raw_notes_n.items()} if isinstance(raw_notes_n, dict) else {}
             )
             first_m, first_idx, _, _ = _read_preview_record(idx_file, target_offsets[0])
-            cur_note = notes_map_n.get(str(target_offsets[0]), first_m.notes)
-            if not args.no_tui and sys.stdin.isatty():
+            existing_notes = [
+                notes_map_n.get(str(o), first_m.notes if o == target_offsets[0] else "")
+                for o in target_offsets
+            ]
+            nonempty_notes = [n for n in existing_notes if n.strip()]
+            distinct_nonempty = set(nonempty_notes)
+            if len(target_offsets) == 1:
+                initial_note = existing_notes[0]
+            elif len(distinct_nonempty) == 1 and len(nonempty_notes) == len(existing_notes):
+                initial_note = next(iter(distinct_nonempty))
+            else:
+                initial_note = ""
+
+            hdr_t = (
+                f"Analyst Note — Event #{first_idx}"
+                if len(target_offsets) == 1
+                else f"Analyst Note — {len(target_offsets):,} Selected Row(s)"
+            )
+            header_lines_n = [
+                hdr_t,
+                f"[{first_m.ts or 'undated'}] {_format_host_src_tag(first_m.hostname, first_m.source)} {first_m.file}:{first_m.line_no}",
+                f"Snippet: {_single_line_snippet(first_m.focus_text or first_m.line, 120)}",
+            ]
+            if len(target_offsets) > 1 and (len(distinct_nonempty) > 1 or (nonempty_notes and len(nonempty_notes) < len(existing_notes))):
+                header_lines_n.append(
+                    "Note: selected rows have differing notes; delete all text & :wq to clear all, or type a new note & :wq to overwrite all."
+                )
+
+            has_explicit_editor = bool(os.environ.get("MOTLHALA_EDITOR", "").strip())
+            resolved_editor = _resolve_note_editor()
+            accepted = False
+            new_note_val = initial_note
+
+            if has_explicit_editor or (not args.no_tui and sys.stdin.isatty() and resolved_editor is not None):
+                accepted, new_note_val = _edit_note_in_editor(
+                    initial_note,
+                    header_lines=header_lines_n,
+                    editor_cmd=resolved_editor,
+                )
+            elif not args.no_tui and sys.stdin.isatty():
                 box_w = min(76, max(40, shutil.get_terminal_size((80, 24)).columns - 4))
                 sep_b = "─" * box_w
-                hdr_t = (
-                    f"Analyst Note — Event #{first_idx}"
-                    if len(target_offsets) == 1
-                    else f"Analyst Note — {len(target_offsets):,} Selected Row(s)"
-                )
                 sys.stdout.write(f"┌{sep_b}┐\n")
-                sys.stdout.write(f"│ {hdr_t:<{box_w - 2}} │\n")
-                sys.stdout.write(f"├{sep_b}┤\n")
-                meta_l = _single_line_snippet(f"[{first_m.ts or 'undated'}] {_format_host_src_tag(first_m.hostname, first_m.source)} {first_m.file}:{first_m.line_no}", box_w - 2)
-                sys.stdout.write(f"│ {meta_l:<{box_w - 2}} │\n")
-                snip_l = _single_line_snippet(first_m.focus_text or first_m.line, box_w - 2)
-                sys.stdout.write(f"│ {snip_l:<{box_w - 2}} │\n")
-                if cur_note:
-                    cur_l = _single_line_snippet(f"Current: {cur_note}", box_w - 2)
+                for hline in header_lines_n[:3]:
+                    clipped = _single_line_snippet(hline, box_w - 2)
+                    sys.stdout.write(f"│ {clipped:<{box_w - 2}} │\n")
+                if initial_note:
+                    cur_l = _single_line_snippet(f"Current: {initial_note}", box_w - 2)
                     sys.stdout.write(f"│ {cur_l:<{box_w - 2}} │\n")
                 sys.stdout.write(f"└{sep_b}┘\n")
                 sys.stdout.write(
-                    "Type note & Enter to save | '+ text' to append | 'clear' to delete | empty Enter to cancel\nNote> "
+                    "No editor found. Type note & Enter | 'clear' to delete | empty Enter to cancel\nNote> "
                 )
                 sys.stdout.flush()
                 try:
-                    raw_ans = input()
+                    raw_ans = input().strip()
                 except EOFError:
                     return 0
+                if not raw_ans:
+                    return 0
+                accepted = True
+                new_note_val = "" if raw_ans.lower() in ("clear", "-") else raw_ans
             else:
-                raw_ans = sys.stdin.readline().rstrip("\r\n")
+                raw_stdin = sys.stdin.read()
+                stripped_raw = raw_stdin.strip()
+                if not stripped_raw:
+                    return 0
+                accepted = True
+                if stripped_raw.lower() in ("clear", "-"):
+                    new_note_val = ""
+                else:
+                    new_note_val = _strip_note_comments(raw_stdin)
 
-            ans_n = raw_ans.strip()
-            if not ans_n:
+            if not accepted:
                 return 0
+            changed = False
             for off_t in target_offsets:
                 ok = str(off_t)
                 prev_n = notes_map_n.get(ok, "")
-                if ans_n.lower() in ("clear", "-"):
-                    notes_map_n[ok] = ""
-                elif ans_n.startswith("+ "):
-                    add_txt = ans_n[2:].strip()
-                    if add_txt:
-                        notes_map_n[ok] = f"{prev_n}; {add_txt}" if prev_n else add_txt
-                else:
-                    notes_map_n[ok] = ans_n
-            st["notes"] = notes_map_n
-            st["notes_dirty"] = True
-            st["dirty"] = True
-            _save_triage_state(st_path, st)
+                if prev_n != new_note_val:
+                    notes_map_n[ok] = new_note_val
+                    changed = True
+            if changed:
+                st["notes"] = notes_map_n
+                st["notes_dirty"] = True
+                st["dirty"] = True
+                _save_triage_state(st_path, st)
             return 0
         if sub == "save" and len(args._triage) >= 3:
             st_path = args._triage[1]
