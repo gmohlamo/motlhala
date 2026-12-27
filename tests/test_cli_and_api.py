@@ -31,6 +31,7 @@ class TestCliAndApi(unittest.TestCase):
             "SearchConfig",
             "ExternalMatchStore",
             "discover_log_files",
+            "cut_csv_column",
             "search_one_file",
             "extract_line_timestamp",
             "fix_file_timestamps",

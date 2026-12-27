@@ -2516,6 +2516,138 @@ class TestLogHunt(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_cut_after_column_trimming(self) -> None:
+        import base64
+        import zipfile
+        import xml.etree.ElementTree as ET
+
+        script = os.path.abspath(lh.__file__)
+        with tempfile.TemporaryDirectory(prefix="mh_cut_") as tmp:
+            # 1. Arbitrary non-log-hunt CSV (no 'line' column)
+            custom_csv = os.path.join(tmp, "defender.csv")
+            with open(custom_csv, "w", encoding="utf-8", newline="") as fh:
+                w = csv.writer(fh)
+                w.writerow(["DeviceName", "Timestamp", "CommandLine", "Extra"])
+                w.writerow(["web01", "2026-12-27 10:00:00", "java -jar app.jar | something.java -blah arg2", "keep1"])
+                w.writerow(["web02", "2026-12-27 10:01:00", "java -jar app.jar | SOMETHING.JAVA -upper", "keep2"])
+                w.writerow(["db01", "2026-12-27 10:02:00", "mysqld --defaults-file=/etc/my.cnf", "keep3"])
+
+            # Guard: passing --cut-col without --cut-after fails cleanly
+            p_guard = subprocess.run(
+                [sys.executable, "-B", script, custom_csv, "--cut-col", "CommandLine", "--no-tui"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_guard.returncode, 2)
+            self.assertIn("--cut-after", p_guard.stderr)
+
+            # Missing 'line' column without --cut-col fails cleanly and lists headers
+            p_nocol = subprocess.run(
+                [sys.executable, "-B", script, custom_csv, "--cut-after", "| something.java", "--no-tui"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_nocol.returncode, 2)
+            self.assertIn("--cut-col", p_nocol.stderr)
+            self.assertIn("CommandLine", p_nocol.stderr)
+
+            # Valid --cut-col preserves all original columns & appends CommandLine_trimmed (case-insensitive default)
+            out_custom = os.path.join(tmp, "defender_trimmed.csv")
+            p_cust = subprocess.run(
+                [
+                    sys.executable, "-B", script, "--load", custom_csv,
+                    "--cut-col", "CommandLine", "--cut-after", "| something.java",
+                    "-o", out_custom, "--no-tui",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_cust.returncode, 0, p_cust.stderr)
+            with open(out_custom, encoding="utf-8", newline="") as cfh:
+                crows = list(csv.DictReader(cfh))
+                cfields = list(crows[0].keys())
+            self.assertEqual(cfields, ["DeviceName", "Timestamp", "CommandLine", "Extra", "CommandLine_trimmed"])
+            self.assertEqual(crows[0]["CommandLine_trimmed"], "java -jar app.jar")
+            self.assertEqual(crows[1]["CommandLine_trimmed"], "java -jar app.jar")
+            self.assertEqual(crows[2]["CommandLine_trimmed"], "mysqld --defaults-file=/etc/my.cnf")
+            # Original CommandLine stays intact
+            self.assertIn("| something.java -blah arg2", crows[0]["CommandLine"])
+
+            # --case-sensitive skips SOMETHING.JAVA
+            out_cs = os.path.join(tmp, "defender_cs.csv")
+            p_cs = subprocess.run(
+                [
+                    sys.executable, "-B", script, custom_csv,
+                    "--cut-col", "CommandLine", "--cut-after", "| something.java",
+                    "--case-sensitive", "-o", out_cs, "--no-tui",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_cs.returncode, 0, p_cs.stderr)
+            with open(out_cs, encoding="utf-8", newline="") as cfh:
+                cs_rows = list(csv.DictReader(cfh))
+            self.assertEqual(cs_rows[0]["CommandLine_trimmed"], "java -jar app.jar")
+            self.assertIn("SOMETHING.JAVA", cs_rows[1]["CommandLine_trimmed"])
+
+            # 2. log-hunt CSV (has 'line' column): defaults to 'line' -> 'trimmed_line',
+            #    supports multiple patterns (cuts at earliest match), regex, custom out col, and --in-place.
+            b64_msg = base64.b64encode(b"exec payload | secret.java -stacktrace").decode("ascii")
+            hits_csv = os.path.join(tmp, "hits.csv")
+            with open(hits_csv, "w", encoding="utf-8", newline="") as hfh:
+                w = csv.writer(hfh)
+                w.writerow(["hostname", "source", "file", "line_no", "ts", "keyword", "match", "line"])
+                w.writerow(["app01", "jboss", "server.log", "10", "2026-12-27 11:00:00", "k", "k", "ERROR boot | alpha.java -x | beta.java -y"])
+                w.writerow(["app02", "jboss", "server.log", "11", "2026-12-27 11:01:00", "k", "k", f"INFO enc={b64_msg}"])
+
+            out_re = os.path.join(tmp, "hits_re.csv")
+            p_re = subprocess.run(
+                [
+                    sys.executable, "-B", script, hits_csv,
+                    "--cut-regex", "--cut-after", r"\|\s*beta\.java", "--cut-after", r"\|\s*alpha\.java",
+                    "--cut-out-col", "clean_line", "-o", out_re, "--no-tui",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_re.returncode, 0, p_re.stderr)
+            with open(out_re, encoding="utf-8", newline="") as rfh:
+                rrows = list(csv.DictReader(rfh))
+            self.assertEqual(rrows[0]["clean_line"], "ERROR boot")
+
+            # 3. Combined --decode-csv + --cut-col decoded_line + --xlsx
+            dec_csv = os.path.join(tmp, "decoded.csv")
+            dec_xlsx = os.path.join(tmp, "decoded.xlsx")
+            p_dec = subprocess.run(
+                [
+                    sys.executable, "-B", script, "--load", hits_csv,
+                    "--decode-csv", dec_csv, "--cut-col", "decoded_line",
+                    "--cut-after", "| secret.java", "--xlsx", dec_xlsx, "--no-tui",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_dec.returncode, 0, p_dec.stderr)
+            with open(dec_csv, encoding="utf-8", newline="") as dfh:
+                drows = list(csv.DictReader(dfh))
+            self.assertEqual(drows[1]["decoded_line_trimmed"], "INFO enc=exec payload")
+            self.assertTrue(os.path.isfile(dec_xlsx))
+            with zipfile.ZipFile(dec_xlsx, "r") as zf:
+                s1 = ET.fromstring(zf.read("xl/worksheets/sheet1.xml"))
+            ns = {"ss": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+            hdrs = [
+                el.text or ""
+                for el in s1.findall("./ss:sheetData/ss:row[@r='1']/ss:c/ss:is/ss:t", ns)
+            ]
+            self.assertIn("decoded_line_trimmed", hdrs)
+
+            # Default column 'line' -> 'trimmed_line' with --in-place
+            p_ip = subprocess.run(
+                [
+                    sys.executable, "-B", script, hits_csv,
+                    "--cut-after", "| alpha.java", "--in-place", "--no-tui",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_ip.returncode, 0, p_ip.stderr)
+            with open(hits_csv, encoding="utf-8", newline="") as hfh:
+                ip_rows = list(csv.DictReader(hfh))
+            self.assertEqual(ip_rows[0]["trimmed_line"], "ERROR boot")
+
 
 if __name__ == "__main__":
     unittest.main()

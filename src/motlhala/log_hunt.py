@@ -3751,7 +3751,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--in-place",
         action="store_true",
-        help="With --fix-ts, atomically overwrite each input file in place instead of writing <stem>_fixed.<ext>.",
+        help="With --fix-ts or standalone --cut-after, atomically overwrite each input file in place.",
+    )
+    parser.add_argument(
+        "--cut-after",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="Remove PATTERN and everything following it in the target CSV column, saving the trimmed result into a new column (repeatable; cuts at earliest match).",
+    )
+    parser.add_argument(
+        "--cut-col",
+        dest="cut_col",
+        default=None,
+        metavar="COLUMN",
+        help="Target CSV column for --cut-after (defaults to 'line' if present; required when 'line' column does not exist).",
+    )
+    parser.add_argument(
+        "--cut-regex",
+        action="store_true",
+        help="Interpret --cut-after pattern(s) as regular expressions instead of literal substrings.",
+    )
+    parser.add_argument(
+        "--cut-out-col",
+        dest="cut_out_col",
+        default=None,
+        metavar="COLUMN",
+        help="Name of the new output column for --cut-after (default: trimmed_line for 'line', otherwise <target_col>_trimmed).",
     )
     parser.add_argument(
         "--open-lnav",
@@ -4914,6 +4940,125 @@ def fix_file_timestamps(
         "dated": dated_n,
         "undated": undated_n,
         "sort": sort_order,
+    }
+
+
+def cut_csv_column(
+    path: str,
+    out_path: Optional[str] = None,
+    *,
+    patterns: Sequence[str],
+    cut_col: Optional[str] = None,
+    out_col: Optional[str] = None,
+    use_regex: bool = False,
+    case_sensitive: bool = False,
+    in_place: bool = False,
+) -> Dict[str, object]:
+    """Remove matched pattern(s) and everything following them in a CSV column, saving into a new column.
+
+    Defaults to the 'line' column when present; raises ValueError requiring cut_col if 'line' does not exist.
+    """
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"File not found: {path}")
+    if not patterns:
+        raise ValueError("At least one --cut-after pattern is required.")
+
+    flags = 0 if case_sensitive else re.IGNORECASE
+    compiled = [
+        re.compile(p if use_regex else re.escape(p), flags)
+        for p in patterns
+    ]
+
+    abs_in = os.path.abspath(path)
+    if in_place:
+        dst_path = abs_in
+    elif out_path:
+        dst_path = os.path.abspath(out_path)
+    else:
+        stem, ext_orig = os.path.splitext(abs_in)
+        dst_path = f"{stem}_trimmed{ext_orig}"
+
+    dst_dir = os.path.dirname(dst_path) or "."
+    os.makedirs(dst_dir, exist_ok=True)
+
+    fd, tmp_path = tempfile.mkstemp(prefix=".motlhala_cut_", dir=dst_dir)
+    os.close(fd)
+    total_n = 0
+    trimmed_n = 0
+
+    try:
+        with open(abs_in, "r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+            reader = csv.DictReader(fh)
+            orig_fields = [str(f) for f in (reader.fieldnames or []) if f is not None]
+            if not orig_fields:
+                raise ValueError(f"CSV file {abs_in!r} has no header columns.")
+
+            low_to_orig = {f.strip().lower(): f for f in orig_fields}
+            if cut_col is not None and cut_col.strip():
+                col_key = cut_col.strip().lower()
+                if col_key not in low_to_orig:
+                    raise ValueError(
+                        f"Column {cut_col!r} not found in CSV headers: {', '.join(orig_fields)}"
+                    )
+                target_hdr = low_to_orig[col_key]
+            elif "line" in low_to_orig:
+                target_hdr = low_to_orig["line"]
+            else:
+                raise ValueError(
+                    f"Column 'line' not found in {os.path.basename(abs_in)!r}. "
+                    f"Please specify the target column with --cut-col COLUMN "
+                    f"(available: {', '.join(orig_fields)})."
+                )
+
+            if out_col is not None and out_col.strip():
+                out_hdr_req = out_col.strip()
+            elif target_hdr.strip().lower() == "line":
+                out_hdr_req = "trimmed_line"
+            else:
+                out_hdr_req = f"{target_hdr}_trimmed"
+
+            out_hdr_low = out_hdr_req.lower()
+            if out_hdr_low in low_to_orig:
+                out_hdr = low_to_orig[out_hdr_low]
+                out_fields = list(orig_fields)
+            else:
+                out_hdr = out_hdr_req
+                out_fields = [*orig_fields, out_hdr]
+
+            with open(tmp_path, "w", encoding="utf-8", newline="") as out_fh:
+                cw = csv.DictWriter(out_fh, fieldnames=out_fields)
+                cw.writeheader()
+                for row in reader:
+                    total_n += 1
+                    clean_row = {f: ("" if row.get(f) is None else str(row.get(f))) for f in orig_fields}
+                    val = clean_row.get(target_hdr, "")
+                    earliest: Optional[int] = None
+                    for pat in compiled:
+                        m = pat.search(val)
+                        if m is not None and (earliest is None or m.start() < earliest):
+                            earliest = m.start()
+                    if earliest is not None:
+                        clean_row[out_hdr] = val[:earliest].rstrip()
+                        trimmed_n += 1
+                    else:
+                        clean_row[out_hdr] = val
+                    cw.writerow(clean_row)
+
+        os.replace(tmp_path, dst_path)
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+    return {
+        "input": abs_in,
+        "output": dst_path,
+        "target_col": target_hdr,
+        "output_col": out_hdr,
+        "total": total_n,
+        "trimmed": trimmed_n,
     }
 
 
@@ -6097,6 +6242,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.b64_depth < 1:
         print("Error: --b64-depth must be >= 1.", file=sys.stderr)
         return 2
+    if (args.cut_col or args.cut_regex or args.cut_out_col) and not args.cut_after:
+        print("Error: --cut-col, --cut-regex, and --cut-out-col require --cut-after.", file=sys.stderr)
+        return 2
+    if args.cut_after and args.cut_regex:
+        for cp in args.cut_after:
+            try:
+                re.compile(cp)
+            except re.error as exc:
+                print(f"Error: Invalid --cut-after regex {cp!r}: {exc}", file=sys.stderr)
+                return 2
     try:
         pinned_host_colors = _excel_export.parse_host_color_specs(args.host_color)
     except ValueError as exc:
@@ -6454,6 +6609,67 @@ def main(argv: Optional[List[str]] = None) -> int:
     exc_hosts = _parse_filter_set(args.exclude_hostname)
     global_hostname = (args.hostname or "").strip()
 
+    # Standalone direct CSV column trimming (preserves arbitrary non-log-hunt CSV schemas intact)
+    if (
+        args.cut_after
+        and not args.keyword
+        and not args.regex_pattern
+        and not args.keywords_files
+        and not args.merge
+        and not args.sqlite
+        and not sqlite_append
+        and not args.decode_csv
+        and not args.export_payloads
+        and not inc_sources
+        and not exc_sources
+        and not inc_hosts
+        and not exc_hosts
+        and start_dt is None
+        and end_dt is None
+    ):
+        cand_targets = [*args.files, *args.paths]
+        target_csv: Optional[str] = None
+        if standalone_browse_file is not None and not cand_targets:
+            target_csv = standalone_browse_file
+        elif standalone_browse_file is None and len(cand_targets) == 1 and os.path.isfile(cand_targets[0]):
+            target_csv = cand_targets[0]
+        if target_csv is not None:
+            if args.in_place and args.output:
+                print("Error: Specify either --in-place or -o/--output, not both.", file=sys.stderr)
+                return 2
+            try:
+                cut_res = cut_csv_column(
+                    target_csv,
+                    out_path=args.output,
+                    patterns=args.cut_after,
+                    cut_col=args.cut_col,
+                    out_col=args.cut_out_col,
+                    use_regex=args.cut_regex,
+                    case_sensitive=args.case_sensitive,
+                    in_place=args.in_place,
+                )
+                print(
+                    f"Cut column '{cut_res['target_col']}' -> '{cut_res['output_col']}': "
+                    f"trimmed {cut_res['trimmed']:,}/{cut_res['total']:,} row(s) -> {cut_res['output']}",
+                    file=sys.stderr,
+                )
+                if args.xlsx:
+                    xl_cut = _excel_export.csv_to_excel(
+                        str(cut_res["output"]),
+                        output_path=args.xlsx,
+                        ts_column=args.ts_col,
+                        host_colors=pinned_host_colors,
+                        wrap_text=args.wrap,
+                    )
+                    print(
+                        f"Excel export: {xl_cut.row_count:,} row(s), {len(xl_cut.host_colors)} host color(s) -> {xl_cut.output_path}",
+                        file=sys.stderr,
+                    )
+                return 0
+            except (OSError, ValueError) as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+
     from_load_export = False
     if standalone_browse_file is not None and (args.output or args.sqlite or sqlite_append):
         args.merge = [standalone_browse_file]
@@ -6543,6 +6759,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                         f"Wrote {w_rows:,} row(s) ({w_b64_rows:,} with Base64, {w_pay:,} decoded payload(s)) -> {os.path.abspath(args.decode_csv)}",
                         file=sys.stderr,
                     )
+                    if args.cut_after:
+                        cut_b = cut_csv_column(
+                            args.decode_csv,
+                            patterns=args.cut_after,
+                            cut_col=args.cut_col,
+                            out_col=args.cut_out_col,
+                            use_regex=args.cut_regex,
+                            case_sensitive=args.case_sensitive,
+                            in_place=True,
+                        )
+                        print(
+                            f"Cut column '{cut_b['target_col']}' -> '{cut_b['output_col']}': "
+                            f"trimmed {cut_b['trimmed']:,}/{cut_b['total']:,} row(s) -> {cut_b['output']}",
+                            file=sys.stderr,
+                        )
                 if args.export_payloads:
                     exp_dir_b = os.path.abspath(args.export_dir or os.path.join(os.getcwd(), "motlhala_exports"))
                     cnt_exp = _batch_export_payloads(
@@ -6900,6 +7131,26 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if args.output and out_fmt != "sqlite":
                     out_fh_m.close()
 
+            if args.cut_after and args.output and out_fmt == "csv":
+                try:
+                    cut_m = cut_csv_column(
+                        args.output,
+                        patterns=args.cut_after,
+                        cut_col=args.cut_col,
+                        out_col=args.cut_out_col,
+                        use_regex=args.cut_regex,
+                        case_sensitive=args.case_sensitive,
+                        in_place=True,
+                    )
+                    print(
+                        f"Cut column '{cut_m['target_col']}' -> '{cut_m['output_col']}': "
+                        f"trimmed {cut_m['trimmed']:,}/{cut_m['total']:,} row(s) -> {cut_m['output']}",
+                        file=sys.stderr,
+                    )
+                except (OSError, ValueError) as exc:
+                    merge_errs.append({"file": args.output, "message": str(exc)})
+                    print(f"[ERROR] {args.output}: {exc}", file=sys.stderr)
+
             if md_path:
                 md_txt = render_markdown_summary(
                     finished_at_iso=finished_iso,
@@ -6969,6 +7220,25 @@ def main(argv: Optional[List[str]] = None) -> int:
                     f"Wrote {w_rows_m:,} row(s) ({w_b64_m:,} with Base64, {w_pay_m:,} decoded payload(s)) -> {os.path.abspath(args.decode_csv)}",
                     file=sys.stderr,
                 )
+                if args.cut_after:
+                    try:
+                        cut_md = cut_csv_column(
+                            args.decode_csv,
+                            patterns=args.cut_after,
+                            cut_col=args.cut_col,
+                            out_col=args.cut_out_col,
+                            use_regex=args.cut_regex,
+                            case_sensitive=args.case_sensitive,
+                            in_place=True,
+                        )
+                        print(
+                            f"Cut column '{cut_md['target_col']}' -> '{cut_md['output_col']}': "
+                            f"trimmed {cut_md['trimmed']:,}/{cut_md['total']:,} row(s) -> {cut_md['output']}",
+                            file=sys.stderr,
+                        )
+                    except (OSError, ValueError) as exc:
+                        merge_errs.append({"file": args.decode_csv, "message": str(exc)})
+                        print(f"[ERROR] {args.decode_csv}: {exc}", file=sys.stderr)
             if args.export_payloads and match_store.total_count > 0:
                 exp_dir_m = os.path.abspath(args.export_dir or os.path.join(os.getcwd(), "motlhala_exports"))
                 cnt_m = _batch_export_payloads(
@@ -7622,6 +7892,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.output and out_fmt != "sqlite":
             out_fh.close()
 
+        if args.cut_after and args.output and out_fmt == "csv" and not interrupted:
+            try:
+                cut_l = cut_csv_column(
+                    args.output,
+                    patterns=args.cut_after,
+                    cut_col=args.cut_col,
+                    out_col=args.cut_out_col,
+                    use_regex=args.cut_regex,
+                    case_sensitive=args.case_sensitive,
+                    in_place=True,
+                )
+                print(
+                    f"Cut column '{cut_l['target_col']}' -> '{cut_l['output_col']}': "
+                    f"trimmed {cut_l['trimmed']:,}/{cut_l['total']:,} row(s) -> {cut_l['output']}",
+                    file=sys.stderr,
+                )
+            except (OSError, ValueError) as exc:
+                errors.append({"file": args.output, "message": str(exc)})
+                print(f"[ERROR] {args.output}: {exc}", file=sys.stderr)
+
         pat = build_lnav_regex(keywords, args.case_sensitive)
         lnav_files = [p for p in matched_files if p not in journal_paths]
         lnav_cmd_str: Optional[str] = None
@@ -7708,6 +7998,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"Wrote {w_rows_l:,} row(s) ({w_b64_l:,} with Base64, {w_pay_l:,} decoded payload(s)) -> {os.path.abspath(args.decode_csv)}",
                 file=sys.stderr,
             )
+            if args.cut_after:
+                cut_ld = cut_csv_column(
+                    args.decode_csv,
+                    patterns=args.cut_after,
+                    cut_col=args.cut_col,
+                    out_col=args.cut_out_col,
+                    use_regex=args.cut_regex,
+                    case_sensitive=args.case_sensitive,
+                    in_place=True,
+                )
+                print(
+                    f"Cut column '{cut_ld['target_col']}' -> '{cut_ld['output_col']}': "
+                    f"trimmed {cut_ld['trimmed']:,}/{cut_ld['total']:,} row(s) -> {cut_ld['output']}",
+                    file=sys.stderr,
+                )
         if args.export_payloads and not interrupted and match_store.total_count > 0:
             exp_dir_live = os.path.abspath(args.export_dir or os.path.join(os.getcwd(), "motlhala_exports"))
             cnt_live = _batch_export_payloads(

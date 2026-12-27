@@ -76,6 +76,24 @@ log-hunt --fix-ts case.db --ts-col EventCreated --in-place
 log-hunt --fix-ts hits.csv --ts-col EventCreated -o hits_fixed.csv --xlsx hits_fixed.xlsx
 ```
 
+### Trimming Column Content (`--cut-after`, `--cut-col`)
+
+Remove a matched string (or regex with `--cut-regex`) and everything following it in a CSV column, saving the result into a new column (`trimmed_line` when targeting `line`, or `<col>_trimmed` otherwise; override with `--cut-out-col`). Defaults to `line` if present — if a CSV has no `line` column, `--cut-col` is required:
+
+```bash
+# Trim a log-hunt CSV (defaults to 'line' -> writes new 'trimmed_line' column)
+log-hunt hits.csv --cut-after "| something.java" -o hits_trimmed.csv
+
+# Trim an arbitrary non-log-hunt CSV (must specify --cut-col when 'line' doesn't exist)
+log-hunt defender.csv --cut-col CommandLine --cut-after "| something.java" -o defender_trimmed.csv
+
+# Regex cut (repeatable; cuts at earliest match), custom output column, and color-coded Excel
+log-hunt hits.csv --cut-regex --cut-after '\s*\|\s*\S+\.java' --cut-out-col clean_msg --xlsx clean.xlsx
+
+# Combine with --decode-csv (trim the recursively decoded payload into 'decoded_line_trimmed')
+log-hunt --load hits.csv --decode-csv decoded.csv --cut-col decoded_line --cut-after "| something.java"
+```
+
 ---
 
 ## 3. Iterative SQLite + FTS5 Workflows
