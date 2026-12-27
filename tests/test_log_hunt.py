@@ -2400,6 +2400,122 @@ class TestLogHunt(unittest.TestCase):
     def test_hostname_column_and_source_filtering(self) -> None:
         test_hostname_column_and_source_filtering()
 
+    def test_explicit_ts_col_and_fix_ts_all_formats(self) -> None:
+        script = os.path.abspath(lh.__file__)
+        with tempfile.TemporaryDirectory(prefix="mh_fixts_") as tmp:
+            # 1. --load raw CSV with --ts-col EventCreated picks EventCreated over earlier Timestamp,
+            #    leaves blank EventCreated undated, and fails cleanly when column is missing.
+            raw_csv = os.path.join(tmp, "custom.csv")
+            with open(raw_csv, "w", encoding="utf-8", newline="") as fh:
+                w = csv.writer(fh)
+                w.writerow(["Timestamp", "EventCreated", "DeviceName", "ActionType"])
+                w.writerow(["2026-12-27 10:00:00", "2026-12-20 04:00:00Z", "web01", "ProcA"])
+                w.writerow(["2026-12-27 10:05:00", "", "web01", "ProcB"])
+                w.writerow(["2026-12-27 10:10:00", "2026-12-19 02:30:00Z", "db01", "ProcC"])
+
+            recs = lh.load_records_from_file(raw_csv, ts_col="EventCreated", utc=True)
+            self.assertEqual([r.ts for r in recs], ["2026-12-20 04:00:00", "", "2026-12-19 02:30:00"])
+            self.assertIsNone(recs[1].ts_epoch)
+            with self.assertRaises(ValueError):
+                lh.load_records_from_file(raw_csv, ts_col="NonExistentCol")
+
+            # 2. --fix-ts on already-generated log-hunt CSV (with decoded_line preserved!)
+            #    extracting EventCreated embedded in pipe-delimited 'line' and re-sorting chronologically.
+            gen_csv = os.path.join(tmp, "hits.csv")
+            with open(gen_csv, "w", encoding="utf-8", newline="") as fh:
+                w = csv.writer(fh)
+                w.writerow(["hostname", "source", "file", "line_no", "ts", "keyword", "match", "line", "decoded_line", "b64_count"])
+                w.writerow([
+                    "web01", "kql", "raw.csv", "1", "2026-12-27 10:00:00", "ProcA", "ProcA",
+                    "Timestamp=2026-12-27 10:00:00 | EventCreated=2026-12-20 04:00:00Z | ActionType=ProcA",
+                    "decoded_a", "1",
+                ])
+                w.writerow([
+                    "db01", "kql", "raw.csv", "2", "2026-12-27 09:00:00", "ProcC", "ProcC",
+                    "Timestamp=2026-12-27 09:00:00 | EventCreated=2026-12-19 02:30:00Z | ActionType=ProcC",
+                    "decoded_c", "0",
+                ])
+
+            fixed_xlsx = os.path.join(tmp, "hits_fixed.xlsx")
+            p_fix_csv = subprocess.run(
+                [
+                    sys.executable, "-B", script,
+                    "--fix-ts", gen_csv, "--ts-col", "EventCreated",
+                    "--input-tz", "UTC", "--output-tz", "+02:00",
+                    "--xlsx", fixed_xlsx, "--no-tui",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_fix_csv.returncode, 0, p_fix_csv.stderr)
+            fixed_csv = os.path.join(tmp, "hits_fixed.csv")
+            self.assertTrue(os.path.isfile(fixed_csv))
+            self.assertTrue(os.path.isfile(fixed_xlsx))
+            with open(fixed_csv, encoding="utf-8", newline="") as ffh:
+                frows = list(csv.DictReader(ffh))
+            self.assertEqual([r["hostname"] for r in frows], ["db01", "web01"])
+            self.assertEqual([r["ts"] for r in frows], ["2026-12-19 04:30:00", "2026-12-20 06:00:00"])
+            self.assertEqual([r["decoded_line"] for r in frows], ["decoded_c", "decoded_a"])
+            self.assertEqual([r["b64_count"] for r in frows], ["0", "1"])
+
+            # 3. --fix-ts --in-place on JSON, JSONL, and SQLite DB (+ FTS5 rebuild)
+            gen_json = os.path.join(tmp, "hits.json")
+            with open(gen_json, "w", encoding="utf-8") as jfh:
+                json.dump({
+                    "matches": [
+                        {"hostname": "web01", "ts": "wrong", "ts_epoch": 1.0, "line": '{"EventCreated":"2026-12-20T05:00:00Z","msg":"second"}'},
+                        {"hostname": "db01", "ts": "wrong", "ts_epoch": 2.0, "line": '{"EventCreated":"2026-12-18T01:00:00Z","msg":"first"}'},
+                    ]
+                }, jfh)
+            p_j = subprocess.run(
+                [sys.executable, "-B", script, "--fix-ts", gen_json, "--ts-col", "EventCreated", "--utc", "--in-place", "--no-tui"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_j.returncode, 0, p_j.stderr)
+            with open(gen_json, encoding="utf-8") as jfh:
+                jdata = json.load(jfh)
+            self.assertEqual([m["hostname"] for m in jdata["matches"]], ["db01", "web01"])
+            self.assertEqual([m["ts"] for m in jdata["matches"]], ["2026-12-18 01:00:00", "2026-12-20 05:00:00"])
+
+            gen_jsonl = os.path.join(tmp, "hits.jsonl")
+            with open(gen_jsonl, "w", encoding="utf-8") as jlfh:
+                jlfh.write(json.dumps({"hostname": "web01", "ts": "bad", "line": "EventCreated=2026-12-22 10:00:00Z foo=1"}) + "\n")
+                jlfh.write(json.dumps({"hostname": "db01", "ts": "bad", "line": "EventCreated=2026-12-21 08:00:00Z foo=2"}) + "\n")
+                jlfh.write(json.dumps({"type": "summary", "total_matches": 2}) + "\n")
+            p_jl = subprocess.run(
+                [sys.executable, "-B", script, "--fix-ts", gen_jsonl, "--ts-col", "EventCreated", "--utc", "--in-place", "--no-tui"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_jl.returncode, 0, p_jl.stderr)
+            with open(gen_jsonl, encoding="utf-8") as jlfh:
+                jlines = [json.loads(ln) for ln in jlfh if ln.strip()]
+            self.assertEqual([jlines[0]["hostname"], jlines[1]["hostname"]], ["db01", "web01"])
+            self.assertEqual(jlines[0]["ts"], "2026-12-21 08:00:00")
+            self.assertEqual(jlines[2]["type"], "summary")
+
+            gen_db = os.path.join(tmp, "case.db")
+            m_db = [
+                lh.LogMatch(
+                    file="raw.csv", line_no=1, ts="2026-12-27 12:00:00", keyword="k", match_text="k",
+                    line="Timestamp=2026-12-27 12:00:00 | EventCreated=2026-12-15 03:00:00Z | msg=alpha_token",
+                    ts_epoch=1798365600.0, source="kql", hostname="web01",
+                ),
+            ]
+            lh._write_sqlite_db(gen_db, {"started_at": "x", "finished_at": "x", "total_matches": 1}, m_db, [], append=False)
+            p_db = subprocess.run(
+                [sys.executable, "-B", script, "--fix-ts", gen_db, "--ts-col", "EventCreated", "--utc", "--in-place", "--no-tui"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_db.returncode, 0, p_db.stderr)
+            conn = sqlite3.connect(gen_db)
+            try:
+                row = conn.execute("SELECT ts, ts_epoch FROM matches").fetchone()
+                self.assertEqual(row[0], "2026-12-15 03:00:00")
+                self.assertAlmostEqual(row[1], datetime(2026, 12, 15, 3, 0, 0, tzinfo=timezone.utc).timestamp(), places=2)
+                fts_hit = conn.execute("SELECT rowid FROM matches_fts WHERE matches_fts MATCH 'alpha_token'").fetchall()
+                self.assertEqual(len(fts_hit), 1)
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

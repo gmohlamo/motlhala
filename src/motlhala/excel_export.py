@@ -548,6 +548,7 @@ def _export_table_to_excel(
     row_iter_fn: Callable[[], Iterable[Sequence[object]]],
     output_path: str,
     host_column: Optional[str],
+    ts_column: Optional[str],
     host_colors: Optional[Dict[str, str]],
     sheet_name: str,
     include_legend: bool,
@@ -559,7 +560,7 @@ def _export_table_to_excel(
     raw_headers = [_clean_cell_text(h) for h in headers[:MAX_EXCEL_COLS]]
     num_cols = len(raw_headers)
     host_col_idx = _detect_column_index(raw_headers, host_column, HOST_COLUMN_CANDIDATES)
-    ts_col_idx = _detect_column_index(raw_headers, None, TS_COLUMN_CANDIDATES)
+    ts_col_idx = _detect_column_index(raw_headers, ts_column, TS_COLUMN_CANDIDATES)
 
     low_headers = [h.strip().lower() for h in raw_headers]
     wrap_cols = [wrap_text and (lh in WRAP_COLUMN_NAMES) for lh in low_headers]
@@ -710,6 +711,7 @@ def csv_to_excel(
     output_path: Optional[str] = None,
     *,
     host_column: Optional[str] = None,
+    ts_column: Optional[str] = None,
     host_colors: Optional[Dict[str, str]] = None,
     sheet_name: str = "Timeline",
     include_legend: bool = True,
@@ -743,6 +745,7 @@ def csv_to_excel(
         row_iter_fn=_iter_csv_rows,
         output_path=out_p,
         host_column=host_column,
+        ts_column=ts_column,
         host_colors=host_colors,
         sheet_name=sheet_name,
         include_legend=include_legend,
@@ -756,6 +759,7 @@ def rows_to_excel(
     output_path: str,
     *,
     host_column: Optional[str] = None,
+    ts_column: Optional[str] = None,
     host_colors: Optional[Dict[str, str]] = None,
     sheet_name: str = "Timeline",
     include_legend: bool = True,
@@ -770,6 +774,7 @@ def rows_to_excel(
         row_iter_fn=lambda: iter(mat_rows),
         output_path=output_path,
         host_column=host_column,
+        ts_column=ts_column,
         host_colors=host_colors,
         sheet_name=sheet_name,
         include_legend=include_legend,
@@ -809,6 +814,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="COLUMN",
         help="Column name used to assign row colors (default: auto-detect hostname/host/DeviceName/Computer/etc.).",
+    )
+    parser.add_argument(
+        "--ts-col",
+        "--timestamp-col",
+        dest="ts_col",
+        default=None,
+        metavar="COLUMN",
+        help="Explicit timestamp column name used for Host Legend First/Last Timestamp (default: auto-detect).",
     )
     parser.add_argument(
         "--host-color",
@@ -851,6 +864,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.csv_file,
             output_path=args.output,
             host_column=args.host_col,
+            ts_column=args.ts_col,
             host_colors=pinned,
             sheet_name=args.sheet_name,
             include_legend=not args.no_legend,

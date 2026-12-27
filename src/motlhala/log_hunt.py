@@ -3732,6 +3732,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Timestamp format: sql (default), iso, date, epoch, or Python strftime.",
     )
     parser.add_argument(
+        "--ts-col",
+        "--timestamp-col",
+        dest="ts_col",
+        default=None,
+        metavar="COLUMN",
+        help="Explicit timestamp column/field name when reading CSV/JSON/JSONL/SQLite files (matches CSV header, JSON key, or embedded key inside 'line').",
+    )
+    parser.add_argument(
+        "--fix-ts",
+        "--reparse-ts",
+        dest="fix_ts",
+        nargs="+",
+        default=[],
+        metavar="FILE",
+        help="Fix/re-extract timestamps and re-sort already-generated CSV, JSON, JSONL, or SQLite file(s) using --ts-col, --input-tz, --output-tz/--utc, --ts-format, and --sort.",
+    )
+    parser.add_argument(
+        "--in-place",
+        action="store_true",
+        help="With --fix-ts, atomically overwrite each input file in place instead of writing <stem>_fixed.<ext>.",
+    )
+    parser.add_argument(
         "--open-lnav",
         action="store_true",
         help="After scanning, launch `lnav` on ONLY the matching files with IOCs pre-highlighted.",
@@ -4012,6 +4034,111 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_TS_CSV_CANDIDATES: Tuple[str, ...] = (
+    "ts",
+    "timestamp",
+    "timegenerated",
+    "eventtime",
+    "createddatetime",
+    "initiateddatetime",
+    "datetime",
+    "time",
+    "date",
+)
+_RE_BARE_DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+
+
+def _extract_field_from_line(line: str, field_name: str) -> str:
+    """Extract a named field value case-insensitively from pipe-delimited, JSON, or key=value log lines."""
+    if not line or not field_name:
+        return ""
+    target_low = field_name.strip().lower()
+    if not target_low:
+        return ""
+
+    # 1. Pipe-delimited key=val format (as produced when log-hunt ingests arbitrary CSVs into 'line')
+    if " | " in line:
+        for part in line.split(" | "):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                if k.strip().lower() == target_low:
+                    vs = v.strip()
+                    if vs:
+                        return vs
+
+    # 2. Embedded JSON object inside the line
+    if "{" in line:
+        try:
+            emb = _extract_embedded_json(line)
+        except Exception:
+            emb = None
+        if emb is not None:
+            _, obj, _ = emb
+
+            def _find_json_key(node: object) -> str:
+                if isinstance(node, dict):
+                    for k, v in node.items():
+                        if str(k).strip().lower() == target_low and v is not None and not isinstance(v, (dict, list)):
+                            vs = str(v).strip()
+                            if vs:
+                                return vs
+                    for v in node.values():
+                        if isinstance(v, (dict, list)):
+                            found = _find_json_key(v)
+                            if found:
+                                return found
+                elif isinstance(node, list):
+                    for item in node:
+                        if isinstance(item, (dict, list)):
+                            found = _find_json_key(item)
+                            if found:
+                                return found
+                return ""
+
+            found_j = _find_json_key(obj)
+            if found_j:
+                return found_j
+
+    # 3. Generic key=value / key: value fallback
+    pat = re.compile(
+        r"(?<![A-Za-z0-9_])"
+        + re.escape(field_name.strip())
+        + r'\s*[:=]\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s|,;}]+(?:\s+(?![A-Za-z_][A-Za-z0-9_.-]*\s*[:=])[^\s|,;}]+){0,3}))',
+        re.IGNORECASE,
+    )
+    m = pat.search(line)
+    if m:
+        return (m.group(1) or m.group(2) or m.group(3) or "").strip()
+    return ""
+
+
+def _parse_ts_cell_value(
+    raw_val: str,
+    fb_year: int,
+    fb_month: int,
+    in_tz: tzinfo,
+    out_tz: tzinfo,
+) -> Optional[datetime]:
+    """Parse a timestamp value extracted from a specific column or embedded field."""
+    s = (raw_val or "").strip()
+    if not s:
+        return None
+    dt = extract_line_timestamp(s, fb_year, fallback_month=fb_month, input_tz=in_tz, output_tz=out_tz)
+    if dt is not None:
+        return dt
+    if RE_FULL_EPOCH.fullmatch(s):
+        dt_ep = _epoch_to_dt(s, out_tz)
+        if dt_ep is not None:
+            return dt_ep
+    m_d = _RE_BARE_DATE.fullmatch(s)
+    if m_d:
+        try:
+            return datetime(int(m_d.group(1)), int(m_d.group(2)), int(m_d.group(3)), 0, 0, 0, tzinfo=in_tz).astimezone(out_tz)
+        except ValueError:
+            return None
+    return None
+
+
 def iter_records_from_file(
     path: str,
     utc: bool = False,
@@ -4030,6 +4157,7 @@ def iter_records_from_file(
     exclude_sources: Optional[Set[str]] = None,
     filter_hostnames: Optional[Set[str]] = None,
     exclude_hostnames: Optional[Set[str]] = None,
+    ts_col: Optional[str] = None,
 ) -> Iterator[LogMatch]:
     """Stream saved IOC match entries from CSV (incl. Defender KQL CSV), JSON, JSONL, SQLite, or systemd .journal files."""
     if not os.path.isfile(path):
@@ -4067,6 +4195,14 @@ def iter_records_from_file(
     inc_host = {s.lower() for s in (filter_hostnames or ())}
     exc_host = {s.lower() for s in (exclude_hostnames or ())}
     has_meta_filter = bool(inc_src or exc_src or inc_host or exc_host)
+    ts_col_clean = (ts_col or "").strip()
+    ts_col_low = ts_col_clean.lower()
+
+    def _resolve_explicit_ts(raw_val: str) -> Tuple[str, Optional[float]]:
+        dt = _parse_ts_cell_value(raw_val, fb_year, fb_month, in_tz, out_tz)
+        if dt is None:
+            return raw_val, None
+        return format_dt(dt, ts_format or TS_FORMAT_PRESETS["sql"]), dt.timestamp()
 
     def _resolve_ts(ts_s: str, line_s: str, prefer_ts_col: bool = False) -> Tuple[str, Optional[float]]:
         if prefer_ts_col:
@@ -4111,7 +4247,7 @@ def iter_records_from_file(
             host_select = host_col_name if host_col_name else "''"
             where_clauses: List[str] = []
             params: List[object] = []
-            if input_tz is None and (start_epoch is not None or end_epoch is not None):
+            if not ts_col_low and input_tz is None and (start_epoch is not None or end_epoch is not None):
                 bounds: List[str] = []
                 if start_epoch is not None:
                     bounds.append("ts_epoch >= ?")
@@ -4160,7 +4296,11 @@ def iter_records_from_file(
             for row_host, row_src, row_file, row_lno, row_ts, row_ep, row_kw, row_mt, row_line, row_cb, row_ca in cur:
                 line_s = str(row_line or "")
                 ts_raw = str(row_ts or "")
-                if input_tz is None and row_ep is not None:
+                if ts_col_low:
+                    raw_col_ts = ts_raw if ts_col_low == "ts" else _extract_field_from_line(line_s, ts_col_clean)
+                    resolved_ts, ep_f_opt = _resolve_explicit_ts(raw_col_ts)
+                    ep_f = ep_f_opt  # type: ignore[assignment]
+                elif input_tz is None and row_ep is not None:
                     ep_f = float(row_ep)
                     if shift_requested or ts_format or not ts_raw:
                         dt_s = datetime.fromtimestamp(ep_f, tz=timezone.utc).astimezone(out_tz)
@@ -4181,7 +4321,7 @@ def iter_records_from_file(
                     line=line_s,
                     context_before=cb_s.splitlines() if cb_s else [],
                     context_after=ca_s.splitlines() if ca_s else [],
-                    ts_epoch=ep_f if row_ep is not None or input_tz is not None else None,
+                    ts_epoch=ep_f if (ts_col_low or row_ep is not None or input_tz is not None) else None,
                     source=_resolve_src(row_src),
                     hostname=_resolve_host(row_host),
                 )
@@ -4213,7 +4353,14 @@ def iter_records_from_file(
         ca_raw = obj.get("context_after") or []
         cb = [str(x) for x in cb_raw] if isinstance(cb_raw, list) else str(cb_raw).splitlines()
         ca = [str(x) for x in ca_raw] if isinstance(ca_raw, list) else str(ca_raw).splitlines()
-        resolved_ts, ts_ep = _resolve_ts(ts_s, line_s, prefer_ts_col=False)
+        if ts_col_low:
+            low_obj = {str(k).strip().lower(): v for k, v in obj.items()}
+            raw_col_ts = str(low_obj.get(ts_col_low) or "").strip()
+            if not raw_col_ts and line_s:
+                raw_col_ts = _extract_field_from_line(line_s, ts_col_clean)
+            resolved_ts, ts_ep = _resolve_explicit_ts(raw_col_ts)
+        else:
+            resolved_ts, ts_ep = _resolve_ts(ts_s, line_s, prefer_ts_col=False)
         raw_host = (
             obj.get("hostname")
             or obj.get("host")
@@ -4294,24 +4441,24 @@ def iter_records_from_file(
 
     with open(path, "r", encoding="utf-8-sig", errors="replace", newline="") as fh:
         reader = csv.DictReader(fh)
+        fieldnames = [str(f).strip() for f in (reader.fieldnames or []) if f is not None]
+        low_fields = {f.lower() for f in fieldnames}
+        if ts_col_low and ts_col_low not in low_fields and "line" not in low_fields:
+            raise ValueError(
+                f"Timestamp column {ts_col_clean!r} not found in CSV headers: {', '.join(fieldnames)}"
+            )
         for idx, row in enumerate(reader, 1):
             low_row = {str(k).strip().lower(): v for k, v in row.items() if k is not None}
             ts_s = ""
-            for ts_col in (
-                "ts",
-                "timestamp",
-                "timegenerated",
-                "eventtime",
-                "createddatetime",
-                "initiateddatetime",
-                "datetime",
-                "time",
-                "date",
-            ):
-                val = low_row.get(ts_col)
-                if val is not None and str(val).strip():
-                    ts_s = str(val).strip()
-                    break
+            if ts_col_low:
+                if ts_col_low in low_fields:
+                    ts_s = str(low_row.get(ts_col_low) or "").strip()
+            else:
+                for ts_col_cand in _TS_CSV_CANDIDATES:
+                    val = low_row.get(ts_col_cand)
+                    if val is not None and str(val).strip():
+                        ts_s = str(val).strip()
+                        break
 
             has_line_col = ("line" in low_row) and (low_row["line"] is not None)
             if has_line_col:
@@ -4352,7 +4499,11 @@ def iter_records_from_file(
                     raw_host = str(val).strip()
                     break
 
-            resolved_ts, ts_ep = _resolve_ts(ts_s, line_s, prefer_ts_col=not has_line_col)
+            if ts_col_low:
+                raw_col_ts = ts_s if ts_col_low in low_fields else _extract_field_from_line(line_s, ts_col_clean)
+                resolved_ts, ts_ep = _resolve_explicit_ts(raw_col_ts)
+            else:
+                resolved_ts, ts_ep = _resolve_ts(ts_s, line_s, prefer_ts_col=not has_line_col)
             rec = LogMatch(
                 file=file_s,
                 line_no=lno,
@@ -4384,6 +4535,7 @@ def load_records_from_file(
     exclude_sources: Optional[Set[str]] = None,
     filter_hostnames: Optional[Set[str]] = None,
     exclude_hostnames: Optional[Set[str]] = None,
+    ts_col: Optional[str] = None,
 ) -> List[LogMatch]:
     """Load saved IOC match entries from CSV, JSON, or JSONL output files."""
     return list(
@@ -4401,6 +4553,7 @@ def load_records_from_file(
             exclude_sources=exclude_sources,
             filter_hostnames=filter_hostnames,
             exclude_hostnames=exclude_hostnames,
+            ts_col=ts_col,
         )
     )
 
@@ -4423,6 +4576,7 @@ def merge_output_files(
     exclude_sources: Optional[Set[str]] = None,
     filter_hostnames: Optional[Set[str]] = None,
     exclude_hostnames: Optional[Set[str]] = None,
+    ts_col: Optional[str] = None,
 ) -> Tuple[List[LogMatch], List[Tuple[str, str]], List[Dict[str, str]]]:
     """Load, tag with source aliases, date-filter, and sort records from multiple output files."""
     sources_resolved: List[Tuple[str, str]] = []
@@ -4450,6 +4604,7 @@ def merge_output_files(
                     exclude_sources=exclude_sources,
                     filter_hostnames=filter_hostnames,
                     exclude_hostnames=exclude_hostnames,
+                    ts_col=ts_col,
                 ):
                     if start_ep is not None or end_ep is not None:
                         if m.ts_epoch is None:
@@ -4464,6 +4619,302 @@ def merge_output_files(
             except (OSError, ValueError, json.JSONDecodeError, sqlite3.Error) as exc:
                 errors.append({"file": fpath, "message": str(exc)})
         return list(store.iter_sorted()), sources_resolved, errors
+
+
+def fix_file_timestamps(
+    path: str,
+    out_path: Optional[str] = None,
+    *,
+    ts_col: Optional[str] = None,
+    utc: bool = False,
+    input_tz: Optional[tzinfo] = None,
+    output_tz: Optional[tzinfo] = None,
+    ts_format: Optional[str] = None,
+    sort_order: str = "asc",
+    in_place: bool = False,
+) -> Dict[str, object]:
+    """Re-extract timestamps, optionally shift timezones, and re-sort an existing CSV, JSON, JSONL, or SQLite file."""
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"File not found: {path}")
+
+    abs_in = os.path.abspath(path)
+    if in_place:
+        dst_path = abs_in
+    elif out_path:
+        dst_path = os.path.abspath(out_path)
+    else:
+        stem, ext_orig = os.path.splitext(abs_in)
+        dst_path = f"{stem}_fixed{ext_orig}"
+
+    dst_dir = os.path.dirname(dst_path) or "."
+    os.makedirs(dst_dir, exist_ok=True)
+
+    with open(abs_in, "rb") as bfh:
+        magic_head = bfh.read(16)
+    if magic_head == SQLITE_MAGIC:
+        fmt = "sqlite"
+    else:
+        ext_low = os.path.splitext(abs_in)[1].lower()
+        fmt = ext_low.lstrip(".") if ext_low in (".csv", ".json", ".jsonl") else ""
+        if not fmt:
+            with open(abs_in, "r", encoding="utf-8-sig", errors="replace") as fh:
+                sample = fh.read(512).lstrip()
+            fmt = "json" if sample.startswith(("[", "{")) else "csv"
+
+    in_tz = input_tz or _local_tz()
+    out_tz = output_tz or (timezone.utc if utc else _local_tz())
+    out_fmt_str = ts_format or TS_FORMAT_PRESETS["sql"]
+    try:
+        mtime_dt = datetime.fromtimestamp(os.path.getmtime(abs_in))
+    except OSError:
+        mtime_dt = datetime.now()
+    fb_year, fb_month = mtime_dt.year, mtime_dt.month
+
+    ts_col_clean = (ts_col or "").strip()
+    ts_col_low = ts_col_clean.lower()
+
+    def _compute_ts(old_ts: str, raw_from_col: str, line_s: str, *, strict_col: bool) -> Tuple[str, Optional[float]]:
+        if strict_col:
+            dt = _parse_ts_cell_value(raw_from_col, fb_year, fb_month, in_tz, out_tz)
+            if dt is None:
+                return raw_from_col, None
+            return format_dt(dt, out_fmt_str), dt.timestamp()
+        dt = _parse_ts_cell_value(line_s, fb_year, fb_month, in_tz, out_tz) if line_s else None
+        if dt is None and raw_from_col:
+            dt = _parse_ts_cell_value(raw_from_col, fb_year, fb_month, in_tz, out_tz)
+        if dt is None and old_ts:
+            dt = _parse_ts_cell_value(old_ts, fb_year, fb_month, in_tz, out_tz)
+        if dt is None:
+            return old_ts, None
+        return format_dt(dt, out_fmt_str), dt.timestamp()
+
+    def _sort_items(items: List[Tuple[int, Optional[float], object]]) -> List[object]:
+        if sort_order == "asc":
+            items.sort(key=lambda t: (t[1] is None, t[1] if t[1] is not None else 0.0, t[0]))
+        elif sort_order == "desc":
+            items.sort(key=lambda t: (t[1] is None, -(t[1] if t[1] is not None else 0.0), t[0]))
+        return [t[2] for t in items]
+
+    fd, tmp_path = tempfile.mkstemp(prefix=".motlhala_fixts_", dir=dst_dir)
+    os.close(fd)
+    total_n = 0
+    updated_n = 0
+    dated_n = 0
+    undated_n = 0
+
+    try:
+        if fmt == "sqlite":
+            shutil.copy2(abs_in, tmp_path)
+            conn = sqlite3.connect(tmp_path)
+            try:
+                tbl = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='matches'").fetchone()
+                if tbl is None:
+                    raise ValueError(f"SQLite file {abs_in!r} does not contain a 'matches' table.")
+                mcols = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(matches)").fetchall()}
+                has_line = "line" in mcols
+                has_ep = "ts_epoch" in mcols
+                sel_cols = ["id", "ts"] + (["ts_epoch"] if has_ep else []) + (["line"] if has_line else [])
+                rows_db = conn.execute(f"SELECT {', '.join(sel_cols)} FROM matches ORDER BY id ASC").fetchall()
+                updates: List[Tuple[object, ...]] = []
+                for row_t in rows_db:
+                    total_n += 1
+                    r_id = row_t[0]
+                    old_ts = str(row_t[1] or "")
+                    idx_pos = 2
+                    old_ep = row_t[idx_pos] if has_ep else None
+                    if has_ep:
+                        idx_pos += 1
+                    line_s = str(row_t[idx_pos] or "") if has_line else ""
+
+                    if ts_col_low:
+                        raw_col = old_ts if ts_col_low == "ts" else _extract_field_from_line(line_s, ts_col_clean)
+                        new_ts, new_ep = _compute_ts(old_ts, raw_col, line_s, strict_col=True)
+                    else:
+                        new_ts, new_ep = _compute_ts(old_ts, "", line_s, strict_col=False)
+
+                    if new_ep is not None:
+                        dated_n += 1
+                    else:
+                        undated_n += 1
+                    if new_ts != old_ts or (has_ep and new_ep != old_ep):
+                        updated_n += 1
+                        if has_ep:
+                            updates.append((new_ts, new_ep, r_id))
+                        else:
+                            updates.append((new_ts, r_id))
+                if updates:
+                    if has_ep:
+                        conn.executemany("UPDATE matches SET ts = ?, ts_epoch = ? WHERE id = ?", updates)
+                    else:
+                        conn.executemany("UPDATE matches SET ts = ? WHERE id = ?", updates)
+                fts_tbl = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='matches_fts'").fetchone()
+                if fts_tbl is not None and updates:
+                    conn.execute("INSERT INTO matches_fts(matches_fts) VALUES('rebuild')")
+                conn.commit()
+            finally:
+                conn.close()
+
+        elif fmt == "json":
+            with open(abs_in, "r", encoding="utf-8-sig", errors="replace") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and isinstance(data.get("matches"), list):
+                raw_list = data["matches"]
+                wrap_dict: Optional[Dict[str, object]] = data
+            elif isinstance(data, list):
+                raw_list = data
+                wrap_dict = None
+            else:
+                raise ValueError(f"JSON file {abs_in!r} does not contain a match array.")
+
+            sortable_j: List[Tuple[int, Optional[float], object]] = []
+            for idx, item in enumerate(raw_list):
+                if not isinstance(item, dict):
+                    sortable_j.append((idx, None, item))
+                    continue
+                total_n += 1
+                old_ts = str(item.get("ts") or "")
+                line_s = str(item.get("line") or "")
+                if ts_col_low:
+                    low_it = {str(k).strip().lower(): v for k, v in item.items()}
+                    raw_col = str(low_it.get(ts_col_low) or "").strip()
+                    if not raw_col and line_s:
+                        raw_col = _extract_field_from_line(line_s, ts_col_clean)
+                    new_ts, new_ep = _compute_ts(old_ts, raw_col, line_s, strict_col=True)
+                else:
+                    new_ts, new_ep = _compute_ts(old_ts, "", line_s, strict_col=False)
+
+                if new_ep is not None:
+                    dated_n += 1
+                else:
+                    undated_n += 1
+                if new_ts != old_ts or ("ts_epoch" in item and item.get("ts_epoch") != new_ep):
+                    updated_n += 1
+                item["ts"] = new_ts
+                if "ts_epoch" in item:
+                    item["ts_epoch"] = new_ep
+                sortable_j.append((idx, new_ep, item))
+
+            sorted_j = _sort_items(sortable_j)
+            with open(tmp_path, "w", encoding="utf-8") as out_fh:
+                if wrap_dict is not None:
+                    wrap_dict["matches"] = sorted_j
+                    json.dump(wrap_dict, out_fh, indent=2, ensure_ascii=False)
+                else:
+                    json.dump(sorted_j, out_fh, indent=2, ensure_ascii=False)
+                out_fh.write("\n")
+
+        elif fmt == "jsonl":
+            sortable_jl: List[Tuple[int, Optional[float], object]] = []
+            tail_summaries: List[object] = []
+            with open(abs_in, "r", encoding="utf-8-sig", errors="replace") as fh:
+                for idx, raw_ln in enumerate(fh):
+                    s = raw_ln.strip()
+                    if not s:
+                        continue
+                    obj = json.loads(s)
+                    if not isinstance(obj, dict) or obj.get("type") == "summary":
+                        tail_summaries.append(obj)
+                        continue
+                    total_n += 1
+                    old_ts = str(obj.get("ts") or "")
+                    line_s = str(obj.get("line") or "")
+                    if ts_col_low:
+                        low_obj = {str(k).strip().lower(): v for k, v in obj.items()}
+                        raw_col = str(low_obj.get(ts_col_low) or "").strip()
+                        if not raw_col and line_s:
+                            raw_col = _extract_field_from_line(line_s, ts_col_clean)
+                        new_ts, new_ep = _compute_ts(old_ts, raw_col, line_s, strict_col=True)
+                    else:
+                        new_ts, new_ep = _compute_ts(old_ts, "", line_s, strict_col=False)
+
+                    if new_ep is not None:
+                        dated_n += 1
+                    else:
+                        undated_n += 1
+                    if new_ts != old_ts or ("ts_epoch" in obj and obj.get("ts_epoch") != new_ep):
+                        updated_n += 1
+                    obj["ts"] = new_ts
+                    if "ts_epoch" in obj:
+                        obj["ts_epoch"] = new_ep
+                    sortable_jl.append((idx, new_ep, obj))
+
+            sorted_jl = _sort_items(sortable_jl)
+            with open(tmp_path, "w", encoding="utf-8") as out_fh:
+                for rec_obj in sorted_jl:
+                    out_fh.write(json.dumps(rec_obj, ensure_ascii=False) + "\n")
+                for sum_obj in tail_summaries:
+                    out_fh.write(json.dumps(sum_obj, ensure_ascii=False) + "\n")
+
+        else:
+            with open(abs_in, "r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+                reader = csv.DictReader(fh)
+                orig_fields = [str(f) for f in (reader.fieldnames or []) if f is not None]
+                if not orig_fields:
+                    raise ValueError(f"CSV file {abs_in!r} has no header columns.")
+                low_to_orig = {f.strip().lower(): f for f in orig_fields}
+                has_ts_hdr = "ts" in low_to_orig
+                has_line_hdr = "line" in low_to_orig
+                if ts_col_low and ts_col_low not in low_to_orig and not has_line_hdr:
+                    raise ValueError(
+                        f"Timestamp column {ts_col_clean!r} not found in CSV headers: {', '.join(orig_fields)}"
+                    )
+                ts_hdr_name = low_to_orig["ts"] if has_ts_hdr else "ts"
+                out_fields = list(orig_fields) if has_ts_hdr else ["ts", *orig_fields]
+
+                sortable_csv: List[Tuple[int, Optional[float], object]] = []
+                for idx, row in enumerate(reader):
+                    total_n += 1
+                    low_row = {str(k).strip().lower(): ("" if v is None else str(v)) for k, v in row.items() if k is not None}
+                    old_ts = low_row.get("ts", "")
+                    line_s = low_row.get("line", "") if has_line_hdr else ""
+
+                    if ts_col_low:
+                        raw_col = low_row.get(ts_col_low, "").strip() if ts_col_low in low_to_orig else _extract_field_from_line(line_s, ts_col_clean)
+                        new_ts, new_ep = _compute_ts(old_ts, raw_col, line_s, strict_col=True)
+                    else:
+                        cand_val = ""
+                        for c_name in _TS_CSV_CANDIDATES:
+                            if c_name != "ts" and c_name in low_row and low_row[c_name].strip():
+                                cand_val = low_row[c_name].strip()
+                                break
+                        new_ts, new_ep = _compute_ts(old_ts, cand_val, line_s, strict_col=False)
+
+                    if new_ep is not None:
+                        dated_n += 1
+                    else:
+                        undated_n += 1
+                    if new_ts != old_ts:
+                        updated_n += 1
+
+                    clean_row = {f: ("" if row.get(f) is None else str(row.get(f))) for f in orig_fields}
+                    clean_row[ts_hdr_name] = new_ts
+                    sortable_csv.append((idx, new_ep, clean_row))
+
+            sorted_csv = _sort_items(sortable_csv)
+            with open(tmp_path, "w", encoding="utf-8", newline="") as out_fh:
+                cw = csv.DictWriter(out_fh, fieldnames=out_fields)
+                cw.writeheader()
+                for crow in sorted_csv:
+                    cw.writerow(crow)  # type: ignore[arg-type]
+
+        os.replace(tmp_path, dst_path)
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+    return {
+        "input": abs_in,
+        "output": dst_path,
+        "format": fmt,
+        "total": total_n,
+        "updated": updated_n,
+        "dated": dated_n,
+        "undated": undated_n,
+        "sort": sort_order,
+    }
 
 
 def _read_preview_record(index_file: str, offset: int) -> Tuple[LogMatch, int, int, bool]:
@@ -5930,6 +6381,58 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Error: Invalid --ts-format {args.ts_format!r}: {exc}", file=sys.stderr)
         return 2
 
+    if args.fix_ts:
+        if len(args.fix_ts) > 1 and args.output:
+            print("Error: -o/--output can only be used with a single --fix-ts file.", file=sys.stderr)
+            return 2
+        if args.in_place and args.output:
+            print("Error: Specify either --in-place or -o/--output, not both.", file=sys.stderr)
+            return 2
+        in_tz_fx = input_tz_obj if args.input_tz.strip().lower() != "local" else None
+        out_tz_fx = output_tz_obj if (args.utc or args.output_tz is not None) else None
+        fix_failed = False
+        last_fx: Optional[Dict[str, object]] = None
+        for fx_path in args.fix_ts:
+            try:
+                fx_res = fix_file_timestamps(
+                    fx_path,
+                    out_path=args.output,
+                    ts_col=args.ts_col,
+                    utc=args.utc,
+                    input_tz=in_tz_fx,
+                    output_tz=out_tz_fx,
+                    ts_format=ts_format,
+                    sort_order=args.sort,
+                    in_place=args.in_place,
+                )
+                last_fx = fx_res
+                print(
+                    f"Fixed timestamps ({fx_res['format']}): {fx_res['updated']:,}/{fx_res['total']:,} updated "
+                    f"({fx_res['dated']:,} dated, {fx_res['undated']:,} undated, sort={fx_res['sort']}) "
+                    f"-> {fx_res['output']}",
+                    file=sys.stderr,
+                )
+            except (OSError, ValueError, json.JSONDecodeError, sqlite3.Error) as exc:
+                fix_failed = True
+                print(f"[ERROR] {fx_path}: {exc}", file=sys.stderr)
+        if args.xlsx and not fix_failed and len(args.fix_ts) == 1 and last_fx and last_fx["format"] == "csv":
+            try:
+                xl_fx = _excel_export.csv_to_excel(
+                    str(last_fx["output"]),
+                    output_path=args.xlsx,
+                    ts_column="ts",
+                    host_colors=pinned_host_colors,
+                    wrap_text=args.wrap,
+                )
+                print(
+                    f"Excel export: {xl_fx.row_count:,} row(s), {len(xl_fx.host_colors)} host color(s) -> {xl_fx.output_path}",
+                    file=sys.stderr,
+                )
+            except (OSError, ValueError) as exc:
+                fix_failed = True
+                print(f"[ERROR] Excel export failed: {exc}", file=sys.stderr)
+        return 2 if fix_failed else 0
+
     display_tz = output_tz_obj
     start_dt: Optional[datetime] = None
     end_dt: Optional[datetime] = None
@@ -5990,6 +6493,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     exclude_sources=exc_sources,
                     filter_hostnames=inc_hosts,
                     exclude_hostnames=exc_hosts,
+                    ts_col=args.ts_col,
                 ):
                     if start_ep_b is not None or end_ep_b is not None:
                         if rec.ts_epoch is None:
@@ -6211,6 +6715,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         exclude_sources=exc_sources,
                         filter_hostnames=inc_hosts,
                         exclude_hostnames=exc_hosts,
+                        ts_col=args.ts_col,
                     ):
                         if start_ep is not None or end_ep is not None:
                             if m.ts_epoch is None:

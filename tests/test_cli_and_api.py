@@ -33,6 +33,7 @@ class TestCliAndApi(unittest.TestCase):
             "discover_log_files",
             "search_one_file",
             "extract_line_timestamp",
+            "fix_file_timestamps",
             "iter_records_from_file",
             "HuntEvent",
             "HuntConfig",

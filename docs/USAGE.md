@@ -59,6 +59,23 @@ log-hunt --load master_timeline.db --filter-source nginx
 log-hunt --load timeline.csv --filter-host web01 --exclude-source healthcheck -o web01_clean.csv
 ```
 
+### Selecting a Specific Timestamp Column & Repairing Existing Files (`--ts-col`, `--fix-ts`)
+
+Use `--ts-col` (alias `--timestamp-col`) when a CSV/JSON/JSONL/SQLite file has a non-standard timestamp column name or multiple timestamp columns (also works on `motlhala excel --ts-col`):
+
+```bash
+# Load or merge using a specific CSV timestamp column instead of auto-detection
+log-hunt --load events.csv --ts-col EventCreated -o normalized.csv
+motlhala excel events.csv --ts-col EventCreated -o events.xlsx
+
+# Fix & re-sort already-generated CSV, JSON, JSONL, or SQLite files (writes <stem>_fixed.<ext> by default)
+log-hunt --fix-ts hits.csv --ts-col EventCreated --input-tz UTC --output-tz +02:00
+
+# Atomically overwrite existing files in place (and optionally export color-coded Excel)
+log-hunt --fix-ts case.db --ts-col EventCreated --in-place
+log-hunt --fix-ts hits.csv --ts-col EventCreated -o hits_fixed.csv --xlsx hits_fixed.xlsx
+```
+
 ---
 
 ## 3. Iterative SQLite + FTS5 Workflows
