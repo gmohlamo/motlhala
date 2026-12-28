@@ -16,7 +16,7 @@ from .binlog_hunt import (
     parse_hunt_stream,
     process_one_file,
 )
-from .payloads import RecursiveDecodeResult, decode_text_recursively
+from .payloads import RecursiveDecodeResult, decode_text_recursively, extract_searchable_payload_text
 from .log_hunt import (
     ExternalMatchStore,
     FileSearchResult,
@@ -67,6 +67,7 @@ __all__ = [
     "format_expanded_record",
     "RecursiveDecodeResult",
     "decode_text_recursively",
+    "extract_searchable_payload_text",
     # Binlog hunting
     "HuntEvent",
     "AuthRecord",

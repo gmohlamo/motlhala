@@ -127,7 +127,7 @@ Launch the browser during a scan (`--browse`), after a merge (`--merge ... --bro
 
 | Key / Control | Action |
 |---|---|
-| `Type text` | Exact substring filter by default (use `--fuzzy` for fuzzy mode; in exact mode `'term` enables fuzzy for that term, `!term` excludes) |
+| `Type text` | Exact case-insensitive substring filter by default (`-i`, up to 64 KiB per row) that automatically searches decoded embedded payloads (`--no-decode-b64` disables); use `--fuzzy` for fuzzy mode, `'term` for fuzzy-per-term, `!term` to exclude |
 | `Tab` / `Shift-Tab` / `Ctrl-A` | Mark/unmark individual rows (`Tab`) or toggle all filtered matches (`Ctrl-A`) |
 | `Ctrl-D` | Remove the current row (or all `Tab`-marked rows) from the session list |
 | `Ctrl-N` | Open a temporary `vim`/`$VISUAL`/`$EDITOR` buffer to add, edit, or clear an analyst note on the current row or all `Tab`-marked rows (`:wq` saves, deleting text + `:wq` clears, unchanged `:q` or `:cq` cancels; multi-line notes supported and persisted in `notes` / SQLite + FTS5 / Excel) |
@@ -172,6 +172,24 @@ When inspecting events in the browser preview (or exporting with `--decode-csv`)
 - **Text & structured payloads**: UTF-8, PowerShell UTF-16LE (`-EncodedCommand`), JSON, XML (automatically pretty-printed and syntax highlighted), including multi-line MIME/PEM Base64 blocks inside outer payloads.
 - **Archives & binaries**: GZIP (including nested compression, auto-decompressed up to 2 MiB preview), BZIP2, XZ, ZLIB, ZIP/JAR (lists members), Java serialized streams (`.ser`), ELF, PE/EXE, PDF, PNG, JPEG, SQLite.
 - Pass `--no-decode-b64` to turn off Base64 decoding in the browser, or `--b64-depth N` to change recursion depth.
+
+### Searching Inside Embedded Payloads (`--search-payloads`)
+Pass `--search-payloads` (aliases `--search-decoded`, `--deep-search`) to match `-k`/`-e`/`-K` keywords and interactive `fzf`/`curses` queries directly against decoded Base64, PowerShell UTF-16LE, compressed streams (GZIP/BZIP2/XZ/ZLIB), ZIP/JAR member names & text files, and URL-encoded (`%XX`) payloads:
+
+```bash
+# Live log hunt matching IOCs hidden inside Base64 / GZIP / ZIP / URL-encoded payloads
+log-hunt -f /var/log/app -k 'GroovyShell' --search-payloads --b64-depth 8 -o hits.csv
+
+# Filter an already-generated CSV / JSON / SQLite DB by words inside embedded payloads
+log-hunt --load hits.csv -k 'curl http' --search-payloads
+log-hunt --load case.db -k 'whoami' --search-payloads -o filtered.csv
+
+# Also works in --merge and binlog-hunt (scanning SQL statements & row/BLOB columns)
+log-hunt --merge web01.csv app01.csv -k 'stage2_c2' --search-payloads --browse
+binlog-hunt /mnt/binlogs -k 'Runtime.getRuntime' --search-payloads --only keywords -o kw_hits.csv
+```
+
+When `--search-payloads` is combined with `--browse` / `--load`, decoded summaries are appended as `[DECODED: ...]` inside the `fzf`/`curses` list so live typing finds words inside encoded blobs immediately.
 
 ### Generating a Decoded CSV (`--decode-csv`)
 Produce a new CSV with every detected Base64 layer recursively decoded inline (`decoded_line`) alongside metadata columns (`b64_count`, `b64_max_depth`, `b64_kinds`, `b64_decoded`, `b64_sha256`):

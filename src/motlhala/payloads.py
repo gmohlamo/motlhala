@@ -37,6 +37,12 @@ RE_B64_CANDIDATE = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{18,}={0,2}(?
 RE_B64_CANDIDATE_NESTED = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{12,}={0,2}(?![A-Za-z0-9+/=_-])")
 RE_MULTILINE_B64 = re.compile(r"^[A-Za-z0-9+/_=\r\n \t-]+$")
 RE_HEX_ONLY = re.compile(r"^[0-9a-fA-F]+$")
+RE_B64_BYTES_HINT = re.compile(rb"[A-Za-z0-9+/_-]{18,}")
+RE_URLENC_BYTES_HINT = re.compile(rb"%[0-9A-Fa-f]{2}")
+RE_URLENC_STR_HINT = re.compile(r"%[0-9A-Fa-f]{2}")
+RE_JSON_ESC_BYTES_HINT = re.compile(rb"\\/|\\u00[0-9a-fA-F]{2}")
+RE_JSON_ESC_STR_HINT = re.compile(r"\\/|\\u00[0-9a-fA-F]{2}")
+RE_JSON_U00_SEQ = re.compile(r"\\u00([0-9a-fA-F]{2})")
 
 
 @dataclass
@@ -686,6 +692,200 @@ def decode_text_recursively(
         top_level_decoded=top_frags,
         max_depth=max_seen_depth,
     )
+
+
+def _unescape_json_payload_hints(text: str) -> str:
+    """Unescape JSON-encoded slashes (\\/) and printable ASCII \\u00XX sequences."""
+    if "\\" not in text:
+        return text
+    out = text.replace("\\/", "/")
+
+    def _repl(m: re.Match[str]) -> str:
+        code = int(m.group(1), 16)
+        return chr(code) if 0x20 <= code <= 0x7E else m.group(0)
+
+    return RE_JSON_U00_SEQ.sub(_repl, out)
+
+
+def has_encoded_payload_hint_bytes(raw: bytes) -> bool:
+    """Fast byte-level check for potential Base64, URL-encoded, or JSON-escaped payloads."""
+    if not raw:
+        return False
+    if len(raw) >= 18 and RE_B64_BYTES_HINT.search(raw):
+        return True
+    if b"%" in raw and RE_URLENC_BYTES_HINT.search(raw):
+        return True
+    return b"\\" in raw and bool(RE_JSON_ESC_BYTES_HINT.search(raw))
+
+
+def has_encoded_payload_hint(text: str) -> bool:
+    """Fast string-level check for potential Base64, URL-encoded, or JSON-escaped payloads."""
+    if not text:
+        return False
+    if len(text) >= 18 and RE_B64_CANDIDATE.search(text):
+        return True
+    if "%" in text and RE_URLENC_STR_HINT.search(text):
+        return True
+    return "\\" in text and bool(RE_JSON_ESC_STR_HINT.search(text))
+
+
+def _extract_zip_searchable_text(
+    raw: bytes,
+    *,
+    max_members: int = 20,
+    max_total_bytes: int = 262_144,
+) -> str:
+    """Safely extract bounded member names and text snippets from a ZIP/JAR archive."""
+    parts: List[str] = []
+    remaining = max(0, max_total_bytes)
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            for info in zf.infolist()[:max_members]:
+                parts.append(info.filename)
+                if info.is_dir() or remaining <= 0:
+                    continue
+                cap = min(65_536, remaining)
+                try:
+                    with zf.open(info, "r") as mf:
+                        chunk = mf.read(cap)
+                except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
+                    continue
+                if not chunk:
+                    continue
+                remaining -= len(chunk)
+                txt, _, _ = _looks_like_text(chunk)
+                if txt:
+                    parts.append(txt)
+    except (zipfile.BadZipFile, OSError, ValueError, RuntimeError):
+        return ""
+    return "\n".join(parts)
+
+
+def extract_searchable_payload_text(
+    text: str,
+    *,
+    max_depth: int = DEFAULT_MAX_B64_DEPTH,
+    max_payloads: int = 24,
+) -> Tuple[str, List[DecodedPayload]]:
+    """Extract searchable decoded text from Base64, compressed streams, ZIP/JAR, and URL-encoded payloads."""
+    if not text or not has_encoded_payload_hint(text):
+        return "", []
+
+    chunks: List[str] = []
+    res = decode_text_recursively(text, max_payloads=max_payloads, max_depth=max_depth)
+    payloads: List[DecodedPayload] = list(res.payloads)
+    seen_sha: set[str] = {p.sha256 for p in payloads}
+
+    if res.payloads:
+        chunks.append(res.decoded_text)
+        for p in res.payloads:
+            if p.kind == "ZIP/JAR archive":
+                zt = _extract_zip_searchable_text(p.raw_bytes)
+                if zt:
+                    chunks.append(zt)
+            elif p.decompressed_bytes and p.decompressed_bytes.startswith(b"PK\x03\x04"):
+                zt = _extract_zip_searchable_text(p.decompressed_bytes)
+                if zt:
+                    chunks.append(zt)
+
+    if "%" in text and RE_URLENC_STR_HINT.search(text):
+        unq = urllib.parse.unquote_plus(text)
+        if unq != text:
+            chunks.append(unq)
+            res_u = decode_text_recursively(unq, max_payloads=max_payloads, max_depth=max_depth)
+            if res_u.payloads:
+                chunks.append(res_u.decoded_text)
+                for p in res_u.payloads:
+                    if p.sha256 not in seen_sha:
+                        seen_sha.add(p.sha256)
+                        p.source_label = f"url:{p.source_label}"
+                        payloads.append(p)
+                        if p.kind == "ZIP/JAR archive":
+                            zt = _extract_zip_searchable_text(p.raw_bytes)
+                            if zt:
+                                chunks.append(zt)
+
+    if "\\" in text and RE_JSON_ESC_STR_HINT.search(text):
+        unesc = _unescape_json_payload_hints(text)
+        if unesc != text:
+            chunks.append(unesc)
+            res_j = decode_text_recursively(unesc, max_payloads=max_payloads, max_depth=max_depth)
+            if res_j.payloads:
+                chunks.append(res_j.decoded_text)
+                for p in res_j.payloads:
+                    if p.sha256 not in seen_sha:
+                        seen_sha.add(p.sha256)
+                        p.source_label = f"json:{p.source_label}"
+                        payloads.append(p)
+                        if p.kind == "ZIP/JAR archive":
+                            zt = _extract_zip_searchable_text(p.raw_bytes)
+                            if zt:
+                                chunks.append(zt)
+
+    if not chunks:
+        return "", []
+    return "\n".join(c for c in chunks if c), payloads
+
+
+def summarize_decoded_payloads(
+    text: str,
+    *,
+    max_depth: int = DEFAULT_MAX_B64_DEPTH,
+    max_chars: int = 2500,
+) -> str:
+    """Build a compact single-line summary of decoded payloads for browser list search/display."""
+    searchable, payloads = extract_searchable_payload_text(text, max_depth=max_depth)
+    if not searchable:
+        return ""
+
+    parts: List[str] = []
+    seen_parts: set[str] = set()
+
+    def _add_part(val: str) -> None:
+        cleaned = " ".join(val.split())
+        if cleaned and cleaned not in seen_parts:
+            seen_parts.add(cleaned)
+            parts.append(cleaned)
+
+    if payloads:
+        max_d = max((p.depth for p in payloads), default=1)
+        leaf_payloads = [p for p in payloads if p.depth == max_d] or payloads
+        for p in leaf_payloads:
+            ptxt = p.decompressed_text if p.decompressed_text is not None else p.text_preview
+            if ptxt:
+                _add_part(ptxt)
+            elif p.kind == "ZIP/JAR archive":
+                zt = _extract_zip_searchable_text(p.raw_bytes)
+                if zt:
+                    _add_part(zt)
+            elif p.decompressed_bytes and p.decompressed_bytes.startswith(b"PK\x03\x04"):
+                zt = _extract_zip_searchable_text(p.decompressed_bytes)
+                if zt:
+                    _add_part(zt)
+        if not parts:
+            for p in payloads:
+                ptxt = p.decompressed_text if p.decompressed_text is not None else p.text_preview
+                if ptxt:
+                    _add_part(ptxt)
+        if not parts:
+            _add_part(searchable)
+        # Also include URL-unquoted / JSON-unescaped outer text when it differs from the raw line
+        # so words like JSON-escaped URLs (https:\/\/...) remain searchable alongside Base64 payloads.
+        if "%" in text and RE_URLENC_STR_HINT.search(text):
+            unq = urllib.parse.unquote_plus(text)
+            if unq != text:
+                _add_part(unq)
+        if "\\" in text and RE_JSON_ESC_STR_HINT.search(text):
+            unesc = _unescape_json_payload_hints(text)
+            if unesc != text:
+                _add_part(unesc)
+    else:
+        _add_part(searchable)
+
+    summary = " | ".join(parts)
+    if max_chars > 3 and len(summary) > max_chars:
+        return summary[: max_chars - 3] + "..."
+    return summary
 
 
 def extract_base64_payloads(

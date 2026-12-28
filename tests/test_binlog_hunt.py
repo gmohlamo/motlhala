@@ -394,6 +394,86 @@ class TestBinlogHunt(unittest.TestCase):
                 "CREATE USER 'audit_user'@'%' IDENTIFIED BY 'Secret123!'",
             )
 
+    def test_binlog_search_embedded_payloads(self) -> None:
+        gz_groovy_b64 = base64.b64encode(
+            gzip.compress(b"def x = 'binlog_row_secret_exec'; println x.execute().text")
+        ).decode("ascii")
+        sql_b64 = base64.b64encode(b"SELECT 'binlog_sql_secret_token' FROM dual").decode("ascii")
+        stream = (
+            b"# at 100\n"
+            b"#261228 10:00:00 server id 1  end_log_pos 180 \tQuery\tthread_id=12\texec_time=0\n"
+            b"use `appdb`/*!*/;\n"
+            + f"INSERT INTO `appdb`.`jobs` (payload) VALUES ('{sql_b64}')/*!*/;\n".encode("ascii")
+            + b"# at 200\n"
+            b"#261228 10:01:00 server id 1  end_log_pos 350 \tWrite_rows: table id 55\n"
+            b"### INSERT INTO `appdb`.`script_store`\n"
+            b"### SET\n"
+            b"###   @1=99\n"
+            + f"###   @2='{gz_groovy_b64}'\n".encode("ascii")
+        )
+
+        # Without search_payloads: 0 keyword hits
+        cfg_off = bh.HuntConfig(
+            mysqlbinlog="/usr/bin/mysqlbinlog",
+            database=None,
+            keywords=(("binlog_row_secret_exec", False), ("binlog_sql_secret_token", False)),
+            case_sensitive=False,
+            use_vv=False,
+            auth_summary_only=False,
+            categories=("keyword_match",),
+            search_payloads=False,
+        )
+        res_off = bh.parse_hunt_stream(io.BytesIO(stream), "bin.0002", cfg_off, file_size=len(stream))
+        self.assertEqual(res_off.keyword_match_count, 0)
+
+        # With search_payloads: finds both hidden SQL & compressed row payload needles
+        cfg_on = bh.HuntConfig(
+            mysqlbinlog="/usr/bin/mysqlbinlog",
+            database=None,
+            keywords=cfg_off.keywords,
+            case_sensitive=False,
+            use_vv=False,
+            auth_summary_only=False,
+            categories=("keyword_match",),
+            search_payloads=True,
+        )
+        res_on = bh.parse_hunt_stream(io.BytesIO(stream), "bin.0002", cfg_on, file_size=len(stream))
+        self.assertEqual(res_on.keyword_match_count, 2)
+        found_kws = {e.keyword for e in res_on.events if e.category == "keyword_match"}
+        self.assertEqual(found_kws, {"binlog_row_secret_exec", "binlog_sql_secret_token"})
+        self.assertTrue(all("[decoded] " in e.detail for e in res_on.events))
+
+        # CLI end-to-end with --search-payloads --only keywords (raw prefilter bypassed)
+        with tempfile.TemporaryDirectory(prefix="mh_bl_pay_") as tmp:
+            bin_path = os.path.join(tmp, "mysql-bin.000002")
+            with open(bin_path, "wb") as fh:
+                fh.write(bh.BINLOG_MAGIC + b"\x00" * 64)
+            mock_mbl = os.path.join(tmp, "mysqlbinlog")
+            with open(mock_mbl, "w", encoding="utf-8") as fh:
+                fh.write(
+                    f"#!{sys.executable}\n"
+                    "import sys\n"
+                    f"sys.stdout.buffer.write({stream!r})\n"
+                )
+            os.chmod(mock_mbl, os.stat(mock_mbl).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            out_csv = os.path.join(tmp, "pay_hits.csv")
+            rc = bh.main([
+                bin_path,
+                "--mysqlbinlog", mock_mbl,
+                "-k", "binlog_row_secret_exec",
+                "-k", "binlog_sql_secret_token",
+                "--only", "keywords",
+                "--search-payloads",
+                "--no-tui",
+                "-o", out_csv,
+            ])
+            self.assertEqual(rc, 0)
+            with open(out_csv, encoding="utf-8", newline="") as cfh:
+                rows = list(csv.DictReader(cfh))
+            self.assertEqual(len(rows), 2)
+            self.assertEqual({r["keyword"] for r in rows}, {"binlog_row_secret_exec", "binlog_sql_secret_token"})
+
 
 if __name__ == "__main__":
     unittest.main()

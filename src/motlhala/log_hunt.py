@@ -254,6 +254,7 @@ class LogMatch:
     hostname: str = ""
     focus_text: str = ""
     notes: str = ""
+    decoded_text: str = ""
 
     def to_dict(self, include_context: bool) -> Dict[str, object]:
         d: Dict[str, object] = {
@@ -338,6 +339,8 @@ class SearchConfig:
     exclude_sources: Tuple[str, ...] = ()
     filter_hostnames: Tuple[str, ...] = ()
     exclude_hostnames: Tuple[str, ...] = ()
+    search_payloads: bool = False
+    b64_depth: int = _payloads.DEFAULT_MAX_B64_DEPTH
 
 
 @dataclass
@@ -1495,8 +1498,9 @@ def search_one_file(
 
                 need_decode = bool(pending_after) or (ctx_n > 0) or (bytes_res is None)
                 matched_bytes = _bytes_match_any(bytes_res, raw_line)
+                may_have_payload = config.search_payloads and _payloads.has_encoded_payload_hint_bytes(raw_line)
 
-                if not matched_bytes and not need_decode:
+                if not matched_bytes and not may_have_payload and not need_decode:
                     continue
 
                 line_text = raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace")
@@ -1509,7 +1513,7 @@ def search_one_file(
                             still_pending.append((pm, rem - 1))
                     pending_after = still_pending
 
-                if matched_bytes:
+                if matched_bytes or may_have_payload:
                     dt = extract_line_timestamp(
                         line_text,
                         fallback_year,
@@ -1540,16 +1544,14 @@ def search_one_file(
                                     match_host = str(jobj.get("_HOSTNAME") or "").strip()
                             except ValueError:
                                 pass
-                        for kw, pat in str_matchers:
-                            m = pat.search(line_text)
-                            if not m:
-                                continue
+
+                        def _emit_match(kw_val: str, match_str: str) -> None:
                             lm = LogMatch(
                                 file=file_path,
                                 line_no=line_no,
                                 ts=ts_str,
-                                keyword=kw,
-                                match_text=m.group(0),
+                                keyword=kw_val,
+                                match_text=match_str,
                                 line=line_text,
                                 context_before=list(prev_buf) if ctx_n > 0 else [],
                                 ts_epoch=ts_epoch,
@@ -1559,9 +1561,9 @@ def search_one_file(
                             if has_meta_filter and not _match_passes_filters(
                                 lm, inc_src, exc_src, inc_host, exc_host
                             ):
-                                continue
+                                return
                             res.match_count += 1
-                            res.keyword_counts[kw] = res.keyword_counts.get(kw, 0) + 1
+                            res.keyword_counts[kw_val] = res.keyword_counts.get(kw_val, 0) + 1
                             if match_host:
                                 res.host_counts[match_host] = res.host_counts.get(match_host, 0) + 1
                             if config.max_per_file <= 0 or len(res.matches) < config.max_per_file:
@@ -1570,6 +1572,28 @@ def search_one_file(
                                     pending_after.append((lm, ctx_n))
                                 elif spill_threshold > 0 and len(res.matches) >= spill_threshold:
                                     _flush_completed_matches()
+
+                        matched_kws: Set[str] = set()
+                        if matched_bytes:
+                            for kw, pat in str_matchers:
+                                m = pat.search(line_text)
+                                if not m:
+                                    continue
+                                matched_kws.add(kw)
+                                _emit_match(kw, m.group(0))
+
+                        if may_have_payload and len(matched_kws) < len(str_matchers):
+                            dec_search_txt, _ = _payloads.extract_searchable_payload_text(
+                                line_text, max_depth=config.b64_depth
+                            )
+                            if dec_search_txt:
+                                for kw, pat in str_matchers:
+                                    if kw in matched_kws:
+                                        continue
+                                    pm = pat.search(dec_search_txt)
+                                    if pm:
+                                        matched_kws.add(kw)
+                                        _emit_match(kw, pm.group(0))
 
                 if ctx_n > 0:
                     prev_buf.append(line_text)
@@ -1744,6 +1768,8 @@ class ExternalMatchStore:
             obj["ft"] = m.focus_text
         if m.notes:
             obj["nt"] = m.notes
+        if m.decoded_text:
+            obj["dt"] = m.decoded_text
         return (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
     @staticmethod
@@ -1763,6 +1789,7 @@ class ExternalMatchStore:
             hostname=str(obj.get("h") or ""),
             focus_text=str(obj.get("ft") or ""),
             notes=str(obj.get("nt") or ""),
+            decoded_text=str(obj.get("dt") or ""),
         )
 
     def _ensure_tmpdir(self) -> str:
@@ -3208,6 +3235,20 @@ def format_expanded_record(
                 fp.source_label = f"focus:{fp.source_label}"
                 decoded_list.append(fp)
 
+    if decode_b64 and not decoded_list and "%" in m.line and _payloads.RE_URLENC_STR_HINT.search(m.line):
+        unq_line = urllib.parse.unquote_plus(m.line)
+        if unq_line != m.line:
+            for up in _payloads.extract_base64_payloads(unq_line, max_depth=b64_depth):
+                up.source_label = f"url:{up.source_label}"
+                decoded_list.append(up)
+
+    if decode_b64 and not decoded_list and "\\" in m.line and _payloads.RE_JSON_ESC_STR_HINT.search(m.line):
+        unesc_line = _payloads._unescape_json_payload_hints(m.line)
+        if unesc_line != m.line:
+            for jp in _payloads.extract_base64_payloads(unesc_line, max_depth=b64_depth):
+                jp.source_label = f"json:{jp.source_label}"
+                decoded_list.append(jp)
+
     if focus_col_clean:
         lines.append(f"{c_bold}── Focused Column ({focus_col_clean}) ──{c_reset}")
         if focus_val:
@@ -4016,6 +4057,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Maximum recursion depth for automatic Base64 decoding (default: {_payloads.DEFAULT_MAX_B64_DEPTH}).",
     )
     parser.add_argument(
+        "--search-payloads",
+        "--search-decoded",
+        "--deep-search",
+        dest="search_payloads",
+        action="store_true",
+        help="Also decode & search inside embedded Base64, compressed (GZIP/BZIP2/XZ/ZLIB), ZIP/JAR, and URL-encoded payloads (works on live hunts, --load, --merge, and interactive browsers).",
+    )
+    parser.add_argument(
         "--xlsx",
         "--excel",
         dest="xlsx",
@@ -4643,6 +4692,13 @@ def iter_records_from_file(
                     if focus_col_low in low_fields
                     else _extract_field_from_line(line_s, focus_col_clean)
                 )
+            decoded_parts_csv: List[str] = []
+            if has_line_col:
+                for d_col in ("decoded_line", "b64_decoded", "parsed_output"):
+                    d_val = str(low_row.get(d_col) or "").strip()
+                    if d_val and d_val != line_s and d_val not in decoded_parts_csv:
+                        decoded_parts_csv.append(d_val)
+
             rec = LogMatch(
                 file=file_s,
                 line_no=lno,
@@ -4657,6 +4713,7 @@ def iter_records_from_file(
                 hostname=_resolve_host(raw_host),
                 focus_text=focus_s,
                 notes=notes_s,
+                decoded_text=" | ".join(decoded_parts_csv),
             )
             if not has_meta_filter or _match_passes_filters(rec, inc_src, exc_src, inc_host, exc_host):
                 yield rec
@@ -5644,6 +5701,7 @@ def launch_fzf_browser(
     default_decoded_path: Optional[str] = None,
     decoded_only: bool = False,
     focus_col: Optional[str] = None,
+    search_payloads: bool = False,
 ) -> int:
     fzf_bin = shutil.which("fzf")
     if not fzf_bin:
@@ -5665,6 +5723,7 @@ def launch_fzf_browser(
         count = 0
         initial_notes: Dict[str, str] = {}
         focus_col_clean = (focus_col or "").strip()
+        eff_search_payloads = bool(decode_b64 or search_payloads)
         with open(index_path, "wb") as ifh, open(fzf_input_path, "w", encoding="utf-8") as ffh:
             for idx, m in enumerate(matches, 1):
                 count = idx
@@ -5708,24 +5767,48 @@ def launch_fzf_browser(
                     pres = _payloads.run_line_parser(base_line or m.line, rec, parser_kind, parser_spec, shell=shell_path)
                     if pres.ok and pres.text:
                         line_for_list = pres.text
-                snip = _single_line_snippet(line_for_list, 4000)
+                snip = _single_line_snippet(line_for_list, 65_536)
+                dec_badge = ""
+                if eff_search_payloads:
+                    dec_parts_fzf: List[str] = []
+                    if m.decoded_text:
+                        dec_parts_fzf.append(m.decoded_text)
+                    dec_snip = _payloads.summarize_decoded_payloads(
+                        base_line or m.line, max_depth=b64_depth, max_chars=32_768
+                    )
+                    if not dec_snip and focus_val and m.line and m.line != focus_val:
+                        dec_snip = _payloads.summarize_decoded_payloads(
+                            m.line, max_depth=b64_depth, max_chars=32_768
+                        )
+                    if dec_snip and dec_snip not in dec_parts_fzf:
+                        dec_parts_fzf.append(dec_snip)
+                    if dec_parts_fzf:
+                        combined_dec = " | ".join(dec_parts_fzf)
+                        if len(combined_dec) > 32_768:
+                            combined_dec = combined_dec[:32_765] + "..."
+                        clean_dec = _clean_tab(combined_dec)
+                        dec_badge = (
+                            f"  \x1b[32m[DECODED: {clean_dec}]\x1b[0m"
+                            if use_color
+                            else f"  [DECODED: {clean_dec}]"
+                        )
                 if use_color:
                     src_badge = f"\x1b[35m[{tag_s}]\x1b[0m  " if tag_s else ""
                     if focus_col_clean:
-                        disp = f"\x1b[36m[{ts_lbl}]\x1b[0m  {src_badge}{snip}"
+                        disp = f"\x1b[36m[{ts_lbl}]\x1b[0m  {src_badge}{snip}{dec_badge}"
                     else:
                         disp = (
                             f"\x1b[36m[{ts_lbl}]\x1b[0m  "
                             f"{src_badge}"
                             f"\x1b[33m[{kw_s}]\x1b[0m  "
-                            f"\x1b[2m{base_f}:{m.line_no}\x1b[0m  {snip}"
+                            f"\x1b[2m{base_f}:{m.line_no}\x1b[0m  {snip}{dec_badge}"
                         )
                 else:
                     src_badge = f"[{tag_s}]  " if tag_s else ""
                     if focus_col_clean:
-                        disp = f"[{ts_lbl}]  {src_badge}{snip}"
+                        disp = f"[{ts_lbl}]  {src_badge}{snip}{dec_badge}"
                     else:
-                        disp = f"[{ts_lbl}]  {src_badge}[{kw_s}]  {base_f}:{m.line_no}  {snip}"
+                        disp = f"[{ts_lbl}]  {src_badge}[{kw_s}]  {base_f}:{m.line_no}  {snip}{dec_badge}"
                 ffh.write(f"{idx}\t{offset}\t{disp}\n")
 
         if count == 0:
@@ -5851,9 +5934,11 @@ def launch_fzf_browser(
         ]
         if supports_border_label:
             focus_lbl = f", focus={focus_col_clean}" if focus_col_clean else ""
-            fzf_cmd.append(f"--border-label= Log Hunt Browser ({source_label}{focus_lbl} — {count:,} hits) ")
+            payload_lbl = ", +payloads" if search_payloads else ""
+            fzf_cmd.append(f"--border-label= Log Hunt Browser ({source_label}{focus_lbl}{payload_lbl} — {count:,} hits) ")
         if wrap and supports_list_wrap:
             fzf_cmd.extend(["--wrap", "--wrap-sign=↳ "])
+        fzf_cmd.append("+i" if case_sensitive else "-i")
         if exact:
             fzf_cmd.append("--exact")
         if use_color:
@@ -5898,13 +5983,19 @@ def launch_fzf_browser(
         return 0 if proc.returncode in (0, 130) else proc.returncode
 
 
-def build_curses_list_rows(matches: Sequence[LogMatch], query: str) -> List[int]:
+def build_curses_list_rows(
+    matches: Sequence[LogMatch],
+    query: str,
+    *,
+    decoded_texts: Optional[Sequence[str]] = None,
+) -> List[int]:
     """Filter match indices by whitespace-separated case-insensitive search tokens."""
     tokens = [t for t in query.strip().lower().split() if t]
     if not tokens:
         return list(range(len(matches)))
     out: List[int] = []
     for i, m in enumerate(matches):
+        dec_extra = decoded_texts[i] if (decoded_texts is not None and i < len(decoded_texts)) else ""
         hay = " ".join([
             m.hostname,
             m.source,
@@ -5916,6 +6007,7 @@ def build_curses_list_rows(matches: Sequence[LogMatch], query: str) -> List[int]
             m.focus_text,
             m.notes,
             m.line,
+            dec_extra,
         ]).lower()
         if all(tok in hay for tok in tokens):
             out.append(i)
@@ -5938,6 +6030,7 @@ def launch_curses_browser(
     default_decoded_path: Optional[str] = None,
     decoded_only: bool = False,
     focus_col: Optional[str] = None,
+    search_payloads: bool = False,
 ) -> int:
     try:
         import curses
@@ -6016,6 +6109,28 @@ def launch_curses_browser(
         removed_idx: Set[int] = set()
         undo_stack: List[List[int]] = []
         notes_by_idx: Dict[int, str] = {i: m.notes for i, m in enumerate(matches) if m.notes}
+        eff_search_payloads_c = bool(decode_b64 or search_payloads)
+
+        def _build_curses_decoded_text(m_item: LogMatch) -> str:
+            parts_c: List[str] = []
+            if m_item.decoded_text:
+                parts_c.append(m_item.decoded_text)
+            live_c = _payloads.summarize_decoded_payloads(
+                m_item.focus_text or m_item.line, max_depth=b64_depth, max_chars=32_768
+            )
+            if not live_c and m_item.focus_text and m_item.line and m_item.line != m_item.focus_text:
+                live_c = _payloads.summarize_decoded_payloads(
+                    m_item.line, max_depth=b64_depth, max_chars=32_768
+                )
+            if live_c and live_c not in parts_c:
+                parts_c.append(live_c)
+            return " | ".join(parts_c)
+
+        decoded_texts: Optional[List[str]] = (
+            [_build_curses_decoded_text(m) for m in matches]
+            if eff_search_payloads_c
+            else None
+        )
 
         def _with_live_note(idx_i: int) -> LogMatch:
             rec_m = matches[idx_i]
@@ -6062,7 +6177,11 @@ def launch_curses_browser(
                     buf_str += chr(kch)
 
         def _refresh_filtered() -> List[int]:
-            rows = build_curses_list_rows([_with_live_note(i) for i in range(total)], query)
+            rows = build_curses_list_rows(
+                [_with_live_note(i) for i in range(total)],
+                query,
+                decoded_texts=decoded_texts,
+            )
             return [i for i in rows if i not in removed_idx] if removed_idx else rows
 
         def _detail_lines(cur_w: int) -> List[str]:
@@ -6184,6 +6303,8 @@ def launch_curses_browser(
                 cur_note_c = notes_by_idx.get(filtered[fi], "")
                 if cur_note_c:
                     line_str += f"  [NOTE: {_single_line_snippet(cur_note_c, 60)}]"
+                if decoded_texts is not None and decoded_texts[filtered[fi]]:
+                    line_str += f"  [DECODED: {_single_line_snippet(decoded_texts[filtered[fi]], 80)}]"
                 attr = curses.A_REVERSE if fi == sel else curses.A_NORMAL
                 stdscr.addnstr(3 + r, 0, line_str.ljust(max_x - 1), max_x - 1, attr)
 
@@ -6359,6 +6480,7 @@ def launch_browser(
     default_decoded_path: Optional[str] = None,
     decoded_only: bool = False,
     focus_col: Optional[str] = None,
+    search_payloads: bool = False,
 ) -> int:
     if ui_mode == "fzf":
         return launch_fzf_browser(
@@ -6381,6 +6503,7 @@ def launch_browser(
             default_decoded_path=default_decoded_path,
             decoded_only=decoded_only,
             focus_col=focus_col,
+            search_payloads=search_payloads,
         )
     if ui_mode == "curses":
         seq = matches if isinstance(matches, Sequence) else list(matches)
@@ -6399,6 +6522,7 @@ def launch_browser(
             default_decoded_path=default_decoded_path,
             decoded_only=decoded_only,
             focus_col=focus_col,
+            search_payloads=search_payloads,
         )
     if shutil.which("fzf"):
         return launch_fzf_browser(
@@ -6421,6 +6545,7 @@ def launch_browser(
             default_decoded_path=default_decoded_path,
             decoded_only=decoded_only,
             focus_col=focus_col,
+            search_payloads=search_payloads,
         )
     seq = matches if isinstance(matches, Sequence) else list(matches)
     return launch_curses_browser(
@@ -6438,6 +6563,7 @@ def launch_browser(
         default_decoded_path=default_decoded_path,
         decoded_only=decoded_only,
         focus_col=focus_col,
+        search_payloads=search_payloads,
     )
 
 
@@ -6456,6 +6582,41 @@ def resolve_format(output_path: Optional[str], explicit_fmt: Optional[str]) -> s
     if ext in (".db", ".sqlite", ".sqlite3"):
         return "sqlite"
     return "text"
+
+
+def _record_matches_keywords(
+    rec: LogMatch,
+    str_matchers: Sequence[Tuple[str, re.Pattern[str]]],
+    *,
+    search_payloads: bool,
+    b64_depth: int,
+) -> Optional[Tuple[str, str]]:
+    """Return (keyword, match_text) if rec matches any keyword in raw fields or decoded payloads."""
+    raw_fields: List[str] = [rec.line]
+    if rec.focus_text and rec.focus_text != rec.line:
+        raw_fields.append(rec.focus_text)
+    if rec.notes:
+        raw_fields.append(rec.notes)
+    for txt in raw_fields:
+        for kw, pat in str_matchers:
+            m = pat.search(txt)
+            if m:
+                return kw, m.group(0)
+    if search_payloads:
+        dec_texts: List[str] = []
+        d_line, _ = _payloads.extract_searchable_payload_text(rec.line, max_depth=b64_depth)
+        if d_line:
+            dec_texts.append(d_line)
+        if rec.focus_text and rec.focus_text != rec.line:
+            d_focus, _ = _payloads.extract_searchable_payload_text(rec.focus_text, max_depth=b64_depth)
+            if d_focus:
+                dec_texts.append(d_focus)
+        for d_txt in dec_texts:
+            for kw, pat in str_matchers:
+                dm = pat.search(d_txt)
+                if dm:
+                    return kw, dm.group(0)
+    return None
 
 
 def _batch_export_payloads(
@@ -7044,18 +7205,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             args.sqlite = args.sqlite_append
 
+    _structured_load_exts = (".csv", ".tsv", ".json", ".jsonl", ".ndjson", ".db", ".sqlite", ".sqlite3")
     browse_after = False
     standalone_browse_file: Optional[str] = None
     if args.browse is not None:
         if args.browse == "__CURRENT__":
             browse_after = True
         elif (
-            not args.keyword
-            and not args.regex_pattern
-            and not args.keywords_files
-            and not args.merge
+            not args.merge
             and not args.files
             and not args.paths
+            and (
+                (not args.keyword and not args.regex_pattern and not args.keywords_files)
+                or args.browse.lower().endswith(_structured_load_exts)
+            )
         ):
             standalone_browse_file = args.browse
         else:
@@ -7147,6 +7310,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     inc_hosts = _parse_filter_set(args.filter_hostname)
     exc_hosts = _parse_filter_set(args.exclude_hostname)
     global_hostname = (args.hostname or "").strip()
+
+    post_kw_matchers: List[Tuple[str, re.Pattern[str]]] = []
+    if (standalone_browse_file is not None or args.merge) and (
+        args.keyword or args.regex_pattern or args.keywords_files
+    ):
+        try:
+            post_keywords = load_keywords(args.keyword, args.regex_pattern, args.keywords_files, args.regex)
+        except OSError as exc:
+            print(f"Error reading -K/--keyword-file: {exc}", file=sys.stderr)
+            return 2
+        for kw_p, is_re_p in post_keywords:
+            if is_re_p:
+                try:
+                    re.compile(kw_p)
+                except re.error as exc:
+                    print(f"Error: Invalid regex {kw_p!r}: {exc} (see --regex-help).", file=sys.stderr)
+                    return 2
+        post_kw_matchers, _ = _build_matchers(post_keywords, args.case_sensitive)
 
     # Standalone direct CSV column trimming (preserves arbitrary non-log-hunt CSV schemas intact)
     if (
@@ -7261,6 +7442,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 continue
                             if end_ep_b is not None and rec.ts_epoch > end_ep_b:
                                 continue
+                    if post_kw_matchers:
+                        km_b = _record_matches_keywords(
+                            rec,
+                            post_kw_matchers,
+                            search_payloads=args.search_payloads,
+                            b64_depth=args.b64_depth,
+                        )
+                        if km_b is None:
+                            continue
+                        rec.keyword, rec.match_text = km_b
                     if rec.hostname:
                         has_host_b = True
                     if rec.source:
@@ -7377,6 +7568,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     default_decoded_path=_default_decoded_path(standalone_browse_file),
                     decoded_only=args.decoded_only,
                     focus_col=args.focus_col,
+                    search_payloads=args.search_payloads,
                 )
         except (OSError, ValueError, json.JSONDecodeError, sqlite3.Error) as exc:
             print(f"Error loading {standalone_browse_file}: {exc}", file=sys.stderr)
@@ -7505,6 +7697,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                                     continue
                                 if end_ep is not None and m.ts_epoch > end_ep:
                                     continue
+
+                        if post_kw_matchers:
+                            km_m = _record_matches_keywords(
+                                m,
+                                post_kw_matchers,
+                                search_payloads=args.search_payloads,
+                                b64_depth=args.b64_depth,
+                            )
+                            if km_m is None:
+                                continue
+                            m.keyword, m.match_text = km_m
 
                         if m.hostname:
                             include_host_m = True
@@ -7857,6 +8060,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         default_decoded_path=args.decode_csv or _default_decoded_path(args.output or sqlite_out_path),
                         decoded_only=args.decoded_only,
                         focus_col=args.focus_col,
+                        search_payloads=args.search_payloads,
                     )
                     if b_rc != 0:
                         return b_rc
@@ -7962,6 +8166,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         exclude_sources=tuple(sorted(exc_sources)),
         filter_hostnames=tuple(sorted(inc_hosts)),
         exclude_hostnames=tuple(sorted(exc_hosts)),
+        search_payloads=args.search_payloads,
+        b64_depth=args.b64_depth,
     )
 
     if out_fmt == "sqlite":
@@ -8636,6 +8842,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     default_decoded_path=args.decode_csv or _default_decoded_path(args.output or sqlite_out_path),
                     decoded_only=args.decoded_only,
                     focus_col=args.focus_col,
+                    search_payloads=args.search_payloads,
                 )
                 if b_rc != 0:
                     return b_rc

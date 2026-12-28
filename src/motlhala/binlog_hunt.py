@@ -45,6 +45,14 @@ from typing import (
     Tuple,
 )
 
+if __package__:
+    from . import payloads as _payloads
+else:
+    _pkg_dir = os.path.dirname(os.path.abspath(__file__))
+    if _pkg_dir not in sys.path:
+        sys.path.insert(0, _pkg_dir)
+    import payloads as _payloads  # type: ignore[no-redef]
+
 BINLOG_MAGIC = b"\xfe\x62\x69\x6e"
 ENCRYPTED_BINLOG_MAGIC = b"\xfd\x62\x69\x6e"
 GZIP_MAGIC = b"\x1f\x8b"
@@ -518,6 +526,8 @@ class HuntConfig:
     multi_ip_threshold: int = 2
     cache_dir: Optional[str] = None
     spill_threshold: int = 10_000
+    search_payloads: bool = False
+    b64_depth: int = _payloads.DEFAULT_MAX_B64_DEPTH
 
 
 @dataclass
@@ -1255,42 +1265,75 @@ def _scan_bytes_for_keywords(
     is_quoted: bool,
     kw_matchers: Sequence[Tuple[str, re.Pattern[str]]],
     kw_bytes_res: Optional[Sequence[re.Pattern[bytes]]],
+    *,
+    search_payloads: bool = False,
+    b64_depth: int = _payloads.DEFAULT_MAX_B64_DEPTH,
 ) -> List[Tuple[str, str]]:
     """Scan small or multi-MB column payloads for keywords without decoding whole giant BLOBs."""
     if not kw_matchers:
         return []
     hits: List[Tuple[str, str]] = []
+    seen_kws: Set[str] = set()
+
+    def _check_decoded_text(text_val: str) -> None:
+        if not search_payloads or len(seen_kws) >= len(kw_matchers):
+            return
+        if not _payloads.has_encoded_payload_hint(text_val):
+            return
+        dec_txt, _ = _payloads.extract_searchable_payload_text(text_val, max_depth=b64_depth)
+        if not dec_txt:
+            return
+        for kw, pat in kw_matchers:
+            if kw in seen_kws:
+                continue
+            dm = pat.search(dec_txt)
+            if dm:
+                seen_kws.add(kw)
+                s0 = max(0, dm.start() - 60)
+                e0 = min(len(dec_txt), dm.end() + 100)
+                hits.append((kw, f"[decoded] {dec_txt[s0:e0]}"))
+
     if len(raw_val) <= LARGE_COL_CHUNK_BYTES:
-        if not _any_bytes_re_match(kw_bytes_res, raw_val):
+        may_have_payload = search_payloads and _payloads.has_encoded_payload_hint_bytes(raw_val)
+        raw_matched = _any_bytes_re_match(kw_bytes_res, raw_val)
+        if not raw_matched and not may_have_payload:
             return hits
         text = unescape_mysql_bytes(raw_val) if is_quoted else raw_val.decode("utf-8", errors="replace")
-        for kw, pat in kw_matchers:
-            m = pat.search(text)
-            if m:
-                s0 = max(0, m.start() - 60)
-                e0 = min(len(text), m.end() + 100)
-                hits.append((kw, text[s0:e0]))
+        if raw_matched:
+            for kw, pat in kw_matchers:
+                m = pat.search(text)
+                if m:
+                    seen_kws.add(kw)
+                    s0 = max(0, m.start() - 60)
+                    e0 = min(len(text), m.end() + 100)
+                    hits.append((kw, text[s0:e0]))
+        if may_have_payload:
+            _check_decoded_text(text)
         return hits
 
-    seen_kws: Set[str] = set()
     step = max(1, LARGE_COL_CHUNK_BYTES - LARGE_COL_OVERLAP)
     n = len(raw_val)
     for pos in range(0, n, step):
         window = raw_val[pos : pos + LARGE_COL_CHUNK_BYTES]
-        if not _any_bytes_re_match(kw_bytes_res, window):
+        may_have_payload = search_payloads and _payloads.has_encoded_payload_hint_bytes(window)
+        raw_matched = _any_bytes_re_match(kw_bytes_res, window)
+        if not raw_matched and not may_have_payload:
             if pos + LARGE_COL_CHUNK_BYTES >= n:
                 break
             continue
         text = unescape_mysql_bytes(window) if is_quoted else window.decode("utf-8", errors="replace")
-        for kw, pat in kw_matchers:
-            if kw in seen_kws:
-                continue
-            m = pat.search(text)
-            if m:
-                seen_kws.add(kw)
-                s0 = max(0, m.start() - 60)
-                e0 = min(len(text), m.end() + 100)
-                hits.append((kw, text[s0:e0]))
+        if raw_matched:
+            for kw, pat in kw_matchers:
+                if kw in seen_kws:
+                    continue
+                m = pat.search(text)
+                if m:
+                    seen_kws.add(kw)
+                    s0 = max(0, m.start() - 60)
+                    e0 = min(len(text), m.end() + 100)
+                    hits.append((kw, text[s0:e0]))
+        if may_have_payload:
+            _check_decoded_text(text)
         if len(seen_kws) >= len(kw_matchers) or (pos + LARGE_COL_CHUNK_BYTES >= n):
             break
     return hits
@@ -1502,9 +1545,11 @@ def parse_hunt_stream(
     ) -> None:
         if not kw_matchers:
             return
+        matched_kws: Set[str] = set()
         for kw, pat in kw_matchers:
             m = pat.search(text)
             if m:
+                matched_kws.add(kw)
                 start = max(0, m.start() - 80)
                 end = min(len(text), m.end() + 120)
                 snippet = re.sub(r"\s+", " ", text[start:end]).strip()
@@ -1525,6 +1570,35 @@ def parse_hunt_stream(
                         query_b64=query_b64,
                     )
                 )
+        if config.search_payloads and len(matched_kws) < len(kw_matchers):
+            dec_txt, _ = _payloads.extract_searchable_payload_text(text, max_depth=config.b64_depth)
+            if dec_txt:
+                for kw, pat in kw_matchers:
+                    if kw in matched_kws:
+                        continue
+                    dm = pat.search(dec_txt)
+                    if dm:
+                        matched_kws.add(kw)
+                        start = max(0, dm.start() - 80)
+                        end = min(len(dec_txt), dm.end() + 120)
+                        snippet = re.sub(r"\s+", " ", dec_txt[start:end]).strip()
+                        record_event(
+                            HuntEvent(
+                                category="keyword_match",
+                                subcategory="decoded_payload_match",
+                                operation=operation,
+                                source=source,
+                                file=file_name,
+                                ts=ts,
+                                pos=pos,
+                                table=table,
+                                row_id=row_id,
+                                keyword=kw,
+                                detail=f"[decoded] {snippet}",
+                                thread_id=thread_id,
+                                query_b64=query_b64,
+                            )
+                        )
 
     def analyze_audit_cef_row(
         cols: Dict[int, ColVal],
@@ -1999,7 +2073,12 @@ def parse_hunt_stream(
         stmt_thread_id = ""
         if not in_date_range(stmt_dt):
             return
-        if not want_any_non_kw and kw_bytes_res is not None and not _any_bytes_re_match(kw_bytes_res, raw_stmt):
+        if (
+            not want_any_non_kw
+            and kw_bytes_res is not None
+            and not _any_bytes_re_match(kw_bytes_res, raw_stmt)
+            and not (config.search_payloads and _payloads.has_encoded_payload_hint_bytes(raw_stmt))
+        ):
             return
         stmt_text = raw_stmt.decode("utf-8", errors="replace").strip()
         analyze_sql_text(stmt_text, source="sql_stmt", ts=stmt_ts, pos=stmt_pos, thread_id=tid_snap)
@@ -2088,6 +2167,7 @@ def parse_hunt_stream(
                         kw_bytes_res is None
                         or len(stripped) > LARGE_COL_CHUNK_BYTES
                         or _any_bytes_re_match(kw_bytes_res, stripped)
+                        or (config.search_payloads and _payloads.has_encoded_payload_hint_bytes(stripped))
                     ):
                         m_col = RE_COL_ASSIGN.match(stripped)
                         if m_col:
@@ -2097,7 +2177,14 @@ def parse_hunt_stream(
                                 payload_b, is_q = val_raw[1:-1], True
                             else:
                                 payload_b, is_q = val_raw, False
-                            for kw, snippet in _scan_bytes_for_keywords(payload_b, is_q, kw_matchers, kw_bytes_res):
+                            for kw, snippet in _scan_bytes_for_keywords(
+                                payload_b,
+                                is_q,
+                                kw_matchers,
+                                kw_bytes_res,
+                                search_payloads=config.search_payloads,
+                                b64_depth=config.b64_depth,
+                            ):
                                 row_kw_hits.append((kw, cidx, row_section or "SET", snippet))
                     continue
 
@@ -2110,14 +2197,28 @@ def parse_hunt_stream(
                         inner = val_raw[1:-1]
                         target_dict[cidx] = (True, inner[:MAX_STORED_COL_BYTES])
                         if kw_matchers:
-                            for kw, snippet in _scan_bytes_for_keywords(inner, True, kw_matchers, kw_bytes_res):
+                            for kw, snippet in _scan_bytes_for_keywords(
+                                inner,
+                                True,
+                                kw_matchers,
+                                kw_bytes_res,
+                                search_payloads=config.search_payloads,
+                                b64_depth=config.b64_depth,
+                            ):
                                 row_kw_hits.append((kw, cidx, row_section or "SET", snippet))
                     elif val_raw == b"NULL":
                         target_dict[cidx] = (False, None)
                     else:
                         target_dict[cidx] = (False, val_raw[:MAX_STORED_COL_BYTES])
                         if kw_matchers:
-                            for kw, snippet in _scan_bytes_for_keywords(val_raw, False, kw_matchers, kw_bytes_res):
+                            for kw, snippet in _scan_bytes_for_keywords(
+                                val_raw,
+                                False,
+                                kw_matchers,
+                                kw_bytes_res,
+                                search_payloads=config.search_payloads,
+                                b64_depth=config.b64_depth,
+                            ):
                                 row_kw_hits.append((kw, cidx, row_section or "SET", snippet))
                 continue
 
@@ -2331,6 +2432,7 @@ def process_one_file(
 ) -> FileHuntResult:
     if (
         config.prefilter
+        and not config.search_payloads
         and not is_gzip
         and config.categories == ("keyword_match",)
         and config.keywords
@@ -3027,6 +3129,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Regular expression pattern to search (repeatable; can be mixed with literal -k keywords). See --regex-help.",
     )
     parser.add_argument(
+        "--search-payloads",
+        "--search-decoded",
+        "--deep-search",
+        dest="search_payloads",
+        action="store_true",
+        help="Also decode & search inside embedded Base64, compressed (GZIP/BZIP2/XZ/ZLIB), ZIP/JAR, and URL-encoded payloads.",
+    )
+    parser.add_argument(
+        "--b64-depth",
+        type=int,
+        default=_payloads.DEFAULT_MAX_B64_DEPTH,
+        metavar="N",
+        help=f"Maximum recursion depth for --search-payloads Base64 decoding (default: {_payloads.DEFAULT_MAX_B64_DEPTH}).",
+    )
+    parser.add_argument(
         "--keywords-file",
         default=None,
         help="Path to a newline-delimited file of keywords (# comments ignored; prefix a line with 're:' for regex).",
@@ -3357,6 +3474,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.workers < 1:
         print("Error: --workers must be >= 1.", file=sys.stderr)
         return 2
+    if args.b64_depth < 1:
+        print("Error: --b64-depth must be >= 1.", file=sys.stderr)
+        return 2
     if args.bf_threshold < 1:
         print("Error: --bf-threshold must be >= 1.", file=sys.stderr)
         return 2
@@ -3561,6 +3681,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         multi_ip_threshold=args.multi_ip_threshold,
         cache_dir=args.cache_dir,
         spill_threshold=args.spill_threshold,
+        search_payloads=args.search_payloads,
+        b64_depth=args.b64_depth,
     )
 
     started_at_iso = datetime.now().astimezone().isoformat(timespec="seconds")
