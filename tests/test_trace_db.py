@@ -151,6 +151,34 @@ class TestTraceGraphDB(unittest.TestCase):
                 self.assertGreaterEqual(len(paths_any), 1)
                 self.assertEqual(paths_any[0]["hops"], 2)
 
+                # Verify event list, sparkline summary, lead-up trace, and copyable extracts
+                summary_ext = db.get_graph_summary()
+                self.assertEqual(len(summary_ext["sparkline"]), 24)
+                self.assertGreaterEqual(summary_ext["hosts_count"], 1)
+
+                ev_list = db.list_events(query="ldap.py")
+                self.assertGreaterEqual(ev_list["total"], 1)
+                tgt_eid = ev_list["events"][-1]["id"]
+                leadup = db.get_event_leadup(tgt_eid)
+                self.assertIsNotNone(leadup)
+                self.assertTrue(any(s["is_target"] for s in leadup["steps"]))
+                self.assertGreaterEqual(len(leadup["steps"]), 2)
+
+                ext_typ = os.path.join(tmp, "leadup.typ")
+                ext_csv = os.path.join(tmp, "leadup.csv")
+                r_typ = db.export_extract(scope="leadup", fmt="typst", out_path=ext_typ, event_id=tgt_eid)
+                r_csv = db.export_extract(scope="pinned", fmt="csv", out_path=ext_csv, event_ids=[e["id"] for e in ev_list["events"]])
+                self.assertGreaterEqual(r_typ["count"], 2)
+                self.assertGreaterEqual(r_csv["count"], 1)
+                with open(ext_typ, encoding="utf-8") as fh:
+                    typ_txt = fh.read()
+                self.assertIn("Copyable Evidence Table", typ_txt)
+                self.assertIn("TARGET EVENT", typ_txt)
+                with open(ext_csv, encoding="utf-8", newline="") as fh:
+                    csv_rows = list(csv.DictReader(fh))
+                self.assertGreaterEqual(len(csv_rows), 1)
+                self.assertIn("event_text", csv_rows[0])
+
             # --rescan with a custom rule pack preserves manual nodes/edges/traces/notes!
             custom_rules = os.path.join(tmp, "custom.json")
             with open(custom_rules, "w", encoding="utf-8") as fh:
@@ -278,7 +306,7 @@ class TestTraceGraphDB(unittest.TestCase):
                                 break
 
                 drain(0.6)
-                for key in (b"\t", b"T", b"I", b"E", b"?", b"\x1b", b"q"):
+                for key in (b"x", b"\x1b", b"2", b"\t", b"T", b"I", b"E", b"1", b"?", b"\x1b", b"q"):
                     os.write(fd, key)
                     drain(0.25)
 

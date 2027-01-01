@@ -278,6 +278,7 @@ class TraceGraphDB:
 
             CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts_epoch);
             CREATE INDEX IF NOT EXISTS idx_events_host ON events(host);
+            CREATE INDEX IF NOT EXISTS idx_events_host_ts ON events(host, ts_epoch, id);
             CREATE INDEX IF NOT EXISTS idx_nodes_type ON nodes(node_type);
             CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src_node_id);
             CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_node_id);
@@ -1003,6 +1004,51 @@ class TraceGraphDB:
                 "SELECT node_type, COUNT(*) AS cnt FROM nodes GROUP BY node_type ORDER BY cnt DESC"
             ).fetchall()
         }
+        sev_counts: Dict[str, int] = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+        for r in self.conn.execute(
+            "SELECT LOWER(severity) AS sev, COUNT(*) AS cnt FROM findings GROUP BY LOWER(severity)"
+        ).fetchall():
+            k = str(r["sev"])
+            if k in sev_counts:
+                sev_counts[k] = int(r["cnt"])
+        hosts_count = int(
+            self.conn.execute("SELECT COUNT(DISTINCT host) FROM events WHERE host != ''").fetchone()[0]
+        )
+        t_row = self.conn.execute(
+            "SELECT MIN(ts_epoch) AS min_ep, MAX(ts_epoch) AS max_ep FROM events WHERE ts_epoch IS NOT NULL"
+        ).fetchone()
+        sparkline: List[int] = [0] * 24
+        time_start = ""
+        time_end = ""
+        if t_row is not None and t_row["min_ep"] is not None and t_row["max_ep"] is not None:
+            min_ep = float(t_row["min_ep"])
+            max_ep = float(t_row["max_ep"])
+            s_row = self.conn.execute(
+                "SELECT ts FROM events WHERE ts_epoch IS NOT NULL ORDER BY ts_epoch ASC, id ASC LIMIT 1"
+            ).fetchone()
+            e_row = self.conn.execute(
+                "SELECT ts FROM events WHERE ts_epoch IS NOT NULL ORDER BY ts_epoch DESC, id DESC LIMIT 1"
+            ).fetchone()
+            time_start = str(s_row["ts"]) if s_row else ""
+            time_end = str(e_row["ts"]) if e_row else ""
+            span = max_ep - min_ep
+            if span <= 0:
+                cnt_dated = int(
+                    self.conn.execute("SELECT COUNT(*) FROM events WHERE ts_epoch IS NOT NULL").fetchone()[0]
+                )
+                sparkline[12] = cnt_dated
+            else:
+                for r in self.conn.execute(
+                    """
+                    SELECT MIN(23, CAST(((ts_epoch - ?) / ?) * 24 AS INT)) AS bin, COUNT(*) AS cnt
+                    FROM events
+                    WHERE ts_epoch IS NOT NULL
+                    GROUP BY bin
+                    """,
+                    (min_ep, span),
+                ).fetchall():
+                    b_idx = max(0, min(23, int(r["bin"])))
+                    sparkline[b_idx] = int(r["cnt"])
         return {
             "db_path": self.db_path,
             "events": int(self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]),
@@ -1013,7 +1059,563 @@ class TraceGraphDB:
             "manual_nodes": int(self.conn.execute("SELECT COUNT(*) FROM nodes WHERE manual = 1").fetchone()[0]),
             "manual_edges": int(self.conn.execute("SELECT COUNT(*) FROM edges WHERE manual = 1").fetchone()[0]),
             "node_types": counts_by_type,
+            "hosts_count": hosts_count,
+            "sev_counts": sev_counts,
+            "sparkline": sparkline,
+            "time_start": time_start,
+            "time_end": time_end,
         }
+
+    def list_events(
+        self,
+        *,
+        query: str = "",
+        host: str = "",
+        findings_only: bool = False,
+        limit: int = 500,
+        offset: int = 0,
+    ) -> Dict[str, object]:
+        """List chronological events with finding severity/rule enrichment for the TUI."""
+        q_clean = (query or "").strip().lower()
+        h_clean = (host or "").strip().lower()
+        lim = max(1, min(5000, int(limit)))
+        off = max(0, int(offset))
+
+        clauses: List[str] = []
+        params: List[object] = []
+        if findings_only:
+            clauses.append("EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id)")
+        if h_clean:
+            clauses.append("LOWER(e.host) = ?")
+            params.append(h_clean)
+        if q_clean:
+            like = f"%{q_clean}%"
+            clauses.append(
+                "(LOWER(e.text) LIKE ? OR LOWER(e.host) LIKE ? OR LOWER(e.source) LIKE ? "
+                "OR LOWER(e.notes) LIKE ? OR EXISTS ("
+                "SELECT 1 FROM findings f WHERE f.event_id = e.id AND LOWER(f.rule_name) LIKE ?))"
+            )
+            params.extend([like, like, like, like, like])
+
+        if not clauses:
+            total = int(self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+            # 2-step index-ordered selection avoids USE TEMP B-TREE FOR ORDER BY on huge DBs
+            dated_rows = self.conn.execute(
+                """
+                SELECT id FROM events
+                WHERE ts_epoch IS NOT NULL
+                ORDER BY ts_epoch ASC, id ASC
+                LIMIT ? OFFSET ?
+                """,
+                (lim, off),
+            ).fetchall()
+            event_ids = [int(r["id"]) for r in dated_rows]
+            if len(event_ids) < lim:
+                dated_total = int(
+                    self.conn.execute("SELECT COUNT(*) FROM events WHERE ts_epoch IS NOT NULL").fetchone()[0]
+                )
+                undated_off = max(0, off - dated_total)
+                undated_rows = self.conn.execute(
+                    """
+                    SELECT id FROM events
+                    WHERE ts_epoch IS NULL
+                    ORDER BY id ASC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (lim - len(event_ids), undated_off),
+                ).fetchall()
+                event_ids.extend(int(r["id"]) for r in undated_rows)
+        else:
+            where_sql = f"WHERE {' AND '.join(clauses)}"
+            total = int(self.conn.execute(f"SELECT COUNT(*) FROM events e {where_sql}", params).fetchone()[0])
+            rows = self.conn.execute(
+                f"""
+                SELECT e.id FROM events e
+                {where_sql}
+                ORDER BY (e.ts_epoch IS NULL) ASC, e.ts_epoch ASC, e.id ASC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, lim, off],
+            ).fetchall()
+            event_ids = [int(r["id"]) for r in rows]
+
+        if not event_ids:
+            return {"events": [], "total": total}
+
+        ph = ",".join("?" for _ in event_ids)
+        ev_map = {
+            int(r["id"]): dict(r)
+            for r in self.conn.execute(
+                f"""
+                SELECT id, ts, host, source, file, line_no,
+                       SUBSTR(text, 1, 500) AS text, notes, manual
+                FROM events
+                WHERE id IN ({ph})
+                """,
+                event_ids,
+            ).fetchall()
+        }
+        # Best finding per event
+        best_finding: Dict[int, Dict[str, str]] = {}
+        for r in self.conn.execute(
+            f"""
+            SELECT event_id, LOWER(severity) AS severity, rule_name, category
+            FROM findings
+            WHERE event_id IN ({ph})
+            """,
+            event_ids,
+        ).fetchall():
+            eid_k = int(r["event_id"])
+            sev = str(r["severity"] or "low")
+            prev = best_finding.get(eid_k)
+            if prev is None or SEVERITY_RANK.get(sev, 1) > SEVERITY_RANK.get(prev["severity"], 0):
+                best_finding[eid_k] = {
+                    "severity": sev,
+                    "rule_name": str(r["rule_name"] or ""),
+                    "category": str(r["category"] or ""),
+                }
+        # Trace counts per event
+        tr_counts: Dict[int, int] = {}
+        for r in self.conn.execute(
+            f"""
+            SELECT event_id, COUNT(DISTINCT trace_db_id) AS cnt
+            FROM (
+                SELECT event_id, trace_db_id FROM trace_steps WHERE event_id IN ({ph})
+                UNION
+                SELECT event_id, trace_db_id FROM edges WHERE event_id IN ({ph}) AND trace_db_id IS NOT NULL
+            )
+            GROUP BY event_id
+            """,
+            [*event_ids, *event_ids],
+        ).fetchall():
+            tr_counts[int(r["event_id"])] = int(r["cnt"])
+        # Fallback host label from linked nodes when e.host is blank
+        missing_host_ids = [eid for eid in event_ids if not str(ev_map.get(eid, {}).get("host") or "").strip()]
+        host_fallback: Dict[int, str] = {}
+        if missing_host_ids:
+            mph = ",".join("?" for _ in missing_host_ids)
+            for r in self.conn.execute(
+                f"""
+                SELECT ne.event_id, n.label
+                FROM node_events ne
+                JOIN nodes n ON n.id = ne.node_id
+                WHERE ne.event_id IN ({mph})
+                ORDER BY CASE WHEN n.node_type = 'host' THEN 0 ELSE 1 END ASC, n.id ASC
+                """,
+                missing_host_ids,
+            ).fetchall():
+                host_fallback.setdefault(int(r["event_id"]), str(r["label"]))
+
+        out: List[Dict[str, object]] = []
+        for eid in event_ids:
+            ev = ev_map.get(eid)
+            if ev is None:
+                continue
+            bf = best_finding.get(eid)
+            host_val = str(ev.get("host") or "").strip() or host_fallback.get(eid, "")
+            out.append(
+                {
+                    "id": eid,
+                    "ts": str(ev.get("ts") or ""),
+                    "host": host_val,
+                    "source": str(ev.get("source") or ""),
+                    "file": str(ev.get("file") or ""),
+                    "line_no": int(ev.get("line_no") or 0),
+                    "text": str(ev.get("text") or ""),
+                    "notes": str(ev.get("notes") or ""),
+                    "manual": int(ev.get("manual") or 0),
+                    "severity": bf["severity"] if bf else "info",
+                    "rule_name": bf["rule_name"] if bf else "",
+                    "category": bf["category"] if bf else "",
+                    "trace_count": tr_counts.get(eid, 0),
+                }
+            )
+        return {"events": out, "total": total}
+
+    def get_event_leadup(
+        self,
+        event_id: int,
+        *,
+        lookback_seconds: float = 86400.0,
+        max_steps: int = 80,
+    ) -> Optional[Dict[str, object]]:
+        """Build a chronological trace of events leading up to event_id (Trace > Entity > Host)."""
+        tgt_row = self.conn.execute(
+            "SELECT id, ts, ts_epoch, host, source, file, line_no, SUBSTR(text, 1, 600) AS text, notes, manual FROM events WHERE id = ?",
+            (int(event_id),),
+        ).fetchone()
+        if tgt_row is None:
+            return None
+        tgt = dict(tgt_row)
+        tid = int(tgt["id"])
+        tgt_ep = float(tgt["ts_epoch"]) if tgt["ts_epoch"] is not None else None
+        tgt_host = str(tgt.get("host") or "").strip()
+        lb = max(0.0, float(lookback_seconds))
+
+        # event_id -> (priority, stage, reason) where smaller priority wins: 0=target, 1=trace, 2=entity, 3=host
+        picked: Dict[int, Tuple[int, str, str]] = {tid: (0, "target", "TARGET EVENT")}
+
+        def _offer(eid: int, prio: int, stage: str, reason: str) -> None:
+            prev = picked.get(eid)
+            if prev is None or prio < prev[0]:
+                picked[eid] = (prio, stage, reason)
+
+        # Tier 1: Events in any trace linked to this event
+        trace_links = self.conn.execute(
+            """
+            SELECT DISTINCT trace_db_id FROM (
+                SELECT trace_db_id FROM trace_steps WHERE event_id = ?
+                UNION
+                SELECT trace_db_id FROM edges WHERE event_id = ? AND trace_db_id IS NOT NULL
+            )
+            """,
+            (tid, tid),
+        ).fetchall()
+        trace_db_ids = [int(r[0]) for r in trace_links if r[0] is not None]
+        if trace_db_ids:
+            tph = ",".join("?" for _ in trace_db_ids)
+            tr_codes = {
+                int(r["id"]): str(r["trace_id"])
+                for r in self.conn.execute(
+                    f"SELECT id, trace_id FROM traces WHERE id IN ({tph})", trace_db_ids
+                ).fetchall()
+            }
+            step_rows = self.conn.execute(
+                f"""
+                SELECT ts.trace_db_id, ts.step_index, ts.stage, ts.event_id, ev.ts_epoch
+                FROM trace_steps ts
+                LEFT JOIN events ev ON ev.id = ts.event_id
+                WHERE ts.trace_db_id IN ({tph}) AND ts.event_id IS NOT NULL
+                ORDER BY ts.trace_db_id ASC, ts.step_index ASC
+                """,
+                trace_db_ids,
+            ).fetchall()
+            tgt_step_by_tr: Dict[int, int] = {}
+            for r in step_rows:
+                if int(r["event_id"]) == tid:
+                    tgt_step_by_tr[int(r["trace_db_id"])] = int(r["step_index"])
+            for r in step_rows:
+                ev_id_r = int(r["event_id"])
+                if ev_id_r == tid:
+                    continue
+                tdb = int(r["trace_db_id"])
+                s_idx = int(r["step_index"])
+                r_ep = float(r["ts_epoch"]) if r["ts_epoch"] is not None else None
+                before = False
+                if tgt_ep is not None and r_ep is not None:
+                    before = r_ep <= tgt_ep
+                elif tdb in tgt_step_by_tr:
+                    before = s_idx <= tgt_step_by_tr[tdb]
+                else:
+                    before = ev_id_r < tid
+                if before:
+                    tcode = tr_codes.get(tdb, f"TRACE-{tdb}")
+                    stg = str(r["stage"] or "step")
+                    _offer(ev_id_r, 1, "trace", f"TRACE:{tcode} ({stg})")
+
+        # Linked nodes for context and Tier 2 entity lead-up
+        linked_nodes = [
+            dict(r)
+            for r in self.conn.execute(
+                """
+                SELECT DISTINCT n.id, n.node_key, n.node_type, n.label, n.severity
+                FROM node_events ne
+                JOIN nodes n ON n.id = ne.node_id
+                WHERE ne.event_id = ?
+                ORDER BY n.node_type ASC, n.label ASC
+                """,
+                (tid,),
+            ).fetchall()
+        ]
+        entity_nodes = [n for n in linked_nodes if str(n["node_type"]) != "host"][:12]
+        for n in entity_nodes:
+            nid = int(n["id"])
+            n_reason = f"ENTITY:{n['node_type']}:{n['label']}"
+            if tgt_ep is not None:
+                min_ep = tgt_ep - lb if lb > 0 else -1e18
+                cand_rows = self.conn.execute(
+                    """
+                    SELECT DISTINCT ne.event_id
+                    FROM node_events ne
+                    JOIN events ev ON ev.id = ne.event_id
+                    WHERE ne.node_id = ? AND ne.event_id != ?
+                      AND ev.ts_epoch IS NOT NULL AND ev.ts_epoch <= ? AND ev.ts_epoch >= ?
+                    ORDER BY ev.ts_epoch DESC, ne.event_id DESC
+                    LIMIT 40
+                    """,
+                    (nid, tid, tgt_ep, min_ep),
+                ).fetchall()
+            else:
+                cand_rows = self.conn.execute(
+                    """
+                    SELECT DISTINCT ne.event_id
+                    FROM node_events ne
+                    WHERE ne.node_id = ? AND ne.event_id < ?
+                    ORDER BY ne.event_id DESC
+                    LIMIT 40
+                    """,
+                    (nid, tid),
+                ).fetchall()
+            for r in cand_rows:
+                _offer(int(r["event_id"]), 2, "entity", n_reason)
+
+        # Tier 3: Recent earlier events on the same host
+        if tgt_host:
+            if tgt_ep is not None:
+                min_ep = tgt_ep - lb if lb > 0 else -1e18
+                host_rows = self.conn.execute(
+                    """
+                    SELECT id FROM events
+                    WHERE host = ? AND id != ? AND ts_epoch IS NOT NULL
+                      AND ts_epoch <= ? AND ts_epoch >= ?
+                    ORDER BY ts_epoch DESC, id DESC
+                    LIMIT 25
+                    """,
+                    (tgt_host, tid, tgt_ep, min_ep),
+                ).fetchall()
+            else:
+                host_rows = self.conn.execute(
+                    """
+                    SELECT id FROM events
+                    WHERE host = ? AND id < ?
+                    ORDER BY id DESC
+                    LIMIT 25
+                    """,
+                    (tgt_host, tid),
+                ).fetchall()
+            for r in host_rows:
+                _offer(int(r["id"]), 3, "host", f"HOST:{tgt_host}")
+
+        # Hydrate candidates
+        all_eids = list(picked.keys())
+        ph = ",".join("?" for _ in all_eids)
+        ev_rows = {
+            int(r["id"]): dict(r)
+            for r in self.conn.execute(
+                f"""
+                SELECT id, ts, ts_epoch, host, source, file, line_no,
+                       SUBSTR(text, 1, 600) AS text, notes, manual
+                FROM events
+                WHERE id IN ({ph})
+                """,
+                all_eids,
+            ).fetchall()
+        }
+        best_f: Dict[int, Dict[str, str]] = {}
+        for r in self.conn.execute(
+            f"SELECT event_id, LOWER(severity) AS severity, rule_name, category FROM findings WHERE event_id IN ({ph})",
+            all_eids,
+        ).fetchall():
+            eid_k = int(r["event_id"])
+            sev = str(r["severity"] or "low")
+            prev = best_f.get(eid_k)
+            if prev is None or SEVERITY_RANK.get(sev, 1) > SEVERITY_RANK.get(prev["severity"], 0):
+                best_f[eid_k] = {
+                    "severity": sev,
+                    "rule_name": str(r["rule_name"] or ""),
+                    "category": str(r["category"] or ""),
+                }
+        ent_map: Dict[int, List[str]] = {}
+        for r in self.conn.execute(
+            f"""
+            SELECT ne.event_id, n.node_key
+            FROM node_events ne
+            JOIN nodes n ON n.id = ne.node_id
+            WHERE ne.event_id IN ({ph})
+            ORDER BY ne.event_id ASC, n.node_type ASC, n.label ASC
+            """,
+            all_eids,
+        ).fetchall():
+            lst = ent_map.setdefault(int(r["event_id"]), [])
+            nk = str(r["node_key"])
+            if nk not in lst and len(lst) < 8:
+                lst.append(nk)
+
+        # Keep up to max_steps prioritizing Target (0) > Trace (1) > Entity (2) > Host (3)
+        cap = max(1, int(max_steps))
+        if len(all_eids) > cap:
+            def _keep_key(eid: int) -> Tuple[int, float, int]:
+                pr = picked[eid][0]
+                ep = ev_rows.get(eid, {}).get("ts_epoch")
+                return (pr, -(float(ep) if ep is not None else 0.0), -eid)
+            keep_ids = set(sorted(all_eids, key=_keep_key)[:cap])
+        else:
+            keep_ids = set(all_eids)
+
+        ordered_ids = sorted(
+            [eid for eid in keep_ids if eid in ev_rows],
+            key=lambda eid: (
+                1 if ev_rows[eid].get("ts_epoch") is None else 0,
+                float(ev_rows[eid]["ts_epoch"]) if ev_rows[eid].get("ts_epoch") is not None else 0.0,
+                eid,
+            ),
+        )
+        steps: List[Dict[str, object]] = []
+        for idx, eid in enumerate(ordered_ids, 1):
+            ev = ev_rows[eid]
+            prio, stg, reason = picked[eid]
+            bf = best_f.get(eid)
+            if prio == 3 and bf and bf["rule_name"]:
+                reason = f"FINDING:{bf['rule_name'][:24]}"
+            steps.append(
+                {
+                    "step_index": idx,
+                    "event_id": eid,
+                    "priority": prio,
+                    "stage": stg,
+                    "reason": reason,
+                    "is_target": eid == tid,
+                    "ts": str(ev.get("ts") or ""),
+                    "host": str(ev.get("host") or ""),
+                    "source": str(ev.get("source") or ""),
+                    "file": str(ev.get("file") or ""),
+                    "line_no": int(ev.get("line_no") or 0),
+                    "text": str(ev.get("text") or ""),
+                    "notes": str(ev.get("notes") or ""),
+                    "severity": bf["severity"] if bf else "info",
+                    "rule_name": bf["rule_name"] if bf else "",
+                    "category": bf["category"] if bf else "",
+                    "entities": ", ".join(ent_map.get(eid, ())),
+                }
+            )
+        tgt_out = {k: v for k, v in tgt.items() if k != "ts_epoch"}
+        return {"target": tgt_out, "linked_nodes": linked_nodes, "steps": steps}
+
+    def export_extract(
+        self,
+        *,
+        scope: str = "leadup",
+        fmt: str = "typst",
+        out_path: str = "",
+        event_id: Optional[int] = None,
+        event_ids: Sequence[int] = (),
+        title: str = "",
+    ) -> Dict[str, object]:
+        """Export a lead-up trace, pinned events, or full case into a clean copy-friendly report."""
+        norm_scope = (scope or "leadup").strip().lower()
+        norm_fmt = (fmt or "typst").strip().lower()
+        ext_map = {"csv": "csv", "typst": "typ", "typ": "typ", "md": "md", "markdown": "md", "json": "json"}
+        if norm_fmt not in ext_map:
+            raise ValueError(f"Unsupported extract format {fmt!r} (use csv, typst, md, or json)")
+        ext = ext_map[norm_fmt]
+        if not out_path:
+            out_path = f"motlhala_{norm_scope}.{ext}"
+        abs_out = os.path.abspath(out_path)
+
+        if norm_scope == "case":
+            rep = self.export_report(title=title or "Motlhala Case Graph")
+            if ext == "csv":
+                cnt = trace_report.write_trace_csv(rep, abs_out)
+            elif ext == "typ":
+                trace_report.write_typst_diagram(rep, abs_out, title=title or "Motlhala Case Graph")
+                cnt = len(rep.findings)
+            elif ext == "md":
+                trace_report.write_markdown_report(rep, abs_out, title=title or "Motlhala Case Graph")
+                cnt = len(rep.findings)
+            else:
+                trace_report.write_trace_json(rep, abs_out)
+                cnt = len(rep.findings)
+            return {"path": abs_out, "format": norm_fmt, "scope": norm_scope, "count": cnt}
+
+        steps: List[Dict[str, object]] = []
+        subtitle = ""
+        if norm_scope == "leadup":
+            if event_id is None:
+                raise ValueError("event_id is required for leadup extract")
+            lu = self.get_event_leadup(int(event_id), max_steps=200)
+            if lu is None:
+                raise ValueError(f"Event {event_id} not found")
+            steps = list(lu["steps"])  # type: ignore[arg-type]
+            # Hydrate full untruncated event text for copy-friendly exports
+            eids = [int(s["event_id"]) for s in steps]
+            if eids:
+                ph = ",".join("?" for _ in eids)
+                full_texts = {
+                    int(r["id"]): str(r["text"])
+                    for r in self.conn.execute(f"SELECT id, text FROM events WHERE id IN ({ph})", eids).fetchall()
+                }
+                for s in steps:
+                    eid_s = int(s["event_id"])
+                    if eid_s in full_texts:
+                        s["text"] = full_texts[eid_s]
+            tgt = lu["target"]  # type: ignore[index]
+            doc_title = title or f"Event #{tgt['id']} Lead-Up Trace"  # type: ignore[index]
+            subtitle = f"Target event #{tgt['id']} at {tgt.get('ts') or 'undated'} on {tgt.get('host') or '-'}"  # type: ignore[union-attr]
+        elif norm_scope == "pinned":
+            clean_ids = sorted({int(x) for x in event_ids if int(x) > 0})
+            if not clean_ids:
+                raise ValueError("No pinned events selected")
+            ph = ",".join("?" for _ in clean_ids)
+            rows = self.conn.execute(
+                f"""
+                SELECT id, ts, ts_epoch, host, source, file, line_no, text, notes
+                FROM events
+                WHERE id IN ({ph})
+                ORDER BY (ts_epoch IS NULL) ASC, ts_epoch ASC, id ASC
+                """,
+                clean_ids,
+            ).fetchall()
+            best_f: Dict[int, Dict[str, str]] = {}
+            for r in self.conn.execute(
+                f"SELECT event_id, LOWER(severity) AS severity, rule_name FROM findings WHERE event_id IN ({ph})",
+                clean_ids,
+            ).fetchall():
+                eid_k = int(r["event_id"])
+                sev = str(r["severity"] or "low")
+                prev = best_f.get(eid_k)
+                if prev is None or SEVERITY_RANK.get(sev, 1) > SEVERITY_RANK.get(prev["severity"], 0):
+                    best_f[eid_k] = {"severity": sev, "rule_name": str(r["rule_name"] or "")}
+            ent_map: Dict[int, List[str]] = {}
+            for r in self.conn.execute(
+                f"""
+                SELECT ne.event_id, n.node_key
+                FROM node_events ne
+                JOIN nodes n ON n.id = ne.node_id
+                WHERE ne.event_id IN ({ph})
+                ORDER BY ne.event_id ASC, n.node_type ASC, n.label ASC
+                """,
+                clean_ids,
+            ).fetchall():
+                lst = ent_map.setdefault(int(r["event_id"]), [])
+                nk = str(r["node_key"])
+                if nk not in lst and len(lst) < 8:
+                    lst.append(nk)
+            for idx, r in enumerate(rows, 1):
+                eid_r = int(r["id"])
+                bf = best_f.get(eid_r)
+                steps.append(
+                    {
+                        "step_index": idx,
+                        "event_id": eid_r,
+                        "stage": "pinned",
+                        "reason": "PINNED",
+                        "is_target": False,
+                        "ts": str(r["ts"] or ""),
+                        "host": str(r["host"] or ""),
+                        "source": str(r["source"] or ""),
+                        "file": str(r["file"] or ""),
+                        "line_no": int(r["line_no"] or 0),
+                        "text": str(r["text"] or ""),
+                        "notes": str(r["notes"] or ""),
+                        "severity": bf["severity"] if bf else "info",
+                        "rule_name": bf["rule_name"] if bf else "",
+                        "entities": ", ".join(ent_map.get(eid_r, ())),
+                    }
+                )
+            doc_title = title or "Pinned Events Extract"
+            subtitle = f"{len(steps)} pinned event(s) from {os.path.basename(self.db_path)}"
+        else:
+            raise ValueError(f"Unsupported extract scope {scope!r} (use leadup, pinned, or case)")
+
+        if ext == "csv":
+            trace_report.write_extract_csv(steps, abs_out)
+        elif ext == "typ":
+            trace_report.write_extract_typst(steps, abs_out, title=doc_title, subtitle=subtitle)
+        elif ext == "md":
+            trace_report.write_extract_markdown(steps, abs_out, title=doc_title, subtitle=subtitle)
+        else:
+            trace_report.write_extract_json(steps, abs_out, title=doc_title, subtitle=subtitle)
+        return {"path": abs_out, "format": norm_fmt, "scope": norm_scope, "count": len(steps)}
 
     def list_nodes(
         self,
@@ -1686,6 +2288,32 @@ def serve_rpc(db_path: str) -> int:
                     result = {"deleted": db.delete_node(int(params["node_id"]))}
                 elif method == "delete_edge":
                     result = {"deleted": db.delete_edge(int(params["edge_id"]))}
+                elif method == "list_events":
+                    result = db.list_events(
+                        query=str(params.get("query") or ""),
+                        host=str(params.get("host") or ""),
+                        findings_only=bool(params.get("findings_only", False)),
+                        limit=int(params.get("limit", 500)),
+                        offset=int(params.get("offset", 0)),
+                    )
+                elif method == "event_leadup":
+                    result = db.get_event_leadup(
+                        int(params["event_id"]),
+                        lookback_seconds=float(params.get("lookback_seconds", 86400.0)),
+                        max_steps=int(params.get("max_steps", 80)),
+                    )
+                elif method == "export_extract":
+                    eids_raw = params.get("event_ids") or []
+                    eids_list = [int(x) for x in eids_raw if x is not None]
+                    ev_id_raw = params.get("event_id")
+                    result = db.export_extract(
+                        scope=str(params.get("scope") or "leadup"),
+                        fmt=str(params.get("format") or "typst"),
+                        out_path=str(params.get("path") or ""),
+                        event_id=int(ev_id_raw) if ev_id_raw is not None else None,
+                        event_ids=eids_list,
+                        title=str(params.get("title") or ""),
+                    )
                 elif method == "export_outputs":
                     fmt = str(params.get("format") or "csv").lower()
                     out_p = str(params.get("path") or f"motlhala_case.{fmt}")

@@ -21,6 +21,65 @@ type GraphSummary struct {
 	ManualNodes int            `json:"manual_nodes"`
 	ManualEdges int            `json:"manual_edges"`
 	NodeTypes   map[string]int `json:"node_types"`
+	HostsCount  int            `json:"hosts_count"`
+	SevCounts   map[string]int `json:"sev_counts"`
+	Sparkline   []int          `json:"sparkline"`
+	TimeStart   string         `json:"time_start"`
+	TimeEnd     string         `json:"time_end"`
+}
+
+type EventListItem struct {
+	ID         int    `json:"id"`
+	TS         string `json:"ts"`
+	Host       string `json:"host"`
+	Source     string `json:"source"`
+	File       string `json:"file"`
+	LineNo     int    `json:"line_no"`
+	Text       string `json:"text"`
+	Notes      string `json:"notes"`
+	Manual     int    `json:"manual"`
+	Severity   string `json:"severity"`
+	RuleName   string `json:"rule_name"`
+	Category   string `json:"category"`
+	TraceCount int    `json:"trace_count"`
+}
+
+type EventListResult struct {
+	Events []EventListItem `json:"events"`
+	Total  int             `json:"total"`
+}
+
+type LeadupStep struct {
+	StepIndex int    `json:"step_index"`
+	EventID   int    `json:"event_id"`
+	Priority  int    `json:"priority"`
+	Stage     string `json:"stage"`
+	Reason    string `json:"reason"`
+	IsTarget  bool   `json:"is_target"`
+	TS        string `json:"ts"`
+	Host      string `json:"host"`
+	Source    string `json:"source"`
+	File      string `json:"file"`
+	LineNo    int    `json:"line_no"`
+	Text      string `json:"text"`
+	Notes     string `json:"notes"`
+	Severity  string `json:"severity"`
+	RuleName  string `json:"rule_name"`
+	Category  string `json:"category"`
+	Entities  string `json:"entities"`
+}
+
+type EventLeadup struct {
+	Target      EventListItem `json:"target"`
+	LinkedNodes []Node        `json:"linked_nodes"`
+	Steps       []LeadupStep  `json:"steps"`
+}
+
+type ExtractResult struct {
+	Path   string `json:"path"`
+	Format string `json:"format"`
+	Scope  string `json:"scope"`
+	Count  int    `json:"count"`
 }
 
 type Node struct {
@@ -311,6 +370,48 @@ func (c *RPCClient) DeleteEdge(edgeID int) error {
 
 func (c *RPCClient) DeleteNode(nodeID int) error {
 	return c.callInto("delete_node", map[string]any{"node_id": nodeID}, nil)
+}
+
+func (c *RPCClient) ListEvents(query, host string, findingsOnly bool, limit, offset int) (EventListResult, error) {
+	var res EventListResult
+	err := c.callInto("list_events", map[string]any{
+		"query":         query,
+		"host":          host,
+		"findings_only": findingsOnly,
+		"limit":         limit,
+		"offset":        offset,
+	}, &res)
+	return res, err
+}
+
+func (c *RPCClient) EventLeadup(eventID int) (*EventLeadup, error) {
+	var lu EventLeadup
+	err := c.callInto("event_leadup", map[string]any{"event_id": eventID}, &lu)
+	if err != nil {
+		return nil, err
+	}
+	if lu.Target.ID == 0 {
+		return nil, nil
+	}
+	return &lu, nil
+}
+
+func (c *RPCClient) ExportExtract(scope, format, path, title string, eventID int, eventIDs []int) (ExtractResult, error) {
+	params := map[string]any{
+		"scope":  scope,
+		"format": format,
+		"path":   path,
+		"title":  title,
+	}
+	if eventID > 0 {
+		params["event_id"] = eventID
+	}
+	if len(eventIDs) > 0 {
+		params["event_ids"] = eventIDs
+	}
+	var res ExtractResult
+	err := c.callInto("export_extract", params, &res)
+	return res, err
 }
 
 func (c *RPCClient) ExportOutputs(format, path string) (string, error) {
