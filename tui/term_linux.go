@@ -5,6 +5,7 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -19,9 +20,12 @@ const (
 	KeyRight
 	KeyEnter
 	KeyTab
+	KeyShiftTab
 	KeyEsc
 	KeyBackspace
 	KeyCtrlC
+	KeyCtrlU
+	KeyCtrlD
 	KeyPgUp
 	KeyPgDn
 	KeyHome
@@ -97,6 +101,10 @@ func (t *Terminal) Size() (int, int) {
 	return 100, 30
 }
 
+func (t *Terminal) ResizeCh() <-chan os.Signal {
+	return t.sigCh
+}
+
 func (t *Terminal) PollResize() bool {
 	select {
 	case <-t.sigCh:
@@ -113,58 +121,235 @@ func (t *Terminal) PollResize() bool {
 	}
 }
 
-func (t *Terminal) ReadKey() (KeyEvent, bool) {
-	var buf [32]byte
-	n, err := os.Stdin.Read(buf[:])
-	if err != nil || n == 0 {
-		if err != nil && err != syscall.EAGAIN && err != syscall.EINTR {
-			time.Sleep(15 * time.Millisecond)
+func parseCSITilde(params []byte) KeyKind {
+	n := 0
+	for _, b := range params {
+		if b == ';' {
+			break
 		}
-		return KeyEvent{}, false
-	}
-	b := buf[:n]
-	if b[0] == 3 {
-		return KeyEvent{Kind: KeyCtrlC}, true
-	}
-	if b[0] == '\r' || b[0] == '\n' {
-		return KeyEvent{Kind: KeyEnter}, true
-	}
-	if b[0] == '\t' {
-		return KeyEvent{Kind: KeyTab}, true
-	}
-	if b[0] == 127 || b[0] == 8 {
-		return KeyEvent{Kind: KeyBackspace}, true
-	}
-	if b[0] == 27 {
-		if n == 1 {
-			return KeyEvent{Kind: KeyEsc}, true
+		if b < '0' || b > '9' {
+			return KeyNone
 		}
-		if n >= 3 && b[1] == '[' {
-			switch b[2] {
-			case 'A':
-				return KeyEvent{Kind: KeyUp}, true
-			case 'B':
-				return KeyEvent{Kind: KeyDown}, true
-			case 'C':
-				return KeyEvent{Kind: KeyRight}, true
-			case 'D':
-				return KeyEvent{Kind: KeyLeft}, true
-			case 'H':
-				return KeyEvent{Kind: KeyHome}, true
-			case 'F':
-				return KeyEvent{Kind: KeyEnd}, true
-			case '5':
-				return KeyEvent{Kind: KeyPgUp}, true
-			case '6':
-				return KeyEvent{Kind: KeyPgDn}, true
+		n = n*10 + int(b-'0')
+	}
+	switch n {
+	case 1, 7:
+		return KeyHome
+	case 4, 8:
+		return KeyEnd
+	case 5:
+		return KeyPgUp
+	case 6:
+		return KeyPgDn
+	default:
+		return KeyNone
+	}
+}
+
+// parseKeys decodes every complete keystroke/escape sequence in buf and returns
+// the parsed events along with the number of bytes consumed.
+func parseKeys(buf []byte) ([]KeyEvent, int) {
+	var events []KeyEvent
+	i := 0
+	n := len(buf)
+	for i < n {
+		b := buf[i]
+		switch b {
+		case 3:
+			events = append(events, KeyEvent{Kind: KeyCtrlC})
+			i++
+		case 4:
+			events = append(events, KeyEvent{Kind: KeyCtrlD})
+			i++
+		case 21:
+			events = append(events, KeyEvent{Kind: KeyCtrlU})
+			i++
+		case '\r', '\n':
+			events = append(events, KeyEvent{Kind: KeyEnter})
+			i++
+		case '\t':
+			events = append(events, KeyEvent{Kind: KeyTab})
+			i++
+		case 127, 8:
+			events = append(events, KeyEvent{Kind: KeyBackspace})
+			i++
+		case 27:
+			if i+1 >= n {
+				// Lone ESC at end of buffer — let caller flush if read times out.
+				return events, i
+			}
+			nxt := buf[i+1]
+			if nxt == 'O' {
+				// SS3 sequence (e.g. \x1bOA in application cursor mode)
+				if i+2 >= n {
+					return events, i
+				}
+				switch buf[i+2] {
+				case 'A':
+					events = append(events, KeyEvent{Kind: KeyUp})
+				case 'B':
+					events = append(events, KeyEvent{Kind: KeyDown})
+				case 'C':
+					events = append(events, KeyEvent{Kind: KeyRight})
+				case 'D':
+					events = append(events, KeyEvent{Kind: KeyLeft})
+				case 'H':
+					events = append(events, KeyEvent{Kind: KeyHome})
+				case 'F':
+					events = append(events, KeyEvent{Kind: KeyEnd})
+				}
+				i += 3
+				continue
+			}
+			if nxt == '[' {
+				// CSI sequence: \x1b[ [params 0x30-0x3f]* [interm 0x20-0x2f]* [final 0x40-0x7e]
+				j := i + 2
+				for j < n && buf[j] >= 0x20 && buf[j] <= 0x3f {
+					j++
+				}
+				if j >= n {
+					// Incomplete CSI sequence — wait for remaining bytes.
+					return events, i
+				}
+				final := buf[j]
+				if final >= 0x40 && final <= 0x7e {
+					params := buf[i+2 : j]
+					switch final {
+					case 'A':
+						events = append(events, KeyEvent{Kind: KeyUp})
+					case 'B':
+						events = append(events, KeyEvent{Kind: KeyDown})
+					case 'C':
+						events = append(events, KeyEvent{Kind: KeyRight})
+					case 'D':
+						events = append(events, KeyEvent{Kind: KeyLeft})
+					case 'H':
+						events = append(events, KeyEvent{Kind: KeyHome})
+					case 'F':
+						events = append(events, KeyEvent{Kind: KeyEnd})
+					case 'Z':
+						events = append(events, KeyEvent{Kind: KeyShiftTab})
+					case '~':
+						if kind := parseCSITilde(params); kind != KeyNone {
+							events = append(events, KeyEvent{Kind: kind})
+						}
+					}
+					i = j + 1
+					continue
+				}
+				// Malformed CSI sequence: emit ESC and advance past it cleanly.
+				events = append(events, KeyEvent{Kind: KeyEsc})
+				i = j + 1
+				continue
+			}
+			// Alt+key or double ESC: consume ESC+next cleanly without leaking stray rune.
+			if nxt == 27 {
+				events = append(events, KeyEvent{Kind: KeyEsc})
+				i++
+			} else {
+				i += 2
+			}
+		default:
+			if b < 0x20 {
+				// Unhandled control byte — skip silently.
+				i++
+				continue
+			}
+			rem := buf[i:]
+			if !utf8.FullRune(rem) {
+				return events, i
+			}
+			r, sz := utf8.DecodeRune(rem)
+			if sz > 0 {
+				events = append(events, KeyEvent{Kind: KeyRune, Rune: r})
+				i += sz
+			} else {
+				i++
 			}
 		}
-		return KeyEvent{Kind: KeyEsc}, true
 	}
-	// Decode UTF-8 rune
-	r := []rune(string(b))
-	if len(r) > 0 {
-		return KeyEvent{Kind: KeyRune, Rune: r[0]}, true
+	return events, i
+}
+
+// StartKeyReader starts a background goroutine reading stdin and emitting parsed KeyEvents.
+func (t *Terminal) StartKeyReader() (<-chan KeyEvent, func()) {
+	keyCh := make(chan KeyEvent, 256)
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+
+	go func() {
+		defer close(doneCh)
+		defer close(keyCh)
+		var buf [256]byte
+		var pending []byte
+
+		emit := func(ke KeyEvent) bool {
+			select {
+			case keyCh <- ke:
+				return true
+			case <-stopCh:
+				return false
+			}
+		}
+
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+			n, err := os.Stdin.Read(buf[:])
+			if n > 0 {
+				pending = append(pending, buf[:n]...)
+				evs, consumed := parseKeys(pending)
+				if consumed > 0 {
+					remaining := len(pending) - consumed
+					copy(pending, pending[consumed:])
+					pending = pending[:remaining]
+				}
+				for _, ke := range evs {
+					if !emit(ke) {
+						return
+					}
+				}
+				continue
+			}
+			if len(pending) == 1 && pending[0] == 27 {
+				pending = pending[:0]
+				if !emit(KeyEvent{Kind: KeyEsc}) {
+					return
+				}
+			} else if len(pending) > 0 {
+				evs, consumed := parseKeys(pending)
+				if consumed > 0 {
+					remaining := len(pending) - consumed
+					copy(pending, pending[consumed:])
+					pending = pending[:remaining]
+				} else if pending[0] == 27 {
+					// Flush stale truncated escape sequence on timeout as Esc.
+					pending = pending[:0]
+					if !emit(KeyEvent{Kind: KeyEsc}) {
+						return
+					}
+				}
+				for _, ke := range evs {
+					if !emit(ke) {
+						return
+					}
+				}
+			}
+			if err != nil && err != syscall.EAGAIN && err != syscall.EINTR {
+				time.Sleep(15 * time.Millisecond)
+			}
+		}
+	}()
+
+	stop := func() {
+		close(stopCh)
+		select {
+		case <-doneCh:
+		case <-time.After(250 * time.Millisecond):
+		}
 	}
-	return KeyEvent{}, false
+	return keyCh, stop
 }

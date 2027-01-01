@@ -15,6 +15,7 @@ def _build_top_parser() -> argparse.ArgumentParser:
         "  log         Hunt heterogeneous logs (text, .gz/.bz2/.xz, systemd .journal, CSV/JSON/JSONL)\n"
         "  binlog      Analyze MySQL/MariaDB binary logs via mysqlbinlog\n"
         "  trace       Extract IOCs, correlate sequences, trace artifact origins, and explore Case Graph DB\n"
+        "  enable      Install and enable persistent Bash tab-completion in one command\n"
         "  completion  Generate shell completion scripts (bash)\n\n"
         "Direct entrypoints are also installed as `log-hunt`, `binlog-hunt`, and `trace-hunt`.\n\n"
         "Examples:\n"
@@ -22,7 +23,7 @@ def _build_top_parser() -> argparse.ArgumentParser:
         "  motlhala log --load hits.csv --from '2026-09-11 04:00' --to '2026-09-11 06:00'\n"
         "  motlhala binlog /var/lib/mysql -o binlog_hits.json --from 2026-11-01\n"
         "  motlhala trace --db case.db logs/ -k ldap.py --tui\n"
-        "  source <(motlhala completion bash)\n"
+        "  motlhala enable\n"
     )
     parser = argparse.ArgumentParser(
         prog="motlhala",
@@ -39,8 +40,8 @@ def _build_top_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=("log", "binlog", "trace", "completion"),
-        help="Subcommand to run ('log', 'binlog', 'trace', or 'completion').",
+        choices=("log", "binlog", "trace", "enable", "completion"),
+        help="Subcommand to run ('log', 'binlog', 'trace', 'enable', or 'completion').",
     )
     parser.add_argument(
         "args",
@@ -69,11 +70,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         return binlog_hunt.main(raw[1:])
     if first == "trace":
         return trace_hunt.main(raw[1:])
+    if first == "enable":
+        return completion.main_enable(raw[1:])
     if first == "completion":
         return completion.main(raw[1:])
 
     print(
-        f"motlhala: unknown command {first!r}. Choose 'log', 'binlog', 'trace', or 'completion' (run 'motlhala --help').",
+        f"motlhala: unknown command {first!r}. Choose 'log', 'binlog', 'trace', 'enable', or 'completion' (run 'motlhala --help').",
         file=sys.stderr,
     )
     return 2

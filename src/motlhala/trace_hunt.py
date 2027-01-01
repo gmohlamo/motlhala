@@ -17,6 +17,7 @@ import sys
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from . import csv_utils, log_hunt, payloads, trace_db, trace_report, trace_rules
+from .progress import ProgressReporter, format_bytes
 from .trace_rules import (
     SEVERITY_RANK,
     ChainNode,
@@ -260,6 +261,7 @@ def _ingest_custom_csv(
     event_cols: Sequence[str],
     host_col: Optional[str],
     source_col: Optional[str],
+    progress: Optional[ProgressReporter] = None,
 ) -> List[TraceEvent]:
     """Ingest a CSV/TSV using explicit column mappings (failing fast on missing columns)."""
     raw_headers, reader = csv_utils.iter_csv_dicts_resilient(path, encoding="utf-8-sig")
@@ -293,7 +295,10 @@ def _ingest_custom_csv(
     fb_year, fb_month = mtime_dt.year, mtime_dt.month
 
     events: List[TraceEvent] = []
+    csv_base = os.path.basename(path)
     for idx, row in enumerate(reader, 1):
+        if progress is not None and (idx & 1023) == 0:
+            progress.update(f"{csv_base}: {idx:,} rows")
         low_row = {str(k).strip().lower(): str(v or "") for k, v in row.items() if k is not None}
 
         if len(ev_keys) == 1:
@@ -398,6 +403,7 @@ def ingest_trace_events(
     event_cols: Sequence[str] = (),
     host_col: Optional[str] = None,
     source_col: Optional[str] = None,
+    progress: Optional[ProgressReporter] = None,
 ) -> Tuple[List[TraceEvent], List[Tuple[str, str]]]:
     """Ingest raw logs, compressed archives, journals, and saved exports into sorted TraceEvents."""
     events: List[TraceEvent] = []
@@ -407,6 +413,10 @@ def ingest_trace_events(
     start_epoch = start_dt.timestamp() if start_dt else None
     end_epoch = end_dt.timestamp() if end_dt else None
 
+    if progress is not None:
+        progress.start_phase("Ingesting inputs")
+
+    sources_count = 0
     raw_targets: List[Tuple[str, str, Optional[str], str]] = []
 
     for spec in input_specs:
@@ -415,6 +425,10 @@ def ingest_trace_events(
             errors.append((path, "Path does not exist"))
             continue
         if _is_structured_input(path):
+            sources_count += 1
+            base_name = os.path.basename(path)
+            if progress is not None:
+                progress.update(f"Reading {base_name} ({len(events):,} events)")
             eff_in_tz = log_hunt.resolve_timezone(src_tz) if src_tz else in_tz_obj
             has_col_override = bool(ts_col or event_cols or host_col or source_col)
             if path.lower().endswith((".csv", ".tsv")) and has_col_override:
@@ -435,10 +449,12 @@ def ingest_trace_events(
                         event_cols=event_cols,
                         host_col=host_col,
                         source_col=source_col,
+                        progress=progress,
                     )
                 )
                 continue
             try:
+                rec_idx = 0
                 for rec in log_hunt.iter_records_from_file(
                     path,
                     default_source=alias if has_alias else "",
@@ -453,6 +469,9 @@ def ingest_trace_events(
                     ts_col=ts_col,
                     focus_col=event_cols[0] if len(event_cols) == 1 else None,
                 ):
+                    rec_idx += 1
+                    if progress is not None and (rec_idx & 1023) == 0:
+                        progress.update(f"{base_name}: {rec_idx:,} rows ({len(events):,} events)")
                     text = rec.focus_text or rec.line
                     dec = rec.decoded_text or ""
                     if decode_b64 and text:
@@ -486,14 +505,22 @@ def ingest_trace_events(
             raw_targets.append((alias if has_alias else "", path, src_tz, src_host))
 
     if raw_targets:
+        def _on_disc(_scanned: int, matched: int, tot_b: int) -> None:
+            if progress is not None:
+                progress.update(f"Discovering files: {matched:,} matched ({format_bytes(tot_b)})")
+
         discovered, _, disc_errs = log_hunt.discover_log_files(
             raw_targets,
             recursive=recursive,
             includes=includes,
             excludes=excludes,
+            on_progress=_on_disc if progress is not None else None,
         )
         errors.extend(disc_errs)
-        for fpath, comp, _sz, src_alias, src_tz, src_host in discovered:
+        sources_count += len(discovered)
+        total_raw_bytes = sum(max(0, int(sz)) for _, _, sz, *_ in discovered)
+        done_bytes = 0
+        for f_idx, (fpath, comp, fsize, src_alias, src_tz, src_host) in enumerate(discovered, 1):
             try:
                 mtime_dt = datetime.fromtimestamp(os.path.getmtime(fpath))
             except OSError:
@@ -501,6 +528,16 @@ def ingest_trace_events(
             eff_in_tz = log_hunt.resolve_timezone(src_tz) if src_tz else in_tz_obj
             eff_host = src_host or default_hostname
             eff_src = src_alias or os.path.basename(fpath)
+            f_base = os.path.basename(fpath)
+            fsize_i = max(0, int(fsize))
+            file_bytes = 0
+
+            if progress is not None:
+                progress.update(
+                    f"[{f_idx}/{len(discovered)}] {f_base} ({len(events):,} events)",
+                    current=min(done_bytes, total_raw_bytes) if total_raw_bytes else None,
+                    total=total_raw_bytes or None,
+                )
 
             def _open_file(p: str, c: str):
                 if c == "gz":
@@ -517,9 +554,19 @@ def ingest_trace_events(
                 with _open_file(fpath, comp) as fh:
                     for line_no, raw_line in enumerate(fh, 1):
                         if isinstance(raw_line, bytes):
+                            file_bytes += len(raw_line)
                             line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
                         else:
-                            line = str(raw_line).rstrip("\r\n")
+                            raw_s = str(raw_line)
+                            file_bytes += len(raw_s)
+                            line = raw_s.rstrip("\r\n")
+                        if progress is not None and (line_no & 2047) == 0:
+                            cur_total = min(done_bytes + min(file_bytes, fsize_i), total_raw_bytes) if total_raw_bytes else None
+                            progress.update(
+                                f"[{f_idx}/{len(discovered)}] {f_base} ({len(events):,} events)",
+                                current=cur_total,
+                                total=total_raw_bytes or None,
+                            )
                         if not line.strip():
                             continue
                         dt = log_hunt.extract_line_timestamp(
@@ -555,10 +602,15 @@ def ingest_trace_events(
                         )
             except OSError as exc:
                 errors.append((fpath, str(exc)))
+            done_bytes += fsize_i
 
+    if progress is not None and len(events) > 5000:
+        progress.update(f"Sorting {len(events):,} events chronologically...", force=True)
     events.sort(key=lambda ev: (0 if ev.ts_epoch is not None else 1, ev.ts_epoch or 0.0, ev.file, ev.line_no))
     for idx, ev in enumerate(events, 1):
         ev.event_id = idx
+    if progress is not None:
+        progress.finish_phase(f"Ingested {len(events):,} event(s) from {sources_count:,} source(s)")
     return events, errors
 
 
@@ -577,6 +629,7 @@ def evaluate_findings(
     categories: Optional[Set[str]] = None,
     min_severity: str = "low",
     redact_creds: bool = False,
+    progress: Optional[ProgressReporter] = None,
 ) -> List[Finding]:
     """Evaluate all active FindingRules against chronological TraceEvents."""
     min_rank = SEVERITY_RANK.get((min_severity or "low").lower(), 1)
@@ -588,9 +641,19 @@ def evaluate_findings(
         and SEVERITY_RANK.get(r.severity, 2) >= min_rank
     ]
 
+    total_events = len(events)
+    if progress is not None:
+        progress.start_phase("Scanning IOC rules", total=total_events or None)
+
     findings: List[Finding] = []
     fid = 1
-    for ev in events:
+    for i, ev in enumerate(events, 1):
+        if progress is not None and (i & 511) == 0:
+            progress.update(
+                f"{i:,}/{total_events:,} events | {len(findings):,} findings",
+                current=i,
+                total=total_events or None,
+            )
         hay = ev.searchable_text
         hay_low = hay.lower()
         for rule, pats, ex_pats, kws in compiled:
@@ -649,6 +712,10 @@ def evaluate_findings(
                 )
             )
             fid += 1
+    if progress is not None:
+        progress.finish_phase(
+            f"Matched {len(findings):,} finding(s) across {total_events:,} event(s) ({len(compiled)} rule(s))"
+        )
     return findings
 
 
@@ -676,11 +743,22 @@ def match_sequences(
     *,
     window_override: Optional[float] = None,
     cross_host: bool = False,
+    progress: Optional[ProgressReporter] = None,
 ) -> List[EventChain]:
     """Correlate ordered multi-step SequenceRules across findings."""
     chains: List[EventChain] = []
     seq_idx = 1
-    for rule in registry.sequence_rules:
+    total_rules = len(registry.sequence_rules)
+    show_seq_prog = bool(progress is not None and total_rules and findings)
+    if show_seq_prog and progress is not None:
+        progress.start_phase("Correlating sequences", total=total_rules)
+    for r_idx, rule in enumerate(registry.sequence_rules, 1):
+        if show_seq_prog and progress is not None:
+            progress.update(
+                f"{rule.id} ({len(chains):,} chains)",
+                current=r_idx,
+                total=total_rules,
+            )
         eff_win = window_override if window_override is not None else rule.window_seconds
         step_pats = [[re.compile(p, re.IGNORECASE) for p in st.patterns] for st in rule.steps]
         # Track active partial chains keyed by host scope ("" when cross-host)
@@ -762,6 +840,8 @@ def match_sequences(
             if _step_matches_finding(rule.steps[0], f, step_pats[0]):
                 active_by_scope[scope] = [(f, rule.steps[0])]
 
+    if show_seq_prog and progress is not None:
+        progress.finish_phase(f"Correlated {len(chains):,} sequence chain(s)")
     return chains
 
 
@@ -803,6 +883,7 @@ def trace_artifact_provenance(
     lookback_seconds: float = 86400.0,
     cross_host: bool = False,
     redact_creds: bool = False,
+    progress: Optional[ProgressReporter] = None,
 ) -> Tuple[List[EventChain], List[Finding]]:
     """Trace backward (plus cleanup follow-ons) for how each target keyword/file came into play."""
     chains: List[EventChain] = []
@@ -813,11 +894,21 @@ def trace_artifact_provenance(
 
     next_fid = len(findings) + 1
     origin_idx = 1
+    dedup_targets = _dedupe_preserve(targets)
+    show_prov = bool(progress is not None and dedup_targets)
+    if show_prov and progress is not None:
+        progress.start_phase("Tracing provenance", total=len(dedup_targets))
 
-    for raw_target in _dedupe_preserve(targets):
+    for t_idx, raw_target in enumerate(dedup_targets, 1):
         tgt = raw_target.strip()
         if not tgt:
             continue
+        if show_prov and progress is not None:
+            progress.update(
+                f"target '{tgt}'",
+                current=t_idx,
+                total=len(dedup_targets),
+            )
         direct_events = [ev for ev in events if _event_mentions_target(ev, tgt)]
         if not direct_events:
             continue
@@ -979,6 +1070,10 @@ def trace_artifact_provenance(
                 )
             )
 
+    if show_prov and progress is not None:
+        progress.finish_phase(
+            f"Built {len(chains):,} provenance trace(s) for {len(dedup_targets)} target(s)"
+        )
     return chains, added_findings
 
 
@@ -1050,6 +1145,7 @@ def _run_analysis_on_events(
     cross_host: bool,
     redact_creds: bool,
     title: str,
+    progress: Optional[ProgressReporter] = None,
 ) -> TraceReport:
     findings = evaluate_findings(
         events,
@@ -1057,12 +1153,14 @@ def _run_analysis_on_events(
         categories=categories,
         min_severity=min_severity,
         redact_creds=redact_creds,
+        progress=progress,
     )
     seq_chains = match_sequences(
         findings,
         reg,
         window_override=window_override,
         cross_host=cross_host,
+        progress=progress,
     )
     prov_chains, _ = trace_artifact_provenance(
         events,
@@ -1071,6 +1169,7 @@ def _run_analysis_on_events(
         lookback_seconds=lookback_seconds,
         cross_host=cross_host,
         redact_creds=redact_creds,
+        progress=progress,
     )
     findings.sort(
         key=lambda f: (0 if f.event.ts_epoch is not None else 1, f.event.ts_epoch or 0.0, f.event.event_id, f.finding_id)
@@ -1116,6 +1215,7 @@ def run_trace_with_events(
     host_col: Optional[str] = None,
     source_col: Optional[str] = None,
     title: str = "Motlhala Trace Report",
+    progress: Optional[ProgressReporter] = None,
 ) -> Tuple[TraceReport, List[TraceEvent]]:
     """Run ingestion + analysis and return both the TraceReport and normalized TraceEvents."""
     reg = registry if registry is not None else build_default_registry()
@@ -1138,6 +1238,7 @@ def run_trace_with_events(
         event_cols=event_cols,
         host_col=host_col,
         source_col=source_col,
+        progress=progress,
     )
     all_targets = list(trace_targets)
     if not all_targets and keywords:
@@ -1155,6 +1256,7 @@ def run_trace_with_events(
         cross_host=cross_host,
         redact_creds=redact_creds,
         title=title,
+        progress=progress,
     )
     return report, events
 
@@ -1187,6 +1289,7 @@ def run_trace(
     host_col: Optional[str] = None,
     source_col: Optional[str] = None,
     title: str = "Motlhala Trace Report",
+    progress: Optional[ProgressReporter] = None,
 ) -> TraceReport:
     """Execute end-to-end ingestion, IOC extraction, sequence correlation, and provenance tracing."""
     report, _ = run_trace_with_events(
@@ -1216,6 +1319,7 @@ def run_trace(
         host_col=host_col,
         source_col=source_col,
         title=title,
+        progress=progress,
     )
     return report
 
@@ -1306,6 +1410,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--no-clean-prompt",
         action="store_true",
         help="Skip interactive prompt when broken CSV rows are detected (still parses resiliently).",
+    )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress live progress and status updates on stderr.",
+    )
+    parser.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="Disable animated progress bar and print plain status lines to stderr.",
     )
 
     parser.add_argument(
@@ -1455,29 +1570,50 @@ def _write_trace_outputs(
     md_out: Optional[str],
     json_out: Optional[str],
     title: str,
+    progress: Optional[ProgressReporter] = None,
 ) -> List[str]:
     if compile_fmt and not typst_out:
         base_stem = os.path.splitext(csv_out or "motlhala_trace")[0]
         typst_out = f"{base_stem}.typ"
+    any_out = any((csv_out, typst_out, md_out, json_out))
+    if progress is not None and any_out:
+        progress.start_phase("Writing reports")
     written: List[str] = []
     if csv_out:
+        if progress is not None:
+            progress.update(f"CSV -> {csv_out}", force=True)
         trace_report.write_trace_csv(report, csv_out)
         written.append(f"CSV={os.path.abspath(csv_out)}")
     if typst_out:
+        if progress is not None:
+            progress.update(f"Typst -> {typst_out}", force=True)
         t_path = trace_report.write_typst_diagram(report, typst_out, style_path=typst_style, title=title)
         written.append(f"Typst={t_path}")
         if compile_fmt:
+            if progress is not None:
+                progress.update(f"Compiling Typst -> {compile_fmt}", force=True)
             ok, msg = trace_report.compile_typst_file(t_path, out_format=compile_fmt)
             if ok:
                 written.append(f"Compiled={msg}")
+            elif progress is not None:
+                progress.log(f"[WARN] {msg}")
             else:
                 print(f"[WARN] {msg}", file=sys.stderr)
     if md_out:
+        if progress is not None:
+            progress.update(f"Markdown -> {md_out}", force=True)
         m_path = trace_report.write_markdown_report(report, md_out, title=title)
         written.append(f"MD={m_path}")
     if json_out:
+        if progress is not None:
+            progress.update(f"JSON -> {json_out}", force=True)
         j_path = trace_report.write_trace_json(report, json_out)
         written.append(f"JSON={j_path}")
+    if progress is not None and any_out:
+        if written:
+            progress.finish_phase(f"Wrote {', '.join(written)}")
+        else:
+            progress.clear()
     return written
 
 
@@ -1486,6 +1622,7 @@ def _preprocess_csv_inputs(
     *,
     clean_csv: Optional[str],
     interactive: bool,
+    progress: Optional[ProgressReporter] = None,
 ) -> List[str]:
     out: List[str] = []
     for spec in input_specs:
@@ -1495,6 +1632,7 @@ def _preprocess_csv_inputs(
                 path,
                 clean_csv=clean_csv,
                 interactive=interactive,
+                progress=progress,
             )
             if cleaned_p != path:
                 prefix = ""
@@ -1528,9 +1666,10 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
     if args.category:
         cats = {item.strip().lower() for raw_c in args.category for item in raw_c.split(",") if item.strip()}
     event_cols = _parse_col_list(args.event_cols)
+    prog = ProgressReporter(enabled=not args.quiet, plain=args.no_progress)
 
     try:
-        with trace_db.TraceGraphDB(db_path) as db:
+        with prog, trace_db.TraceGraphDB(db_path) as db:
             did_action = False
 
             if args.add_node:
@@ -1564,6 +1703,7 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                     inputs,
                     clean_csv=args.clean_csv,
                     interactive=not args.no_clean_prompt,
+                    progress=prog,
                 )
                 rep, evs = run_trace_with_events(
                     inputs,
@@ -1592,20 +1732,20 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                     host_col=args.host_col,
                     source_col=args.source_col,
                     title=args.title,
+                    progress=prog,
                 )
-                stats = db.ingest_report(rep, evs)
-                for p, err in rep.errors:
-                    print(f"[ERROR] {p}: {err}", file=sys.stderr)
-                print(
+                stats = db.ingest_report(rep, evs, progress=prog)
+                prog.finish_phase(
                     f"Ingested into {db.db_path}: +{stats['events_added']} event(s) "
                     f"({stats['events_skipped']} duplicate(s) skipped), "
-                    f"+{stats['findings_added']} finding(s), +{stats['chains_added']} trace(s)",
-                    file=sys.stderr,
+                    f"+{stats['findings_added']} finding(s), +{stats['chains_added']} trace(s)"
                 )
+                for p, err in rep.errors:
+                    prog.log(f"[ERROR] {p}: {err}")
                 did_action = True
 
             if args.rescan:
-                stored_evs = db.load_all_events()
+                stored_evs = db.load_all_events(progress=prog)
                 db.clear_auto_derived()
                 rep_r = _run_analysis_on_events(
                     stored_evs,
@@ -1620,16 +1760,17 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                     cross_host=args.cross_host,
                     redact_creds=args.redact_creds,
                     title=args.title,
+                    progress=prog,
                 )
-                stats_r = db.ingest_report(rep_r, stored_evs, record_ingestion=False)
-                print(
+                stats_r = db.ingest_report(rep_r, stored_evs, record_ingestion=False, progress=prog)
+                prog.finish_phase(
                     f"Rescanned {len(stored_evs)} event(s) in {db.db_path}: "
-                    f"{stats_r['findings_added']} finding(s), {stats_r['chains_added']} trace(s) (manual items preserved)",
-                    file=sys.stderr,
+                    f"{stats_r['findings_added']} finding(s), {stats_r['chains_added']} trace(s) (manual items preserved)"
                 )
                 did_action = True
 
             if args.graph_summary or (not did_action and not args.pivot and not args.path_from and not args.tui and not any((args.csv_out, args.typst_out, args.md_out, args.json_out))):
+                prog.clear()
                 s = db.get_graph_summary()
                 print(f"Case Graph: {s['db_path']}")
                 print(f"  Events: {s['events']} | Findings: {s['findings']} | Traces: {s['traces']}")
@@ -1640,6 +1781,7 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                 did_action = True
 
             if args.pivot:
+                prog.clear()
                 sub = db.pivot_subgraph(args.pivot, depth=args.depth)
                 if sub["root"] is None:
                     print(f"No node matching {args.pivot!r} found in {db.db_path}", file=sys.stderr)
@@ -1655,10 +1797,12 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                 if not (args.path_from and args.path_to):
                     print("Error: Specify both --path-from and --path-to.", file=sys.stderr)
                     return 2
+                prog.start_phase("Searching paths...", f"{args.path_from} -> {args.path_to}")
                 paths = db.find_paths(
                     args.path_from, args.path_to,
                     max_depth=args.max_depth, chronological=args.chronological,
                 )
+                prog.clear()
                 if not paths:
                     print(f"No {'chronological ' if args.chronological else ''}path found from {args.path_from!r} to {args.path_to!r}.")
                 else:
@@ -1680,15 +1824,18 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                     md_out=args.md_out,
                     json_out=args.json_out,
                     title=args.title,
+                    progress=prog,
                 )
-                if written:
-                    print(f"Exported from {db.db_path} -> {', '.join(written)}", file=sys.stderr)
+                if written and args.quiet:
+                    pass
                 did_action = True
     except (ValueError, OSError) as exc:
+        prog.clear()
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
     if args.tui:
+        prog.clear()
         try:
             tui_bin = _locate_or_build_tui()
             src_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -1788,69 +1935,76 @@ def main(argv: Optional[List[str]] = None) -> int:
                     cats.add(item.strip().lower())
 
     event_cols = _parse_col_list(args.event_cols)
-    inputs = _preprocess_csv_inputs(
-        inputs,
-        clean_csv=args.clean_csv,
-        interactive=not args.no_clean_prompt,
-    )
-    try:
-        report = run_trace(
-            inputs,
-            registry=reg,
-            keywords=(),  # already registered above
-            trace_targets=[*args.trace_targets, *all_keywords],
-            categories=cats,
-            min_severity=args.min_severity,
-            window_override=window_override,
-            lookback_seconds=lookback_sec,
-            cross_host=args.cross_host,
-            redact_creds=args.redact_creds,
-            recursive=not args.no_recursive,
-            includes=args.include,
-            excludes=args.exclude,
-            default_hostname=args.hostname,
-            input_tz=args.input_tz,
-            output_tz=out_tz_spec,
-            start_dt=start_dt,
-            end_dt=end_dt,
-            decode_b64=not args.no_decode_b64,
-            b64_depth=args.b64_depth,
-            case_sensitive=args.case_sensitive,
-            ts_col=args.ts_col,
-            event_cols=event_cols,
-            host_col=args.host_col,
-            source_col=args.source_col,
-            title=args.title,
-        )
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 2
-
     csv_out = args.csv_out
     if not any((csv_out, args.typst_out, args.md_out, args.json_out)):
         csv_out = "motlhala_trace.csv"
 
-    written = _write_trace_outputs(
-        report,
-        csv_out=csv_out,
-        typst_out=args.typst_out,
-        typst_style=args.typst_style,
-        compile_fmt=args.compile_fmt,
-        md_out=args.md_out,
-        json_out=args.json_out,
-        title=args.title,
-    )
+    prog = ProgressReporter(enabled=not args.quiet, plain=args.no_progress)
+    try:
+        with prog:
+            inputs = _preprocess_csv_inputs(
+                inputs,
+                clean_csv=args.clean_csv,
+                interactive=not args.no_clean_prompt,
+                progress=prog,
+            )
+            report = run_trace(
+                inputs,
+                registry=reg,
+                keywords=(),  # already registered above
+                trace_targets=[*args.trace_targets, *all_keywords],
+                categories=cats,
+                min_severity=args.min_severity,
+                window_override=window_override,
+                lookback_seconds=lookback_sec,
+                cross_host=args.cross_host,
+                redact_creds=args.redact_creds,
+                recursive=not args.no_recursive,
+                includes=args.include,
+                excludes=args.exclude,
+                default_hostname=args.hostname,
+                input_tz=args.input_tz,
+                output_tz=out_tz_spec,
+                start_dt=start_dt,
+                end_dt=end_dt,
+                decode_b64=not args.no_decode_b64,
+                b64_depth=args.b64_depth,
+                case_sensitive=args.case_sensitive,
+                ts_col=args.ts_col,
+                event_cols=event_cols,
+                host_col=args.host_col,
+                source_col=args.source_col,
+                title=args.title,
+                progress=prog,
+            )
+
+            written = _write_trace_outputs(
+                report,
+                csv_out=csv_out,
+                typst_out=args.typst_out,
+                typst_style=args.typst_style,
+                compile_fmt=args.compile_fmt,
+                md_out=args.md_out,
+                json_out=args.json_out,
+                title=args.title,
+                progress=prog,
+            )
+            prog.clear()
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
     for p, err in report.errors:
         print(f"[ERROR] {p}: {err}", file=sys.stderr)
 
-    print(
-        f"Trace complete: {report.events_scanned:,} event(s) scanned | "
-        f"{len(report.findings):,} finding(s) | {len(report.chains):,} chain(s) | "
-        f"{len(report.additional_hosts):,} host(s) | {len(report.compromised_creds):,} cred(s)"
-        + (f" -> {', '.join(written)}" if written else ""),
-        file=sys.stderr,
-    )
+    if not args.quiet:
+        print(
+            f"Trace complete: {report.events_scanned:,} event(s) scanned | "
+            f"{len(report.findings):,} finding(s) | {len(report.chains):,} chain(s) | "
+            f"{len(report.additional_hosts):,} host(s) | {len(report.compromised_creds):,} cred(s)"
+            + (f" -> {', '.join(written)}" if written else ""),
+            file=sys.stderr,
+        )
     return 0
 
 

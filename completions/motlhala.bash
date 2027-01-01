@@ -63,10 +63,14 @@ _motlhala_complete_subcmd() {
           ;;
       esac
       if [[ "$cur" == -* ]]; then
-        COMPREPLY=( $(compgen -W "-h --help -f --file --no-recursive --include --exclude --host --hostname --input-tz --output-tz --utc --from --start-date --to --end-date --ts-col --event-col --host-col --source-col --clean-csv --no-clean-prompt -k --keyword -K --keyword-file --trace --case-sensitive --rules --no-default-rules --category --min-severity --window --lookback --cross-host --redact-creds --no-decode-b64 --b64-depth -o --csv --typst --typst-style --compile --md --json --title --list-rules --print-rule-schema --print-plugin-template --print-typst-style --db --tui --graph-summary --pivot --depth --path-from --path-to --max-depth --chronological --rescan --add-node --add-edge --add-event --link-node --trace-id --stage --ts --severity --note --event-text" -- "$cur") )
+        COMPREPLY=( $(compgen -W "-h --help -f --file --no-recursive --include --exclude --host --hostname --input-tz --output-tz --utc --from --start-date --to --end-date --ts-col --event-col --host-col --source-col --clean-csv --no-clean-prompt -q --quiet --no-progress -k --keyword -K --keyword-file --trace --case-sensitive --rules --no-default-rules --category --min-severity --window --lookback --cross-host --redact-creds --no-decode-b64 --b64-depth -o --csv --typst --typst-style --compile --md --json --title --list-rules --print-rule-schema --print-plugin-template --print-typst-style --db --tui --graph-summary --pivot --depth --path-from --path-to --max-depth --chronological --rescan --add-node --add-edge --add-event --link-node --trace-id --stage --ts --severity --note --event-text" -- "$cur") )
       else
         COMPREPLY=( $(compgen -f -- "$cur") )
       fi
+      return 0
+      ;;
+    enable)
+      COMPREPLY=( $(compgen -W "bash --disable --remove --no-bashrc --path --bashrc -h --help" -- "$cur") )
       return 0
       ;;
     completion)
@@ -79,7 +83,7 @@ _motlhala_complete_subcmd() {
 _motlhala_complete() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   if [[ $COMP_CWORD -eq 1 ]]; then
-    COMPREPLY=( $(compgen -W "log binlog trace completion -V --version -h --help" -- "$cur") )
+    COMPREPLY=( $(compgen -W "log binlog trace enable completion -V --version -h --help" -- "$cur") )
     return 0
   fi
   _motlhala_complete_subcmd "${COMP_WORDS[1]}"

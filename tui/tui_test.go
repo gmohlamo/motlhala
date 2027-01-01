@@ -88,3 +88,74 @@ func TestRPCResponseDecode(t *testing.T) {
 		t.Fatalf("unexpected decoded nodes: %+v", payload.Nodes)
 	}
 }
+
+func TestParseKeysMultiAndSS3(t *testing.T) {
+	burst := []byte("\x1b[B\x1b[Bjj\x1bOA\x1b[1;5D\x1b[5~\x1b[Z\x1b[200~")
+	evs, consumed := parseKeys(burst)
+	if consumed != len(burst) {
+		t.Fatalf("expected all %d bytes consumed, got %d", len(burst), consumed)
+	}
+	want := []KeyEvent{
+		{Kind: KeyDown},
+		{Kind: KeyDown},
+		{Kind: KeyRune, Rune: 'j'},
+		{Kind: KeyRune, Rune: 'j'},
+		{Kind: KeyUp},
+		{Kind: KeyLeft},
+		{Kind: KeyPgUp},
+		{Kind: KeyShiftTab},
+	}
+	if len(evs) != len(want) {
+		t.Fatalf("expected %d events, got %d: %+v", len(want), len(evs), evs)
+	}
+	for i := range want {
+		if evs[i] != want[i] {
+			t.Fatalf("event %d mismatch: got %+v, want %+v", i, evs[i], want[i])
+		}
+	}
+
+	// Partial UTF-8 sequence should pause without consuming trailing incomplete bytes
+	partial := []byte{'a', 0xc3}
+	evs2, c2 := parseKeys(partial)
+	if c2 != 1 || len(evs2) != 1 || evs2[0].Rune != 'a' {
+		t.Fatalf("unexpected partial UTF-8 parse: consumed=%d evs=%+v", c2, evs2)
+	}
+}
+
+func TestInspectorCacheAndCappedHeader(t *testing.T) {
+	app := &AppState{
+		DBPath: "case.db",
+		Nodes: []Node{
+			{ID: 1, NodeKey: "host:web01", NodeType: "host", Label: "web01", Severity: "high"},
+		},
+		Detail: &NodeDetail{
+			Node:          Node{ID: 1, NodeKey: "host:web01", NodeType: "host", Label: "web01", Severity: "high"},
+			InboundEdges:  []Edge{{ID: 1, SrcType: "ip", SrcLabel: "10.0.0.1", RelType: "SSH_TO", DstType: "host", DstLabel: "web01"}},
+			OutboundEdges: []Edge{{ID: 2, SrcType: "host", SrcLabel: "web01", RelType: "SSH_TO", DstType: "ip", DstLabel: "10.0.0.2"}},
+			TotalInbound:  12,
+			TotalOutbound: 45,
+			Events:        []EventItem{{ID: 1, TS: "2026-12-01 10:00:00", Role: "cmd", Source: "auth", LineNo: 1, Text: "ssh 10.0.0.2"}},
+		},
+		InspectorTab: TabEvents,
+	}
+	app.GraphRows = buildGraphRows(app.Detail)
+
+	lines1 := app.buildInspectorLines(80)
+	lines2 := app.buildInspectorLines(80)
+	if len(lines1) == 0 || &lines1[0] != &lines2[0] {
+		t.Fatalf("expected cached inspector lines slice to be reused")
+	}
+
+	out := RenderScreen(app, 100, 24)
+	if !strings.Contains(out, "in:1/12") || !strings.Contains(out, "out:1/45") {
+		t.Fatalf("expected capped edge counts in header, got: %s", out)
+	}
+
+	app.Nodes = append(app.Nodes, Node{ID: 2, NodeKey: "host:db01", NodeType: "host", Label: "db01"})
+	app.SelectedNodeIdx = 1
+	app.LoadingNodeID = 2
+	outLoad := RenderScreen(app, 100, 24)
+	if !strings.Contains(outLoad, "Loading node detail db01...") {
+		t.Fatalf("expected loading indicator in header")
+	}
+}

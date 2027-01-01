@@ -99,6 +99,9 @@ type NodeDetail struct {
 	Node          Node        `json:"node"`
 	InboundEdges  []Edge      `json:"inbound_edges"`
 	OutboundEdges []Edge      `json:"outbound_edges"`
+	TotalInbound  int         `json:"total_inbound"`
+	TotalOutbound int         `json:"total_outbound"`
+	TotalEvents   int         `json:"total_events"`
 	Events        []EventItem `json:"events"`
 	Traces        []TraceItem `json:"traces"`
 }
@@ -218,9 +221,13 @@ func (c *RPCClient) Summary() (GraphSummary, error) {
 	return s, err
 }
 
-func (c *RPCClient) ListNodes(nodeType, query string) ([]Node, error) {
+func (c *RPCClient) ListNodes(nodeType, query string, limit int) ([]Node, error) {
+	params := map[string]any{"node_type": nodeType, "query": query}
+	if limit > 0 {
+		params["limit"] = limit
+	}
 	var nodes []Node
-	err := c.callInto("list_nodes", map[string]any{"node_type": nodeType, "query": query}, &nodes)
+	err := c.callInto("list_nodes", params, &nodes)
 	return nodes, err
 }
 

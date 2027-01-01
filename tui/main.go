@@ -6,82 +6,178 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
-func (a *AppState) refreshSummaryAndNodes(rpc *RPCClient, keepNodeID int) {
-	sum, err := rpc.Summary()
-	if err != nil {
-		a.StatusMsg = "Error loading summary: " + err.Error()
-		return
-	}
-	a.Summary = sum
-	nodes, err := rpc.ListNodes(a.TypeFilter, a.QueryFilter)
-	if err != nil {
-		a.StatusMsg = "Error loading nodes: " + err.Error()
-		return
-	}
-	a.Nodes = nodes
-	if len(nodes) == 0 {
-		a.SelectedNodeIdx = 0
-		a.Detail = nil
-		a.GraphRows = nil
-		return
-	}
-	if keepNodeID > 0 {
-		for i, n := range nodes {
-			if n.ID == keepNodeID {
-				a.SelectedNodeIdx = i
-				a.loadSelectedDetail(rpc)
-				return
-			}
-		}
-	}
-	if a.SelectedNodeIdx >= len(nodes) {
-		a.SelectedNodeIdx = len(nodes) - 1
-	}
-	if a.SelectedNodeIdx < 0 {
-		a.SelectedNodeIdx = 0
-	}
-	a.loadSelectedDetail(rpc)
+const defaultNodeLimit = 2000
+
+type rpcCmdKind int
+
+const (
+	cmdRefresh rpcCmdKind = iota
+	cmdFindPaths
+)
+
+type rpcCmd struct {
+	kind       rpcCmdKind
+	seq        int
+	nodeType   string
+	query      string
+	keepNodeID int
+	limit      int
+
+	src      string
+	dst      string
+	maxDepth int
+	chrono   bool
 }
 
-func (a *AppState) loadSelectedDetail(rpc *RPCClient) {
-	if len(a.Nodes) == 0 || a.SelectedNodeIdx < 0 || a.SelectedNodeIdx >= len(a.Nodes) {
-		a.Detail = nil
-		a.GraphRows = nil
+type rpcResultKind int
+
+const (
+	resDetail rpcResultKind = iota
+	resRefresh
+	resPaths
+)
+
+type rpcResult struct {
+	kind rpcResultKind
+
+	// resDetail
+	nodeID int
+	detail *NodeDetail
+
+	// resRefresh
+	seq        int
+	summary    GraphSummary
+	nodes      []Node
+	keepNodeID int
+
+	// resPaths
+	src   string
+	dst   string
+	paths []PathResult
+
+	err error
+}
+
+type rpcQueues struct {
+	detailReqCh chan int
+	cmdReqCh    chan rpcCmd
+}
+
+func enqueueDetail(ch chan int, nid int) {
+	if ch == nil {
 		return
 	}
-	nid := a.Nodes[a.SelectedNodeIdx].ID
-	det, err := rpc.NodeDetail(nid)
-	if err != nil {
-		a.StatusMsg = "Error loading node detail: " + err.Error()
+	// Latest-wins: drop any stale queued node ID before enqueueing the new one.
+	select {
+	case <-ch:
+	default:
+	}
+	select {
+	case ch <- nid:
+	default:
+	}
+}
+
+func enqueueCmd(ch chan rpcCmd, cmd rpcCmd) {
+	if ch == nil {
 		return
 	}
+	// For refresh commands, drop any older queued refresh so rapid filtering stays snappy.
+	select {
+	case ch <- cmd:
+	default:
+		select {
+		case <-ch:
+		default:
+		}
+		select {
+		case ch <- cmd:
+		default:
+		}
+	}
+}
+
+func (a *AppState) clearCache() {
+	a.DetailCache = make(map[int]*NodeDetail)
+	a.cachedInspLines = nil
+	a.cachedInspDetail = nil
+}
+
+func (a *AppState) applyDetail(det *NodeDetail) {
 	a.Detail = det
 	a.GraphRows = buildGraphRows(det)
 	a.GraphSelIdx = 0
 	a.GraphScroll = 0
 	a.InspScroll = 0
+	a.LoadingNodeID = 0
+	a.cachedInspLines = nil
+	a.cachedInspDetail = nil
 }
 
-func (a *AppState) pivotToNodeID(rpc *RPCClient, targetID int, pushHistory bool) {
+func (a *AppState) requestSelectedDetail(q *rpcQueues) {
+	if len(a.Nodes) == 0 || a.SelectedNodeIdx < 0 || a.SelectedNodeIdx >= len(a.Nodes) {
+		a.Detail = nil
+		a.GraphRows = nil
+		a.LoadingNodeID = 0
+		a.cachedInspLines = nil
+		a.cachedInspDetail = nil
+		return
+	}
+	nid := a.Nodes[a.SelectedNodeIdx].ID
+	if a.DetailCache != nil {
+		if cached, ok := a.DetailCache[nid]; ok {
+			a.applyDetail(cached)
+			return
+		}
+	}
+	a.LoadingNodeID = nid
+	if q != nil {
+		enqueueDetail(q.detailReqCh, nid)
+	}
+}
+
+func (a *AppState) requestRefresh(q *rpcQueues, keepNodeID int) {
+	a.clearCache()
+	a.refreshSeq++
+	a.LoadingList = true
+	a.LoadingNodeID = 0
+	limit := defaultNodeLimit
+	if a.TypeFilter != "" || a.QueryFilter != "" {
+		limit = defaultNodeLimit
+	}
+	if q != nil {
+		enqueueCmd(q.cmdReqCh, rpcCmd{
+			kind:       cmdRefresh,
+			seq:        a.refreshSeq,
+			nodeType:   a.TypeFilter,
+			query:      a.QueryFilter,
+			keepNodeID: keepNodeID,
+			limit:      limit,
+		})
+	}
+}
+
+func (a *AppState) pivotToNodeID(targetID int, pushHistory bool, q *rpcQueues) {
 	if pushHistory && a.Detail != nil && a.Detail.Node.ID != targetID {
 		a.History = append(a.History, a.Detail.Node.ID)
 	}
 	for i, n := range a.Nodes {
 		if n.ID == targetID {
 			a.SelectedNodeIdx = i
-			a.loadSelectedDetail(rpc)
+			a.requestSelectedDetail(q)
 			return
 		}
 	}
 	// If filtered out, clear filters so the pivot target is visible
 	a.TypeFilter = ""
 	a.QueryFilter = ""
-	a.refreshSummaryAndNodes(rpc, targetID)
+	a.requestRefresh(q, targetID)
 }
 
-func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent) {
+func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 	m := a.Modal
 	if m == nil {
 		return
@@ -113,7 +209,7 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent) {
 				if m.DeleteKind == "edge" && a.Detail != nil {
 					keep = a.Detail.Node.ID
 				}
-				a.refreshSummaryAndNodes(rpc, keep)
+				a.requestRefresh(q, keep)
 			}
 		}
 		return
@@ -128,7 +224,7 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent) {
 			m.ActiveIdx = (m.ActiveIdx + 1) % len(m.Fields)
 		}
 		return
-	case KeyUp:
+	case KeyUp, KeyShiftTab:
 		if len(m.Fields) > 0 {
 			m.ActiveIdx = (m.ActiveIdx - 1 + len(m.Fields)) % len(m.Fields)
 		}
@@ -142,7 +238,7 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent) {
 		}
 		return
 	case KeyEnter:
-		a.submitModal(rpc)
+		a.submitModal(rpc, q)
 		return
 	case KeyRune:
 		if len(m.Fields) > 0 && ke.Rune >= 32 {
@@ -151,7 +247,7 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent) {
 	}
 }
 
-func (a *AppState) submitModal(rpc *RPCClient) {
+func (a *AppState) submitModal(rpc *RPCClient, q *rpcQueues) {
 	m := a.Modal
 	if m == nil {
 		return
@@ -171,8 +267,8 @@ func (a *AppState) submitModal(rpc *RPCClient) {
 	case ModalFilter:
 		a.QueryFilter = field(0)
 		a.Modal = nil
-		a.refreshSummaryAndNodes(rpc, focusID)
-		a.StatusMsg = "Filter applied"
+		a.StatusMsg = "Filtering nodes..."
+		a.requestRefresh(q, focusID)
 	case ModalAddNode:
 		nt, lbl, sev, note := field(0), field(1), field(2), field(3)
 		if nt == "" {
@@ -192,7 +288,7 @@ func (a *AppState) submitModal(rpc *RPCClient) {
 			return
 		}
 		a.StatusMsg = fmt.Sprintf("Added [%s] %s", n.NodeType, n.Label)
-		a.refreshSummaryAndNodes(rpc, n.ID)
+		a.requestRefresh(q, n.ID)
 	case ModalAddEdge:
 		if a.Detail == nil {
 			a.Modal = nil
@@ -214,7 +310,7 @@ func (a *AppState) submitModal(rpc *RPCClient) {
 			return
 		}
 		a.StatusMsg = fmt.Sprintf("Added edge %s --[%s]--> %s", srcSpec, strings.ToUpper(rel), dst)
-		a.refreshSummaryAndNodes(rpc, focusID)
+		a.requestRefresh(q, focusID)
 	case ModalAddEvent:
 		if a.Detail == nil {
 			a.Modal = nil
@@ -237,7 +333,7 @@ func (a *AppState) submitModal(rpc *RPCClient) {
 		}
 		a.InspectorTab = TabEvents
 		a.StatusMsg = "Event added to " + spec
-		a.refreshSummaryAndNodes(rpc, focusID)
+		a.requestRefresh(q, focusID)
 	case ModalAddTrace:
 		if a.Detail == nil {
 			a.Modal = nil
@@ -258,7 +354,7 @@ func (a *AppState) submitModal(rpc *RPCClient) {
 		}
 		a.InspectorTab = TabTraces
 		a.StatusMsg = "Added node to trace"
-		a.refreshSummaryAndNodes(rpc, focusID)
+		a.requestRefresh(q, focusID)
 	case ModalPathFind:
 		if a.Detail == nil {
 			a.Modal = nil
@@ -275,17 +371,21 @@ func (a *AppState) submitModal(rpc *RPCClient) {
 			return
 		}
 		src := a.Detail.Node.NodeKey
-		paths, err := rpc.FindPaths(src, dst, maxDepth, chrono)
 		a.Modal = nil
-		if err != nil {
-			a.StatusMsg = "Path error: " + err.Error()
-			return
-		}
-		a.Paths = paths
-		a.PathHeader = fmt.Sprintf("Paths from %s -> %s (%d found)", src, dst, len(paths))
+		a.LoadingPaths = true
 		a.InspectorTab = TabPaths
 		a.InspScroll = 0
-		a.StatusMsg = a.PathHeader
+		a.cachedInspLines = nil
+		a.StatusMsg = fmt.Sprintf("Searching paths %s -> %s...", src, dst)
+		if q != nil {
+			enqueueCmd(q.cmdReqCh, rpcCmd{
+				kind:     cmdFindPaths,
+				src:      src,
+				dst:      dst,
+				maxDepth: maxDepth,
+				chrono:   chrono,
+			})
+		}
 	case ModalNote:
 		if a.Detail == nil {
 			a.Modal = nil
@@ -299,7 +399,7 @@ func (a *AppState) submitModal(rpc *RPCClient) {
 		}
 		a.InspectorTab = TabInfo
 		a.StatusMsg = "Note saved"
-		a.refreshSummaryAndNodes(rpc, focusID)
+		a.requestRefresh(q, focusID)
 	case ModalExport:
 		format, outPath := strings.ToLower(field(0)), field(1)
 		if format == "" {
@@ -318,9 +418,9 @@ func (a *AppState) submitModal(rpc *RPCClient) {
 	}
 }
 
-func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent) {
+func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 	if a.Modal != nil {
-		a.handleModalKey(rpc, ke)
+		a.handleModalKey(rpc, ke, q)
 		return
 	}
 	if ke.Kind == KeyCtrlC {
@@ -329,16 +429,22 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent) {
 	}
 	a.StatusMsg = ""
 	switch ke.Kind {
-	case KeyTab:
+	case KeyTab, KeyRight:
 		a.FocusPane = (a.FocusPane + 1) % 3
+	case KeyShiftTab, KeyLeft:
+		a.FocusPane = (a.FocusPane + 2) % 3
 	case KeyUp:
-		a.moveSelection(rpc, -1)
+		a.moveSelection(q, -1)
 	case KeyDown:
-		a.moveSelection(rpc, 1)
-	case KeyPgUp:
-		a.moveSelection(rpc, -10)
-	case KeyPgDn:
-		a.moveSelection(rpc, 10)
+		a.moveSelection(q, 1)
+	case KeyPgUp, KeyCtrlU:
+		a.moveSelection(q, -10)
+	case KeyPgDn, KeyCtrlD:
+		a.moveSelection(q, 10)
+	case KeyHome:
+		a.jumpToEdge(q, false)
+	case KeyEnd:
+		a.jumpToEdge(q, true)
 	case KeyEnter:
 		if a.FocusPane == PaneGraph && len(a.GraphRows) > 0 && a.GraphSelIdx < len(a.GraphRows) {
 			gr := a.GraphRows[a.GraphSelIdx]
@@ -346,7 +452,7 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent) {
 			if !gr.Outward {
 				targetID = gr.Edge.SrcNodeID
 			}
-			a.pivotToNodeID(rpc, targetID, true)
+			a.pivotToNodeID(targetID, true, q)
 		} else if a.FocusPane == PaneNodes {
 			a.FocusPane = PaneGraph
 		}
@@ -355,40 +461,48 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent) {
 		case 'q':
 			a.Quit = true
 		case 'j':
-			a.moveSelection(rpc, 1)
+			a.moveSelection(q, 1)
 		case 'k':
-			a.moveSelection(rpc, -1)
+			a.moveSelection(q, -1)
+		case 'h':
+			a.FocusPane = (a.FocusPane + 2) % 3
+		case 'l':
+			a.FocusPane = (a.FocusPane + 1) % 3
+		case 'g':
+			a.jumpToEdge(q, false)
+		case 'G':
+			a.jumpToEdge(q, true)
 		case 'b':
 			if len(a.History) > 0 {
 				prev := a.History[len(a.History)-1]
 				a.History = a.History[:len(a.History)-1]
-				a.pivotToNodeID(rpc, prev, false)
+				a.pivotToNodeID(prev, false, q)
 			}
 		case 'r':
 			keep := 0
 			if a.Detail != nil {
 				keep = a.Detail.Node.ID
 			}
-			a.refreshSummaryAndNodes(rpc, keep)
-			a.StatusMsg = "Reloaded database"
+			a.StatusMsg = "Reloading database..."
+			a.requestRefresh(q, keep)
 		case '0':
 			a.TypeFilter = ""
-			a.refreshSummaryAndNodes(rpc, 0)
+			a.requestRefresh(q, 0)
 		case '1':
 			a.TypeFilter = "host"
-			a.refreshSummaryAndNodes(rpc, 0)
+			a.requestRefresh(q, 0)
 		case '2':
 			a.TypeFilter = "cred_user"
-			a.refreshSummaryAndNodes(rpc, 0)
+			a.requestRefresh(q, 0)
 		case '3':
 			a.TypeFilter = "artifact"
-			a.refreshSummaryAndNodes(rpc, 0)
+			a.requestRefresh(q, 0)
 		case '4':
 			a.TypeFilter = "ip_domain"
-			a.refreshSummaryAndNodes(rpc, 0)
+			a.requestRefresh(q, 0)
 		case '5':
 			a.TypeFilter = "other"
-			a.refreshSummaryAndNodes(rpc, 0)
+			a.requestRefresh(q, 0)
 		case 'E':
 			a.InspectorTab = TabEvents
 			a.InspScroll = 0
@@ -406,7 +520,7 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent) {
 				Kind:   ModalFilter,
 				Title:  "Filter Nodes",
 				Fields: []FormField{{Label: "Query", Value: a.QueryFilter}},
-				Hint:   "Matches label, type, or note. Empty clears filter.",
+				Hint:   "Matches label, type, or note across the full DB. Empty clears filter.",
 			}
 		case 'a':
 			a.Modal = &ModalState{
@@ -481,7 +595,7 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent) {
 					{Label: "Max Depth", Value: "6"},
 					{Label: "Chrono(y/n)", Value: "y"},
 				},
-				Hint: "Uses BFS directed shortest paths across the whole case DB.",
+				Hint: "Uses frontier BFS directed shortest paths across the case DB.",
 			}
 		case 'n':
 			if a.Detail == nil {
@@ -529,14 +643,17 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent) {
 	}
 }
 
-func (a *AppState) moveSelection(rpc *RPCClient, delta int) {
+func (a *AppState) moveSelection(q *rpcQueues, delta int) {
 	switch a.FocusPane {
 	case PaneNodes:
 		if len(a.Nodes) == 0 {
 			return
 		}
-		a.SelectedNodeIdx = maxInt(0, minInt(len(a.Nodes)-1, a.SelectedNodeIdx+delta))
-		a.loadSelectedDetail(rpc)
+		next := maxInt(0, minInt(len(a.Nodes)-1, a.SelectedNodeIdx+delta))
+		if next != a.SelectedNodeIdx {
+			a.SelectedNodeIdx = next
+			a.requestSelectedDetail(q)
+		}
 	case PaneGraph:
 		if len(a.GraphRows) == 0 {
 			return
@@ -544,6 +661,38 @@ func (a *AppState) moveSelection(rpc *RPCClient, delta int) {
 		a.GraphSelIdx = maxInt(0, minInt(len(a.GraphRows)-1, a.GraphSelIdx+delta))
 	case PaneInspector:
 		a.InspScroll += delta
+	}
+}
+
+func (a *AppState) jumpToEdge(q *rpcQueues, toEnd bool) {
+	switch a.FocusPane {
+	case PaneNodes:
+		if len(a.Nodes) == 0 {
+			return
+		}
+		next := 0
+		if toEnd {
+			next = len(a.Nodes) - 1
+		}
+		if next != a.SelectedNodeIdx {
+			a.SelectedNodeIdx = next
+			a.requestSelectedDetail(q)
+		}
+	case PaneGraph:
+		if len(a.GraphRows) == 0 {
+			return
+		}
+		if toEnd {
+			a.GraphSelIdx = len(a.GraphRows) - 1
+		} else {
+			a.GraphSelIdx = 0
+		}
+	case PaneInspector:
+		if toEnd {
+			a.InspScroll = 1 << 20
+		} else {
+			a.InspScroll = 0
+		}
 	}
 }
 
@@ -572,28 +721,220 @@ func main() {
 	}
 	defer term.Restore()
 
+	q := &rpcQueues{
+		detailReqCh: make(chan int, 1),
+		cmdReqCh:    make(chan rpcCmd, 8),
+	}
+	rpcResCh := make(chan rpcResult, 8)
+	stopWorker := make(chan struct{})
+	workerDone := make(chan struct{})
+
+	runCmd := func(cmd rpcCmd) rpcResult {
+		switch cmd.kind {
+		case cmdRefresh:
+			sum, err := rpc.Summary()
+			if err != nil {
+				return rpcResult{kind: resRefresh, seq: cmd.seq, err: err}
+			}
+			nodes, err := rpc.ListNodes(cmd.nodeType, cmd.query, cmd.limit)
+			if err != nil {
+				return rpcResult{kind: resRefresh, seq: cmd.seq, err: err}
+			}
+			return rpcResult{kind: resRefresh, seq: cmd.seq, summary: sum, nodes: nodes, keepNodeID: cmd.keepNodeID}
+		case cmdFindPaths:
+			paths, err := rpc.FindPaths(cmd.src, cmd.dst, cmd.maxDepth, cmd.chrono)
+			return rpcResult{kind: resPaths, src: cmd.src, dst: cmd.dst, paths: paths, err: err}
+		default:
+			return rpcResult{}
+		}
+	}
+
+	sendRes := func(res rpcResult) bool {
+		select {
+		case rpcResCh <- res:
+			return true
+		case <-stopWorker:
+			return false
+		}
+	}
+
+	go func() {
+		defer close(workerDone)
+		for {
+			// Prioritize explicit refresh / path commands over speculative detail fetches.
+			select {
+			case <-stopWorker:
+				return
+			case cmd := <-q.cmdReqCh:
+				if !sendRes(runCmd(cmd)) {
+					return
+				}
+				continue
+			default:
+			}
+			select {
+			case <-stopWorker:
+				return
+			case cmd := <-q.cmdReqCh:
+				if !sendRes(runCmd(cmd)) {
+					return
+				}
+			case nid := <-q.detailReqCh:
+				det, err := rpc.NodeDetail(nid)
+				if !sendRes(rpcResult{kind: resDetail, nodeID: nid, detail: det, err: err}) {
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		close(stopWorker)
+		select {
+		case <-workerDone:
+		case <-time.After(300 * time.Millisecond):
+		}
+	}()
+
+	keyCh, stopKeys := term.StartKeyReader()
+	defer stopKeys()
+	resizeCh := term.ResizeCh()
+
 	app := &AppState{
 		DBPath:       *dbPath,
 		FocusPane:    PaneNodes,
 		InspectorTab: TabEvents,
+		DetailCache:  make(map[int]*NodeDetail),
 	}
-	app.refreshSummaryAndNodes(rpc, 0)
-
+	// Render immediately before startup refresh finishes so large DBs never look frozen.
+	app.requestRefresh(q, 0)
 	w, h := term.Size()
 	_, _ = os.Stdout.WriteString(RenderScreen(app, w, h))
 
 	for !app.Quit {
 		dirty := false
-		if term.PollResize() {
+		select {
+		case <-resizeCh:
+			for {
+				select {
+				case <-resizeCh:
+				default:
+					goto drainedResize
+				}
+			}
+		drainedResize:
 			w, h = term.Size()
 			_, _ = os.Stdout.WriteString("\x1b[2J")
 			dirty = true
-		}
-		if ke, ok := term.ReadKey(); ok {
-			handleKey(app, rpc, ke)
+
+		case ke, ok := <-keyCh:
+			if !ok {
+				app.Quit = true
+				break
+			}
+			hadModal := app.Modal != nil
+			handleKey(app, rpc, ke, q)
+			// Coalesce up to 64 immediately queued keystrokes before rendering one frame.
+			for n := 0; n < 64 && !app.Quit; n++ {
+				if (app.Modal != nil) != hadModal {
+					break
+				}
+				select {
+				case nextKE, ok2 := <-keyCh:
+					if !ok2 {
+						app.Quit = true
+						break
+					}
+					handleKey(app, rpc, nextKE, q)
+				default:
+					n = 64
+				}
+			}
 			dirty = true
+
+		case res := <-rpcResCh:
+			switch res.kind {
+			case resRefresh:
+				if res.seq != app.refreshSeq {
+					// Stale refresh from an earlier filter/reload; ignore.
+					break
+				}
+				app.LoadingList = false
+				if res.err != nil {
+					app.StatusMsg = "Error loading graph: " + res.err.Error()
+					dirty = true
+					break
+				}
+				app.Summary = res.summary
+				app.Nodes = res.nodes
+				if len(res.nodes) == 0 {
+					app.SelectedNodeIdx = 0
+					app.Detail = nil
+					app.GraphRows = nil
+					app.LoadingNodeID = 0
+					app.cachedInspLines = nil
+					dirty = true
+					break
+				}
+				found := false
+				if res.keepNodeID > 0 {
+					for i, n := range res.nodes {
+						if n.ID == res.keepNodeID {
+							app.SelectedNodeIdx = i
+							found = true
+							break
+						}
+					}
+				}
+				if !found {
+					if app.SelectedNodeIdx >= len(res.nodes) {
+						app.SelectedNodeIdx = len(res.nodes) - 1
+					}
+					if app.SelectedNodeIdx < 0 {
+						app.SelectedNodeIdx = 0
+					}
+				}
+				app.requestSelectedDetail(q)
+				dirty = true
+
+			case resDetail:
+				if res.err != nil {
+					if app.LoadingNodeID == res.nodeID {
+						app.LoadingNodeID = 0
+					}
+					app.StatusMsg = "Error loading node detail: " + res.err.Error()
+					dirty = true
+					break
+				}
+				if res.detail != nil {
+					if len(app.DetailCache) >= 256 {
+						app.DetailCache = make(map[int]*NodeDetail)
+					}
+					app.DetailCache[res.nodeID] = res.detail
+				}
+				if len(app.Nodes) > 0 && app.SelectedNodeIdx >= 0 && app.SelectedNodeIdx < len(app.Nodes) &&
+					app.Nodes[app.SelectedNodeIdx].ID == res.nodeID {
+					app.applyDetail(res.detail)
+					dirty = true
+				}
+
+			case resPaths:
+				app.LoadingPaths = false
+				app.cachedInspLines = nil
+				if res.err != nil {
+					app.StatusMsg = "Path error: " + res.err.Error()
+					dirty = true
+					break
+				}
+				app.Paths = res.paths
+				app.PathHeader = fmt.Sprintf("Paths from %s -> %s (%d found)", res.src, res.dst, len(res.paths))
+				app.InspectorTab = TabPaths
+				app.InspScroll = 0
+				app.StatusMsg = app.PathHeader
+				dirty = true
+			}
 		}
-		if dirty {
+
+		if dirty && !app.Quit {
 			_, _ = os.Stdout.WriteString(RenderScreen(app, w, h))
 		}
 	}

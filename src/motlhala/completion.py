@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import os
+import re
 import sys
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from . import binlog_hunt, log_hunt, trace_hunt
+
+BASHRC_MARKER = "# >>> motlhala bash completion >>>"
+BASHRC_MARKER_END = "# <<< motlhala bash completion <<<"
 
 
 def _extract_parser_spec(parser: argparse.ArgumentParser) -> Tuple[List[str], Dict[str, List[str]]]:
@@ -82,6 +87,10 @@ def render_bash_completion() -> str:
 
     parts.extend(
         [
+            "    enable)",
+            '      COMPREPLY=( $(compgen -W "bash --disable --remove --no-bashrc --path --bashrc -h --help" -- "$cur") )',
+            "      return 0",
+            "      ;;",
             "    completion)",
             '      COMPREPLY=( $(compgen -W "bash -h --help" -- "$cur") )',
             "      return 0",
@@ -92,7 +101,7 @@ def render_bash_completion() -> str:
             "_motlhala_complete() {",
             '  local cur="${COMP_WORDS[COMP_CWORD]}"',
             "  if [[ $COMP_CWORD -eq 1 ]]; then",
-            '    COMPREPLY=( $(compgen -W "log binlog trace completion -V --version -h --help" -- "$cur") )',
+            '    COMPREPLY=( $(compgen -W "log binlog trace enable completion -V --version -h --help" -- "$cur") )',
             "    return 0",
             "  fi",
             '  _motlhala_complete_subcmd "${COMP_WORDS[1]}"',
@@ -123,6 +132,169 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Target shell ('bash').",
     )
     return parser
+
+
+def default_bash_completion_path() -> str:
+    """Return the XDG user bash-completion destination for motlhala."""
+    xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return os.path.join(xdg_data, "bash-completion", "completions", "motlhala")
+
+
+def _strip_bashrc_block(text: str) -> Tuple[str, bool]:
+    pattern = re.compile(
+        r"\n?" + re.escape(BASHRC_MARKER) + r".*?" + re.escape(BASHRC_MARKER_END) + r"\n?",
+        re.DOTALL,
+    )
+    new_text, count = pattern.subn("\n", text)
+    if count == 0:
+        return text, False
+    # Clean trailing extra blank lines introduced on removal while keeping final newline
+    new_text = re.sub(r"\n{3,}", "\n\n", new_text)
+    if new_text and not new_text.endswith("\n"):
+        new_text += "\n"
+    return new_text, True
+
+
+def enable_bash_completion(
+    *,
+    target_path: Optional[str] = None,
+    bashrc_path: Optional[str] = None,
+    update_bashrc: bool = True,
+) -> Tuple[str, bool]:
+    """Write Bash completion script and idempotently register it in ~/.bashrc."""
+    abs_target = os.path.abspath(os.path.expanduser(target_path or default_bash_completion_path()))
+    parent = os.path.dirname(abs_target)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(abs_target, "w", encoding="utf-8") as fh:
+        fh.write(render_bash_completion())
+
+    bashrc_updated = False
+    if update_bashrc:
+        abs_rc = os.path.abspath(os.path.expanduser(bashrc_path or "~/.bashrc"))
+        rc_parent = os.path.dirname(abs_rc)
+        if rc_parent:
+            os.makedirs(rc_parent, exist_ok=True)
+        existing = ""
+        if os.path.isfile(abs_rc):
+            with open(abs_rc, "r", encoding="utf-8", errors="replace") as fh:
+                existing = fh.read()
+        escaped_target = abs_target.replace("\\", "\\\\").replace('"', '\\"')
+        block = (
+            f"{BASHRC_MARKER}\n"
+            f'[ -f "{escaped_target}" ] && source "{escaped_target}"\n'
+            f"{BASHRC_MARKER_END}\n"
+        )
+        if BASHRC_MARKER in existing and BASHRC_MARKER_END in existing:
+            pattern = re.compile(
+                re.escape(BASHRC_MARKER) + r".*?" + re.escape(BASHRC_MARKER_END) + r"\n?",
+                re.DOTALL,
+            )
+            updated = pattern.sub(block, existing, count=1)
+        else:
+            sep = "" if (not existing or existing.endswith("\n")) else "\n"
+            sep2 = "" if not existing else "\n"
+            updated = existing + sep + sep2 + block
+        if updated != existing:
+            with open(abs_rc, "w", encoding="utf-8") as fh:
+                fh.write(updated)
+            bashrc_updated = True
+    return abs_target, bashrc_updated
+
+
+def disable_bash_completion(
+    *,
+    target_path: Optional[str] = None,
+    bashrc_path: Optional[str] = None,
+) -> Tuple[bool, bool]:
+    """Remove installed Bash completion file and strip its block from ~/.bashrc."""
+    abs_target = os.path.abspath(os.path.expanduser(target_path or default_bash_completion_path()))
+    removed_file = False
+    if os.path.isfile(abs_target):
+        os.remove(abs_target)
+        removed_file = True
+
+    updated_rc = False
+    abs_rc = os.path.abspath(os.path.expanduser(bashrc_path or "~/.bashrc"))
+    if os.path.isfile(abs_rc):
+        with open(abs_rc, "r", encoding="utf-8", errors="replace") as fh:
+            existing = fh.read()
+        cleaned, changed = _strip_bashrc_block(existing)
+        if changed:
+            with open(abs_rc, "w", encoding="utf-8") as fh:
+                fh.write(cleaned)
+            updated_rc = True
+    return removed_file, updated_rc
+
+
+def build_enable_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="motlhala enable",
+        description="Install and enable persistent Bash tab-completion for motlhala in one command.",
+    )
+    parser.add_argument(
+        "shell",
+        nargs="?",
+        default="bash",
+        choices=("bash",),
+        help="Target shell (default: bash).",
+    )
+    parser.add_argument(
+        "--disable",
+        "--remove",
+        dest="disable",
+        action="store_true",
+        help="Remove installed completion script and its ~/.bashrc hook.",
+    )
+    parser.add_argument(
+        "--no-bashrc",
+        action="store_true",
+        help="Write the XDG completion file without modifying ~/.bashrc.",
+    )
+    parser.add_argument(
+        "--path",
+        dest="target_path",
+        default=None,
+        metavar="FILE",
+        help="Custom destination path for the completion script.",
+    )
+    parser.add_argument(
+        "--bashrc",
+        dest="bashrc_path",
+        default=None,
+        metavar="FILE",
+        help="Custom rc file path (default: ~/.bashrc).",
+    )
+    return parser
+
+
+def main_enable(argv: Optional[List[str]] = None) -> int:
+    parser = build_enable_arg_parser()
+    args = parser.parse_args(argv)
+    if args.disable:
+        removed, updated_rc = disable_bash_completion(
+            target_path=args.target_path,
+            bashrc_path=args.bashrc_path,
+        )
+        print(
+            f"Disabled motlhala Bash completion "
+            f"(file removed: {'yes' if removed else 'no'}, rc updated: {'yes' if updated_rc else 'no'})."
+        )
+        return 0
+
+    abs_target, updated_rc = enable_bash_completion(
+        target_path=args.target_path,
+        bashrc_path=args.bashrc_path,
+        update_bashrc=not args.no_bashrc,
+    )
+    rc_label = os.path.abspath(os.path.expanduser(args.bashrc_path or "~/.bashrc"))
+    print(f"Installed Bash completion -> {abs_target}")
+    if not args.no_bashrc:
+        status = "updated" if updated_rc else "already configured"
+        print(f"Shell rc ({rc_label}): {status}")
+    print("Restart your terminal or run this once in your current shell:")
+    print(f'  source "{abs_target}"')
+    return 0
 
 
 def main(argv: Optional[List[str]] = None) -> int:

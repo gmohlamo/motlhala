@@ -14,6 +14,7 @@ import sys
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from . import log_hunt, trace_report, trace_rules
+from .progress import ProgressReporter
 from .trace_rules import (
     SEVERITY_RANK,
     ChainNode,
@@ -142,6 +143,12 @@ class TraceGraphDB:
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.execute("PRAGMA journal_mode = WAL")
         self.conn.execute("PRAGMA synchronous = NORMAL")
+        self.conn.execute("PRAGMA temp_store = MEMORY")
+        self.conn.execute("PRAGMA cache_size = -32768")
+        try:
+            self.conn.execute("PRAGMA mmap_size = 134217728")
+        except sqlite3.OperationalError:
+            pass
         self.fts5_enabled = False
         self._init_schema()
 
@@ -274,7 +281,16 @@ class TraceGraphDB:
             CREATE INDEX IF NOT EXISTS idx_nodes_type ON nodes(node_type);
             CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src_node_id);
             CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_node_id);
+            CREATE INDEX IF NOT EXISTS idx_edges_trace ON edges(trace_db_id);
+            CREATE INDEX IF NOT EXISTS idx_edges_src_ts ON edges(src_node_id, ts_epoch);
+            CREATE INDEX IF NOT EXISTS idx_edges_dst_ts ON edges(dst_node_id, ts_epoch);
+            CREATE INDEX IF NOT EXISTS idx_edges_src_ts_id ON edges(src_node_id, ts_epoch, id);
+            CREATE INDEX IF NOT EXISTS idx_edges_dst_ts_id ON edges(dst_node_id, ts_epoch, id);
+            CREATE INDEX IF NOT EXISTS idx_edges_src_trace ON edges(src_node_id, trace_db_id) WHERE trace_db_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_edges_dst_trace ON edges(dst_node_id, trace_db_id) WHERE trace_db_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_edges_src_dst_rel ON edges(src_node_id, dst_node_id, rel_type, ts_epoch);
             CREATE INDEX IF NOT EXISTS idx_trace_steps_tid ON trace_steps(trace_db_id);
+            CREATE INDEX IF NOT EXISTS idx_trace_steps_node ON trace_steps(node_id);
             CREATE INDEX IF NOT EXISTS idx_node_events_ev ON node_events(event_id);
             """
         )
@@ -449,6 +465,7 @@ class TraceGraphDB:
         events: Sequence[TraceEvent],
         *,
         record_ingestion: bool = True,
+        progress: Optional[ProgressReporter] = None,
     ) -> Dict[str, int]:
         """Persist a TraceReport + raw TraceEvents idempotently and derive nodes/edges/traces."""
         events_added = 0
@@ -456,6 +473,21 @@ class TraceGraphDB:
         findings_added = 0
         chains_added = 0
         ev_id_map: Dict[int, int] = {}
+        total_work = len(events) + len(report.chains) + len(report.findings)
+        done = 0
+
+        if progress is not None:
+            progress.start_phase(f"Updating {os.path.basename(self.db_path)}", total=total_work or None)
+
+        def _tick() -> None:
+            nonlocal done
+            done += 1
+            if progress is not None and (done & 255) == 0:
+                progress.update(
+                    f"+{events_added:,} events, +{findings_added:,} findings, +{chains_added:,} traces",
+                    current=done,
+                    total=total_work or None,
+                )
 
         with self.conn:
             for ev in events:
@@ -476,12 +508,14 @@ class TraceGraphDB:
                     events_added += 1
                 else:
                     events_skipped += 1
+                _tick()
 
             # Store chains/traces with deduplication by (kind, title, host, ordered event fingerprints)
             trace_code_to_db_id: Dict[str, int] = {}
             chain_ev_to_trace_db_id: Dict[int, int] = {}
 
             for ch in report.chains:
+                _tick()
                 node_ev_ids = [ev_id_map.get(n.event.event_id) for n in ch.nodes]
                 existing_trace = self.conn.execute(
                     "SELECT id, trace_id FROM traces WHERE kind = ? AND title = ? AND host = ? AND target = ?",
@@ -548,6 +582,7 @@ class TraceGraphDB:
 
             # Store findings & derive typed nodes and directed edges
             for f in report.findings:
+                _tick()
                 db_ev_id = ev_id_map.get(f.event.event_id)
                 if db_ev_id is None:
                     db_ev_id, _ = self._upsert_event(
@@ -650,6 +685,14 @@ class TraceGraphDB:
                     """,
                     (now_iso, json.dumps(report.inputs), events_added, events_skipped, findings_added, chains_added),
                 )
+
+        if progress is not None and total_work > 0:
+            progress.update(
+                f"+{events_added:,} events, +{findings_added:,} findings, +{chains_added:,} traces",
+                current=total_work,
+                total=total_work,
+                force=True,
+            )
 
         return {
             "events_added": events_added,
@@ -901,11 +944,13 @@ class TraceGraphDB:
     # Rescan support (keeps manual items & notes intact)
     # ------------------------------------------------------------------
 
-    def load_all_events(self) -> List[TraceEvent]:
+    def load_all_events(self, *, progress: Optional[ProgressReporter] = None) -> List[TraceEvent]:
+        if progress is not None:
+            progress.start_phase("Loading events from DB")
         rows = self.conn.execute(
             "SELECT * FROM events ORDER BY (ts_epoch IS NULL) ASC, ts_epoch ASC, id ASC"
         ).fetchall()
-        return [
+        events = [
             TraceEvent(
                 event_id=int(r["id"]),
                 ts=str(r["ts"]),
@@ -920,6 +965,9 @@ class TraceGraphDB:
             )
             for r in rows
         ]
+        if progress is not None:
+            progress.finish_phase(f"Loaded {len(events):,} event(s) from {os.path.basename(self.db_path)}")
+        return events
 
     def clear_auto_derived(self) -> None:
         """Remove auto-generated findings, edges, and traces while preserving all manual items & events."""
@@ -967,7 +1015,13 @@ class TraceGraphDB:
             "node_types": counts_by_type,
         }
 
-    def list_nodes(self, *, node_type: str = "", query: str = "") -> List[Dict[str, object]]:
+    def list_nodes(
+        self,
+        *,
+        node_type: str = "",
+        query: str = "",
+        limit: Optional[int] = None,
+    ) -> List[Dict[str, object]]:
         clauses: List[str] = []
         params: List[object] = []
         if node_type and node_type.lower() != "all":
@@ -986,23 +1040,47 @@ class TraceGraphDB:
             clauses.append("(LOWER(n.label) LIKE ? OR LOWER(n.node_type) LIKE ? OR LOWER(n.notes) LIKE ?)")
             params.extend([q_like, q_like, q_like])
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        limit_sql = ""
+        if limit is not None and limit > 0:
+            limit_sql = "LIMIT ?"
+            params.append(int(limit))
         sql = f"""
+            WITH in_deg AS (
+                SELECT dst_node_id AS node_id, COUNT(*) AS cnt FROM edges GROUP BY dst_node_id
+            ),
+            out_deg AS (
+                SELECT src_node_id AS node_id, COUNT(*) AS cnt FROM edges GROUP BY src_node_id
+            ),
+            ev_cnt AS (
+                SELECT node_id, COUNT(DISTINCT event_id) AS cnt FROM node_events GROUP BY node_id
+            ),
+            tr_links AS (
+                SELECT node_id, trace_db_id FROM trace_steps WHERE node_id IS NOT NULL
+                UNION
+                SELECT src_node_id AS node_id, trace_db_id FROM edges WHERE trace_db_id IS NOT NULL
+                UNION
+                SELECT dst_node_id AS node_id, trace_db_id FROM edges WHERE trace_db_id IS NOT NULL
+            ),
+            tr_cnt AS (
+                SELECT node_id, COUNT(DISTINCT trace_db_id) AS cnt FROM tr_links GROUP BY node_id
+            )
             SELECT
                 n.id, n.node_key, n.node_type, n.label, n.severity, n.notes, n.manual, n.first_seen, n.last_seen,
-                (SELECT COUNT(*) FROM edges e WHERE e.dst_node_id = n.id) AS in_degree,
-                (SELECT COUNT(*) FROM edges e WHERE e.src_node_id = n.id) AS out_degree,
-                (SELECT COUNT(DISTINCT ne.event_id) FROM node_events ne WHERE ne.node_id = n.id) AS event_count,
-                (SELECT COUNT(DISTINCT t_id) FROM (
-                    SELECT ts.trace_db_id AS t_id FROM trace_steps ts WHERE ts.node_id = n.id
-                    UNION
-                    SELECT e.trace_db_id AS t_id FROM edges e WHERE (e.src_node_id = n.id OR e.dst_node_id = n.id) AND e.trace_db_id IS NOT NULL
-                )) AS trace_count
+                COALESCE(idg.cnt, 0) AS in_degree,
+                COALESCE(odg.cnt, 0) AS out_degree,
+                COALESCE(evc.cnt, 0) AS event_count,
+                COALESCE(trc.cnt, 0) AS trace_count
             FROM nodes n
+            LEFT JOIN in_deg idg ON idg.node_id = n.id
+            LEFT JOIN out_deg odg ON odg.node_id = n.id
+            LEFT JOIN ev_cnt evc ON evc.node_id = n.id
+            LEFT JOIN tr_cnt trc ON trc.node_id = n.id
             {where_sql}
             ORDER BY
                 CASE n.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END ASC,
-                (in_degree + out_degree) DESC,
+                (COALESCE(idg.cnt, 0) + COALESCE(odg.cnt, 0)) DESC,
                 n.label ASC
+            {limit_sql}
         """
         return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
 
@@ -1028,58 +1106,145 @@ class TraceGraphDB:
             (f"%{low}%",),
         ).fetchone()
 
-    def _fetch_edge_rows(self, node_id: int, direction: str) -> List[Dict[str, object]]:
-        if direction == "out":
-            sql = """
-                SELECT e.id, e.src_node_id, e.rel_type, e.dst_node_id, e.event_id, e.trace_db_id,
-                       e.ts, e.ts_epoch, e.severity, e.notes, e.manual,
-                       sn.node_type AS src_type, sn.label AS src_label,
-                       dn.node_type AS dst_type, dn.label AS dst_label,
-                       ev.text AS event_text, t.trace_id AS trace_code
-                FROM edges e
-                JOIN nodes sn ON sn.id = e.src_node_id
-                JOIN nodes dn ON dn.id = e.dst_node_id
-                LEFT JOIN events ev ON ev.id = e.event_id
-                LEFT JOIN traces t ON t.id = e.trace_db_id
-                WHERE e.src_node_id = ?
-                ORDER BY (e.ts_epoch IS NULL) ASC, e.ts_epoch ASC, e.id ASC
-            """
+    def _fetch_edge_rows(
+        self,
+        node_id: int,
+        direction: str,
+        *,
+        limit: Optional[int] = None,
+        include_event_text: bool = True,
+    ) -> List[Dict[str, object]]:
+        where_col = "e.src_node_id" if direction == "out" else "e.dst_node_id"
+        if include_event_text:
+            ev_col = "ev.text AS event_text"
+            ev_join = "LEFT JOIN events ev ON ev.id = e.event_id"
         else:
-            sql = """
-                SELECT e.id, e.src_node_id, e.rel_type, e.dst_node_id, e.event_id, e.trace_db_id,
-                       e.ts, e.ts_epoch, e.severity, e.notes, e.manual,
-                       sn.node_type AS src_type, sn.label AS src_label,
-                       dn.node_type AS dst_type, dn.label AS dst_label,
-                       ev.text AS event_text, t.trace_id AS trace_code
-                FROM edges e
-                JOIN nodes sn ON sn.id = e.src_node_id
-                JOIN nodes dn ON dn.id = e.dst_node_id
-                LEFT JOIN events ev ON ev.id = e.event_id
-                LEFT JOIN traces t ON t.id = e.trace_db_id
-                WHERE e.dst_node_id = ?
-                ORDER BY (e.ts_epoch IS NULL) ASC, e.ts_epoch ASC, e.id ASC
+            ev_col = "'' AS event_text"
+            ev_join = ""
+        base_select = f"""
+            SELECT e.id, e.src_node_id, e.rel_type, e.dst_node_id, e.event_id, e.trace_db_id,
+                   e.ts, e.ts_epoch, e.severity, e.notes, e.manual,
+                   sn.node_type AS src_type, sn.label AS src_label,
+                   dn.node_type AS dst_type, dn.label AS dst_label,
+                   {ev_col}, t.trace_id AS trace_code
+            FROM edges e
+            JOIN nodes sn ON sn.id = e.src_node_id
+            JOIN nodes dn ON dn.id = e.dst_node_id
+            {ev_join}
+            LEFT JOIN traces t ON t.id = e.trace_db_id
+        """
+        if limit is not None and limit > 0:
+            lim = int(limit)
+            # Two index-ordered queries avoid USE TEMP B-TREE FOR ORDER BY on (ts_epoch IS NULL)
+            dated_sql = f"""
+                {base_select}
+                WHERE {where_col} = ? AND e.ts_epoch IS NOT NULL
+                ORDER BY e.ts_epoch ASC, e.id ASC
+                LIMIT ?
             """
+            rows = [dict(r) for r in self.conn.execute(dated_sql, (node_id, lim)).fetchall()]
+            if len(rows) < lim:
+                undated_sql = f"""
+                    {base_select}
+                    WHERE {where_col} = ? AND e.ts_epoch IS NULL
+                    ORDER BY e.id ASC
+                    LIMIT ?
+                """
+                rows.extend(dict(r) for r in self.conn.execute(undated_sql, (node_id, lim - len(rows))).fetchall())
+            return rows
+
+        sql = f"""
+            {base_select}
+            WHERE {where_col} = ?
+            ORDER BY (e.ts_epoch IS NULL) ASC, e.ts_epoch ASC, e.id ASC
+        """
         return [dict(r) for r in self.conn.execute(sql, (node_id,)).fetchall()]
 
-    def get_node_detail(self, node_ref: object) -> Optional[Dict[str, object]]:
+    def get_node_detail(
+        self,
+        node_ref: object,
+        *,
+        edge_limit: int = 300,
+        event_limit: int = 200,
+        trace_limit: int = 50,
+    ) -> Optional[Dict[str, object]]:
         nrow = self._resolve_node_row(node_ref)
         if nrow is None:
             return None
         nid = int(nrow["id"])
-        inbound = self._fetch_edge_rows(nid, "in")
-        outbound = self._fetch_edge_rows(nid, "out")
-        ev_rows = self.conn.execute(
-            """
-            SELECT DISTINCT ev.id, ev.ts, ev.host, ev.source, ev.file, ev.line_no, ev.text, ev.manual, ev.notes,
-                   ne.role
-            FROM node_events ne
-            JOIN events ev ON ev.id = ne.event_id
-            WHERE ne.node_id = ?
-            ORDER BY (ev.ts_epoch IS NULL) ASC, ev.ts_epoch ASC, ev.id ASC
-            LIMIT 200
-            """,
-            (nid,),
-        ).fetchall()
+        total_inbound = int(
+            self.conn.execute("SELECT COUNT(*) FROM edges WHERE dst_node_id = ?", (nid,)).fetchone()[0]
+        )
+        total_outbound = int(
+            self.conn.execute("SELECT COUNT(*) FROM edges WHERE src_node_id = ?", (nid,)).fetchone()[0]
+        )
+        total_events = int(
+            self.conn.execute("SELECT COUNT(*) FROM node_events WHERE node_id = ?", (nid,)).fetchone()[0]
+        )
+        inbound = self._fetch_edge_rows(nid, "in", limit=edge_limit, include_event_text=False)
+        outbound = self._fetch_edge_rows(nid, "out", limit=edge_limit, include_event_text=False)
+        ev_lim = max(0, int(event_limit))
+        if total_events <= 5000:
+            ev_rows = [
+                dict(r)
+                for r in self.conn.execute(
+                    """
+                    SELECT DISTINCT ev.id, ev.ts, ev.host, ev.source, ev.file, ev.line_no,
+                           SUBSTR(ev.text, 1, 1000) AS text, ev.manual, ev.notes, ne.role
+                    FROM node_events ne
+                    JOIN events ev ON ev.id = ne.event_id
+                    WHERE ne.node_id = ?
+                    ORDER BY (ev.ts_epoch IS NULL) ASC, ev.ts_epoch ASC, ev.id ASC
+                    LIMIT ?
+                    """,
+                    (nid, ev_lim),
+                ).fetchall()
+            ]
+        elif ev_lim > 0:
+            # Covering-index-only cap on giant hubs before hydrating event rows
+            id_role_rows = self.conn.execute(
+                """
+                SELECT ne.event_id, MIN(ne.role) AS role
+                FROM node_events ne
+                WHERE ne.node_id = ?
+                GROUP BY ne.event_id
+                ORDER BY ne.event_id ASC
+                LIMIT ?
+                """,
+                (nid, ev_lim),
+            ).fetchall()
+            ev_roles = {int(r["event_id"]): str(r["role"]) for r in id_role_rows}
+            if ev_roles:
+                ev_ids = list(ev_roles.keys())
+                ev_ph = ",".join("?" for _ in ev_ids)
+                raw_ev = self.conn.execute(
+                    f"""
+                    SELECT id, ts, ts_epoch, host, source, file, line_no,
+                           SUBSTR(text, 1, 1000) AS text, manual, notes
+                    FROM events
+                    WHERE id IN ({ev_ph})
+                    """,
+                    ev_ids,
+                ).fetchall()
+                ev_rows = []
+                for r in raw_ev:
+                    d = dict(r)
+                    d["role"] = ev_roles.get(int(d["id"]), "")
+                    ev_rows.append(d)
+                ev_rows.sort(
+                    key=lambda d: (
+                        1 if d.get("ts_epoch") is None else 0,
+                        float(d["ts_epoch"]) if d.get("ts_epoch") is not None else 0.0,
+                        int(d["id"]),
+                    )
+                )
+                for d in ev_rows:
+                    d.pop("ts_epoch", None)
+            else:
+                ev_rows = []
+        else:
+            ev_rows = []
+
         trace_ids = sorted(
             {
                 int(r[0])
@@ -1087,37 +1252,51 @@ class TraceGraphDB:
                     """
                     SELECT ts.trace_db_id FROM trace_steps ts WHERE ts.node_id = ?
                     UNION
-                    SELECT e.trace_db_id FROM edges e WHERE (e.src_node_id = ? OR e.dst_node_id = ?) AND e.trace_db_id IS NOT NULL
+                    SELECT e.trace_db_id FROM edges e WHERE e.src_node_id = ? AND e.trace_db_id IS NOT NULL
+                    UNION
+                    SELECT e.trace_db_id FROM edges e WHERE e.dst_node_id = ? AND e.trace_db_id IS NOT NULL
                     """,
                     (nid, nid, nid),
                 ).fetchall()
             }
-        )
+        )[: max(0, int(trace_limit))]
+
         traces_out: List[Dict[str, object]] = []
-        for tdb_id in trace_ids:
-            tr = self.conn.execute("SELECT * FROM traces WHERE id = ?", (tdb_id,)).fetchone()
-            if tr is None:
-                continue
-            steps = self.conn.execute(
-                """
-                SELECT ts.step_index, ts.stage, ts.rule_id, ts.severity, ts.summary,
-                       ev.ts AS event_ts, ev.text AS event_text, ev.host AS event_host
+        if trace_ids:
+            placeholders = ",".join("?" for _ in trace_ids)
+            tr_rows = self.conn.execute(
+                f"SELECT * FROM traces WHERE id IN ({placeholders}) ORDER BY id ASC",
+                trace_ids,
+            ).fetchall()
+            step_rows = self.conn.execute(
+                f"""
+                SELECT ts.trace_db_id, ts.step_index, ts.stage, ts.rule_id, ts.severity, ts.summary,
+                       ev.ts AS event_ts, SUBSTR(ev.text, 1, 500) AS event_text, ev.host AS event_host
                 FROM trace_steps ts
                 LEFT JOIN events ev ON ev.id = ts.event_id
-                WHERE ts.trace_db_id = ?
-                ORDER BY ts.step_index ASC
+                WHERE ts.trace_db_id IN ({placeholders})
+                ORDER BY ts.trace_db_id ASC, ts.step_index ASC
                 """,
-                (tdb_id,),
+                trace_ids,
             ).fetchall()
-            td = dict(tr)
-            td["steps"] = [dict(s) for s in steps]
-            traces_out.append(td)
+            steps_by_tid: Dict[int, List[Dict[str, object]]] = {}
+            for s in step_rows:
+                sd = dict(s)
+                tid_k = int(sd.pop("trace_db_id"))
+                steps_by_tid.setdefault(tid_k, []).append(sd)
+            for tr in tr_rows:
+                td = dict(tr)
+                td["steps"] = steps_by_tid.get(int(tr["id"]), [])
+                traces_out.append(td)
 
         return {
             "node": dict(nrow),
             "inbound_edges": inbound,
             "outbound_edges": outbound,
-            "events": [dict(r) for r in ev_rows],
+            "total_inbound": total_inbound,
+            "total_outbound": total_outbound,
+            "total_events": total_events,
+            "events": ev_rows,
             "traces": traces_out,
         }
 
@@ -1187,58 +1366,102 @@ class TraceGraphDB:
         if src_id == dst_id:
             return []
 
-        all_edges = self.conn.execute(
-            """
+        adj_cache: Dict[int, List[Tuple[int, int, Optional[float]]]] = {}
+        raw_paths: List[List[int]] = []
+        # BFS over (current_node_id, visited_nodes_set, edge_id_path, last_ts_epoch)
+        q: deque[Tuple[int, Set[int], List[int], Optional[float]]] = deque(
+            [(src_id, {src_id}, [], None)]
+        )
+        max_expansions = 20_000
+        expansions = 0
+        depth_cap = max(1, max_depth)
+
+        while q and len(raw_paths) < max_paths and expansions < max_expansions:
+            cur_id, visited, path_ids, last_ep = q.popleft()
+            expansions += 1
+            if len(path_ids) >= depth_cap:
+                continue
+
+            if chronological and last_ep is not None:
+                # Filter directly in SQLite using idx_edges_src_dst_rel
+                nbr_rows = self.conn.execute(
+                    """
+                    SELECT id, dst_node_id, MIN(ts_epoch) AS ts_epoch
+                    FROM edges
+                    WHERE src_node_id = ? AND (ts_epoch IS NULL OR ts_epoch >= ?)
+                    GROUP BY dst_node_id, rel_type
+                    """,
+                    (cur_id, float(last_ep)),
+                ).fetchall()
+                neighbors = [
+                    (int(r["id"]), int(r["dst_node_id"]), float(r["ts_epoch"]) if r["ts_epoch"] is not None else None)
+                    for r in nbr_rows
+                ]
+            else:
+                cached = adj_cache.get(cur_id)
+                if cached is None:
+                    nbr_rows = self.conn.execute(
+                        """
+                        SELECT id, dst_node_id, MIN(ts_epoch) AS ts_epoch
+                        FROM edges
+                        WHERE src_node_id = ?
+                        GROUP BY dst_node_id, rel_type
+                        """,
+                        (cur_id,),
+                    ).fetchall()
+                    cached = [
+                        (int(r["id"]), int(r["dst_node_id"]), float(r["ts_epoch"]) if r["ts_epoch"] is not None else None)
+                        for r in nbr_rows
+                    ]
+                    adj_cache[cur_id] = cached
+                neighbors = cached
+
+            for edge_id, nxt_id, ep in neighbors:
+                if nxt_id in visited:
+                    continue
+                new_path = [*path_ids, edge_id]
+                if nxt_id == dst_id:
+                    raw_paths.append(new_path)
+                    if len(raw_paths) >= max_paths:
+                        break
+                    continue
+                next_ep = ep if ep is not None else last_ep
+                q.append((nxt_id, visited | {nxt_id}, new_path, next_ep))
+
+        if not raw_paths:
+            return []
+
+        unique_eids = sorted({eid for p in raw_paths for eid in p})
+        ph = ",".join("?" for _ in unique_eids)
+        hydrated_rows = self.conn.execute(
+            f"""
             SELECT e.id, e.src_node_id, e.rel_type, e.dst_node_id, e.ts, e.ts_epoch, e.severity,
                    sn.node_type AS src_type, sn.label AS src_label,
                    dn.node_type AS dst_type, dn.label AS dst_label,
-                   ev.text AS event_text, t.trace_id AS trace_code
+                   SUBSTR(ev.text, 1, 500) AS event_text, t.trace_id AS trace_code
             FROM edges e
             JOIN nodes sn ON sn.id = e.src_node_id
             JOIN nodes dn ON dn.id = e.dst_node_id
             LEFT JOIN events ev ON ev.id = e.event_id
             LEFT JOIN traces t ON t.id = e.trace_db_id
-            ORDER BY (e.ts_epoch IS NULL) ASC, e.ts_epoch ASC, e.id ASC
-            """
+            WHERE e.id IN ({ph})
+            """,
+            unique_eids,
         ).fetchall()
-        adj: Dict[int, List[Dict[str, object]]] = {}
-        for r in all_edges:
-            d = dict(r)
-            adj.setdefault(int(d["src_node_id"]), []).append(d)
+        edge_map = {int(r["id"]): dict(r) for r in hydrated_rows}
 
-        results: List[Dict[str, object]] = []
-        # BFS over (current_node_id, visited_nodes_set, path_edges, last_ts_epoch)
-        q: deque[Tuple[int, Set[int], List[Dict[str, object]], Optional[float]]] = deque(
-            [(src_id, {src_id}, [], None)]
-        )
-        while q and len(results) < max_paths:
-            cur_id, visited, path, last_ep = q.popleft()
-            if len(path) >= max(1, max_depth):
-                continue
-            for edge in adj.get(cur_id, ()):
-                nxt_id = int(edge["dst_node_id"])
-                if nxt_id in visited:
-                    continue
-                ep = edge.get("ts_epoch")
-                if chronological and last_ep is not None and ep is not None and float(ep) < float(last_ep):
-                    continue
-                new_path = [*path, edge]
-                if nxt_id == dst_id:
-                    results.append(
-                        {
-                            "hops": len(new_path),
-                            "src": f"{src['node_type']}:{src['label']}",
-                            "dst": f"{dst['node_type']}:{dst['label']}",
-                            "chronological": chronological,
-                            "edges": new_path,
-                        }
-                    )
-                    if len(results) >= max_paths:
-                        break
-                    continue
-                next_ep = float(ep) if ep is not None else last_ep
-                q.append((nxt_id, visited | {nxt_id}, new_path, next_ep))
-        return results
+        src_lbl = f"{src['node_type']}:{src['label']}"
+        dst_lbl = f"{dst['node_type']}:{dst['label']}"
+        return [
+            {
+                "hops": len(eids),
+                "src": src_lbl,
+                "dst": dst_lbl,
+                "chronological": chronological,
+                "edges": [edge_map[eid] for eid in eids if eid in edge_map],
+            }
+            for eids in raw_paths
+        ]
 
     def export_report(self, *, title: str = "Motlhala Case Graph") -> TraceReport:
         """Reconstruct a TraceReport from stored DB tables for CSV/Typst/Markdown/JSON export."""
@@ -1388,9 +1611,11 @@ def serve_rpc(db_path: str) -> int:
                 elif method == "summary":
                     result = db.get_graph_summary()
                 elif method == "list_nodes":
+                    lim_raw = params.get("limit")
                     result = db.list_nodes(
                         node_type=str(params.get("node_type") or ""),
                         query=str(params.get("query") or ""),
+                        limit=int(lim_raw) if lim_raw else None,
                     )
                 elif method == "node_detail":
                     ref = params.get("node_id") if params.get("node_id") is not None else params.get("node_ref")

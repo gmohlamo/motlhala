@@ -87,12 +87,24 @@ type AppState struct {
 
 	FocusPane    PaneID
 	InspectorTab InspectorTab
-	Detail       *NodeDetail
-	History      []int
+	Detail        *NodeDetail
+	DetailCache   map[int]*NodeDetail
+	LoadingNodeID int
+	LoadingList   bool
+	LoadingPaths  bool
+	refreshSeq    int
+	History       []int
 	GraphRows    []GraphRow
 	GraphSelIdx  int
 	GraphScroll  int
 	InspScroll   int
+
+	cachedInspDetail *NodeDetail
+	cachedInspTab    InspectorTab
+	cachedInspWidth  int
+	cachedInspPaths  int
+	cachedInspPathH  string
+	cachedInspLines  []string
 
 	Paths      []PathResult
 	PathHeader string
@@ -184,8 +196,21 @@ func buildGraphRows(detail *NodeDetail) []GraphRow {
 }
 
 func (a *AppState) buildInspectorLines(width int) []string {
+	if a.cachedInspLines != nil &&
+		a.cachedInspDetail == a.Detail &&
+		a.cachedInspTab == a.InspectorTab &&
+		a.cachedInspWidth == width &&
+		(a.InspectorTab != TabPaths || (!a.LoadingPaths && a.cachedInspPaths == len(a.Paths) && a.cachedInspPathH == a.PathHeader)) {
+		return a.cachedInspLines
+	}
 	var out []string
+	if a.InspectorTab == TabPaths && a.LoadingPaths {
+		return []string{"Searching attack paths..."}
+	}
 	if a.Detail == nil {
+		if a.LoadingList {
+			return []string{"Loading case graph..."}
+		}
 		return []string{"No node selected. Press 'a' to add a node or ingest logs with --db."}
 	}
 	n := a.Detail.Node
@@ -210,6 +235,9 @@ func (a *AppState) buildInspectorLines(width int) []string {
 			if ev.Notes != "" {
 				out = append(out, ansiMagenta+"  NOTE: "+clipRunes(ev.Notes, maxInt(10, width-8))+ansiReset)
 			}
+		}
+		if a.Detail.TotalEvents > len(a.Detail.Events) {
+			out = append(out, ansiDim+fmt.Sprintf("  (showing %d of %d linked events)", len(a.Detail.Events), a.Detail.TotalEvents)+ansiReset)
 		}
 	case TabTraces:
 		if len(a.Detail.Traces) == 0 {
@@ -274,7 +302,11 @@ func (a *AppState) buildInspectorLines(width int) []string {
 		}
 		out = append(out, fmt.Sprintf("Origin   : %s", manualStr))
 		out = append(out, fmt.Sprintf("Seen     : %s  ..  %s", emptyDash(n.FirstSeen), emptyDash(n.LastSeen)))
-		out = append(out, fmt.Sprintf("Counts   : in=%d out=%d events=%d traces=%d", len(a.Detail.InboundEdges), len(a.Detail.OutboundEdges), len(a.Detail.Events), len(a.Detail.Traces)))
+		evCntStr := fmt.Sprintf("%d", len(a.Detail.Events))
+		if a.Detail.TotalEvents > len(a.Detail.Events) {
+			evCntStr = fmt.Sprintf("%d/%d", len(a.Detail.Events), a.Detail.TotalEvents)
+		}
+		out = append(out, fmt.Sprintf("Counts   : in=%d out=%d events=%s traces=%d", len(a.Detail.InboundEdges), len(a.Detail.OutboundEdges), evCntStr, len(a.Detail.Traces)))
 		out = append(out, "Notes    :")
 		if n.Notes == "" {
 			out = append(out, ansiDim+"  (none — press 'n' to edit)"+ansiReset)
@@ -284,6 +316,12 @@ func (a *AppState) buildInspectorLines(width int) []string {
 			}
 		}
 	}
+	a.cachedInspDetail = a.Detail
+	a.cachedInspTab = a.InspectorTab
+	a.cachedInspWidth = width
+	a.cachedInspPaths = len(a.Paths)
+	a.cachedInspPathH = a.PathHeader
+	a.cachedInspLines = out
 	return out
 }
 
@@ -340,6 +378,11 @@ func RenderScreen(a *AppState, w, h int) string {
 		leftBorder = ansiCyan + ansiBold
 	}
 	leftHdr := fmt.Sprintf(" Nodes (%d) [0-5 type, / find] ", len(a.Nodes))
+	if a.LoadingList {
+		leftHdr = " Loading nodes... "
+	} else if a.TypeFilter == "" && a.QueryFilter == "" && a.Summary.Nodes > len(a.Nodes) {
+		leftHdr = fmt.Sprintf(" Nodes (%d/%d) [/ find] ", len(a.Nodes), a.Summary.Nodes)
+	}
 	leftLines[0] = leftBorder + padRunes(leftHdr, leftW) + ansiReset
 	listVisible := bodyH - 1
 	if a.SelectedNodeIdx < a.NodeScroll {
@@ -380,9 +423,23 @@ func RenderScreen(a *AppState, w, h int) string {
 		graphBorder = ansiCyan + ansiBold
 	}
 	gHdr := " Graph Neighborhood (Enter=pivot, b=back) "
-	if a.Detail != nil {
+	if a.LoadingNodeID != 0 && (a.Detail == nil || a.Detail.Node.ID != a.LoadingNodeID) {
+		lbl := ""
+		if a.SelectedNodeIdx >= 0 && a.SelectedNodeIdx < len(a.Nodes) && a.Nodes[a.SelectedNodeIdx].ID == a.LoadingNodeID {
+			lbl = " " + a.Nodes[a.SelectedNodeIdx].Label
+		}
+		gHdr = fmt.Sprintf(" Loading node detail%s... ", lbl)
+	} else if a.Detail != nil {
 		b, _ := typeBadge(a.Detail.Node.NodeType)
-		gHdr = fmt.Sprintf(" Focus: [%s] %s  (in:%d out:%d | Enter=pivot b=back) ", b, a.Detail.Node.Label, len(a.Detail.InboundEdges), len(a.Detail.OutboundEdges))
+		inS := fmt.Sprintf("%d", len(a.Detail.InboundEdges))
+		if a.Detail.TotalInbound > len(a.Detail.InboundEdges) {
+			inS = fmt.Sprintf("%d/%d", len(a.Detail.InboundEdges), a.Detail.TotalInbound)
+		}
+		outS := fmt.Sprintf("%d", len(a.Detail.OutboundEdges))
+		if a.Detail.TotalOutbound > len(a.Detail.OutboundEdges) {
+			outS = fmt.Sprintf("%d/%d", len(a.Detail.OutboundEdges), a.Detail.TotalOutbound)
+		}
+		gHdr = fmt.Sprintf(" Focus: [%s] %s  (in:%s out:%s | Enter=pivot b=back) ", b, a.Detail.Node.Label, inS, outS)
 	}
 	graphLines[0] = graphBorder + padRunes(gHdr, rightW) + ansiReset
 	gVis := graphH - 1
@@ -508,7 +565,7 @@ func RenderScreen(a *AppState, w, h int) string {
 	// Bottom keybindings / status bar
 	foot := a.StatusMsg
 	if foot == "" {
-		foot = " Tab:pane | Enter:pivot | b:back | a:node e:edge v:event t:trace p:path n:note d:del x:export | /:find | ?:help | q:quit "
+		foot = " Tab/h/l:pane | j/k:move | g/G:top/bot | Enter:pivot b:back | a/e/v/t/p/n/d/x | /:find ?:help q:quit "
 	}
 	sb.WriteString(ansiBgHdr + padRunes(foot, w) + ansiReset)
 
@@ -529,8 +586,11 @@ func renderModal(sb *strings.Builder, m *ModalState, w, h int) {
 	if m.Kind == ModalHelp {
 		content = []string{
 			"Navigation:",
-			"  Tab            Cycle panes (Nodes -> Graph -> Inspector)",
+			"  Tab/Shift+Tab  Cycle panes (Nodes <-> Graph <-> Inspector)",
+			"  Left/Right h/l Switch active pane",
 			"  Up/Down, j/k   Move selection or scroll inspector",
+			"  PgUp/PgDn      Jump 10 rows (also Ctrl+U / Ctrl+D)",
+			"  Home/End, g/G  Jump to top / bottom of active pane",
 			"  Enter          Pivot to selected neighbor node in Graph pane",
 			"  b              Navigate back in pivot history",
 			"  0..5           Filter node type (0:All 1:Host 2:Cred 3:Artf 4:IP 5:Other)",

@@ -11,6 +11,11 @@ import sys
 import tempfile
 from typing import Deque, Dict, Iterator, List, Optional, Sequence, Tuple
 
+if __package__:
+    from .progress import ProgressReporter, format_bytes
+else:
+    from progress import ProgressReporter, format_bytes  # type: ignore[no-redef]
+
 try:
     csv.field_size_limit(min(sys.maxsize, 100 * 1024 * 1024))
 except OverflowError:
@@ -170,17 +175,23 @@ def _iter_csv_rows_with_stats(
     encoding: str = "utf-8-sig",
     max_multiline_lines: int = 64,
     report: Optional[CsvBreakReport] = None,
+    progress: Optional[ProgressReporter] = None,
+    progress_label: str = "",
+    file_size: int = 0,
 ) -> Iterator[List[str]]:
     """Yield header row then data rows from a CSV, recovering from common breaks and recording stats."""
     with open(csv_path, "r", encoding=encoding, errors="replace", newline="") as fh:
         pending: Deque[Tuple[str, bool]] = deque()
+        bytes_seen = 0
 
         def _next_raw() -> Tuple[Optional[str], bool]:
+            nonlocal bytes_seen
             if pending:
                 return pending.popleft()
             ln = fh.readline()
             if not ln:
                 return None, False
+            bytes_seen += len(ln)
             has_nul = "\x00" in ln
             return (ln.replace("\x00", "") if has_nul else ln), has_nul
 
@@ -255,6 +266,14 @@ def _iter_csv_rows_with_stats(
             if not raw_ln.strip():
                 continue
             row_num += 1
+            if progress is not None and (row_num & 2047) == 0:
+                cur_b = min(bytes_seen, file_size) if file_size else None
+                det = (
+                    f"{row_num:,} rows ({format_bytes(cur_b)}/{format_bytes(file_size)})"
+                    if file_size and cur_b is not None
+                    else f"{row_num:,} rows"
+                )
+                progress.update(det, current=cur_b, total=file_size or None)
             reasons: List[str] = ["nul-byte"] if had_nul else []
 
             # 1. Fast RFC-4180 strict single-line parse
@@ -380,12 +399,29 @@ def inspect_csv_breaks(
     *,
     delimiter: Optional[str] = None,
     encoding: str = "utf-8-sig",
+    progress: Optional[ProgressReporter] = None,
 ) -> CsvBreakReport:
     """Scan a CSV/TSV file and return a CsvBreakReport summarizing any formatting breaks."""
     delim = delimiter or _detect_csv_delimiter(csv_path, encoding=encoding)
+    try:
+        fsize = os.path.getsize(csv_path)
+    except OSError:
+        fsize = 0
+    base = os.path.basename(csv_path)
+    if progress is not None:
+        progress.start_phase(f"Checking CSV {base}", total=fsize or None)
     report = CsvBreakReport(path=os.path.abspath(csv_path), delimiter=delim, headers=[])
-    for _ in _iter_csv_rows_with_stats(csv_path, delimiter=delim, encoding=encoding, report=report):
+    for _ in _iter_csv_rows_with_stats(
+        csv_path,
+        delimiter=delim,
+        encoding=encoding,
+        report=report,
+        progress=progress,
+        file_size=fsize,
+    ):
         pass
+    if progress is not None:
+        progress.finish_phase(f"Checked CSV {base}: {report.summary_text()}")
     return report
 
 
@@ -396,11 +432,17 @@ def clean_csv_file(
     in_place: bool = False,
     delimiter: Optional[str] = None,
     encoding: str = "utf-8-sig",
+    progress: Optional[ProgressReporter] = None,
 ) -> Tuple[str, CsvBreakReport]:
     """Repair a broken CSV/TSV into a strict RFC-4180 UTF-8 file and return (output_path, report)."""
     if not os.path.isfile(csv_path):
         raise FileNotFoundError(f"CSV file not found: {csv_path}")
     abs_in = os.path.abspath(csv_path)
+    try:
+        fsize = os.path.getsize(abs_in)
+    except OSError:
+        fsize = 0
+    base = os.path.basename(abs_in)
     delim = delimiter or _detect_csv_delimiter(abs_in, encoding=encoding)
     if in_place:
         dst_path = abs_in
@@ -411,6 +453,8 @@ def clean_csv_file(
     dst_dir = os.path.dirname(dst_path) or "."
     os.makedirs(dst_dir, exist_ok=True)
 
+    if progress is not None:
+        progress.start_phase(f"Cleaning CSV {base}", total=fsize or None)
     report = CsvBreakReport(path=abs_in, delimiter=delim, headers=[])
     fd, tmp_path = tempfile.mkstemp(prefix=".motlhala_cleancsv_", suffix=".csv", dir=dst_dir)
     os.close(fd)
@@ -419,7 +463,14 @@ def clean_csv_file(
             writer = csv.writer(out_fh, delimiter=delim, quoting=csv.QUOTE_MINIMAL)
             ncols = 0
             for idx, row in enumerate(
-                _iter_csv_rows_with_stats(abs_in, delimiter=delim, encoding=encoding, report=report)
+                _iter_csv_rows_with_stats(
+                    abs_in,
+                    delimiter=delim,
+                    encoding=encoding,
+                    report=report,
+                    progress=progress,
+                    file_size=fsize,
+                )
             ):
                 if idx == 0:
                     ncols = len(row)
@@ -437,6 +488,8 @@ def clean_csv_file(
         except OSError:
             pass
         raise
+    if progress is not None:
+        progress.finish_phase(f"Cleaned CSV {base} ({report.summary_text()}) -> {dst_path}")
     return dst_path, report
 
 
@@ -447,6 +500,7 @@ def maybe_clean_broken_csv(
     interactive: bool = True,
     delimiter: Optional[str] = None,
     encoding: str = "utf-8-sig",
+    progress: Optional[ProgressReporter] = None,
 ) -> Tuple[str, Optional[CsvBreakReport]]:
     """Detect broken CSV rows and clean either automatically (--clean-csv) or after prompting on a TTY."""
     if not os.path.isfile(csv_path):
@@ -461,14 +515,16 @@ def maybe_clean_broken_csv(
             out_path=None if clean_csv == "__AUTO__" else clean_csv,
             delimiter=delimiter,
             encoding=encoding,
+            progress=progress,
         )
-        print(
-            f"[CSV] Cleaned {os.path.basename(csv_path)} ({rep.summary_text()}) -> {cleaned_path}",
-            file=sys.stderr,
-        )
+        if progress is None or not progress.enabled:
+            print(
+                f"[CSV] Cleaned {os.path.basename(csv_path)} ({rep.summary_text()}) -> {cleaned_path}",
+                file=sys.stderr,
+            )
         return cleaned_path, rep
 
-    rep = inspect_csv_breaks(csv_path, delimiter=delimiter, encoding=encoding)
+    rep = inspect_csv_breaks(csv_path, delimiter=delimiter, encoding=encoding, progress=progress)
     if not rep.is_broken:
         return csv_path, rep
 
@@ -477,6 +533,8 @@ def maybe_clean_broken_csv(
         samples = ""
         if rep.sample_breaks:
             samples = " | e.g. " + ", ".join(f"row {rn}: {why}" for rn, why in rep.sample_breaks[:3])
+        if progress is not None:
+            progress.clear()
         try:
             sys.stderr.write(
                 f"[CSV] Detected {rep.summary_text()} in {os.path.basename(csv_path)}{samples}.\n"
@@ -488,13 +546,19 @@ def maybe_clean_broken_csv(
             ans = "n"
         if ans.lower() not in ("n", "no"):
             target = def_out if ans.lower() in ("", "y", "yes") else ans
-            cleaned_path, _ = clean_csv_file(csv_path, out_path=target, delimiter=delimiter, encoding=encoding)
-            print(f"[CSV] Wrote repaired CSV -> {cleaned_path}", file=sys.stderr)
+            cleaned_path, _ = clean_csv_file(
+                csv_path, out_path=target, delimiter=delimiter, encoding=encoding, progress=progress
+            )
+            if progress is None or not progress.enabled:
+                print(f"[CSV] Wrote repaired CSV -> {cleaned_path}", file=sys.stderr)
             return cleaned_path, rep
     else:
-        print(
+        note = (
             f"[CSV] Note: {os.path.basename(csv_path)} has {rep.summary_text()} "
-            f"(using resilient parser; pass --clean-csv to write a clean copy).",
-            file=sys.stderr,
+            f"(using resilient parser; pass --clean-csv to write a clean copy)."
         )
+        if progress is not None:
+            progress.log(note)
+        else:
+            print(note, file=sys.stderr)
     return csv_path, rep

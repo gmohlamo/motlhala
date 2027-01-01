@@ -77,7 +77,7 @@ class TestCliAndApi(unittest.TestCase):
         self.assertEqual(p_ver.returncode, 0, p_ver.stderr)
         self.assertEqual(p_ver.stdout.strip(), f"motlhala {motlhala.__version__}")
 
-        for sub in ([], ["--help"], ["log", "--help"], ["binlog", "--help"], ["trace", "--help"], ["completion", "--help"]):
+        for sub in ([], ["--help"], ["log", "--help"], ["binlog", "--help"], ["trace", "--help"], ["enable", "--help"], ["completion", "--help"]):
             p_h = subprocess.run(
                 [sys.executable, "-B", "-m", "motlhala", *sub],
                 capture_output=True,
@@ -95,7 +95,7 @@ class TestCliAndApi(unittest.TestCase):
             env=env,
         )
         self.assertEqual(p_comp.returncode, 0, p_comp.stderr)
-        for token in ("log binlog trace completion", "--clean-csv", "--ts-col", "--event-col", "--tui", "complete -o default -o bashdefault -F _motlhala_complete motlhala"):
+        for token in ("log binlog trace enable completion", "--clean-csv", "--ts-col", "--event-col", "--tui", "complete -o default -o bashdefault -F _motlhala_complete motlhala"):
             self.assertIn(token, p_comp.stdout)
         self.assertNotIn("--xlsx", p_comp.stdout)
         self.assertNotIn("--_rpc", p_comp.stdout)
@@ -135,6 +135,50 @@ class TestCliAndApi(unittest.TestCase):
                 res = json.load(fh)
             self.assertEqual(len(res["matches"]), 1)
             self.assertEqual(res["matches"][0]["ts"], "2026-11-15 08:00:00")
+
+    def test_enable_and_disable_bash_completion(self) -> None:
+        env = os.environ.copy()
+        env["PYTHONPATH"] = _SRC_DIR
+        with tempfile.TemporaryDirectory(prefix="mh_enable_") as tmp:
+            comp_file = os.path.join(tmp, "completions", "motlhala")
+            rc_file = os.path.join(tmp, ".bashrc")
+            with open(rc_file, "w", encoding="utf-8") as fh:
+                fh.write("# existing user config\nexport FOO=bar\n")
+
+            p1 = subprocess.run(
+                [sys.executable, "-B", "-m", "motlhala", "enable", "--path", comp_file, "--bashrc", rc_file],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            self.assertTrue(os.path.isfile(comp_file))
+            p_bash = subprocess.run(["bash", "-n", comp_file], capture_output=True, text=True)
+            self.assertEqual(p_bash.returncode, 0, p_bash.stderr)
+            with open(rc_file, encoding="utf-8") as fh:
+                rc1 = fh.read()
+            self.assertIn("export FOO=bar", rc1)
+            self.assertEqual(rc1.count("# >>> motlhala bash completion >>>"), 1)
+
+            # Re-running enable is idempotent
+            p2 = subprocess.run(
+                [sys.executable, "-B", "-m", "motlhala", "enable", "--path", comp_file, "--bashrc", rc_file],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            with open(rc_file, encoding="utf-8") as fh:
+                rc2 = fh.read()
+            self.assertEqual(rc2.count("# >>> motlhala bash completion >>>"), 1)
+
+            # --disable removes both file and marker block cleanly
+            p_dis = subprocess.run(
+                [sys.executable, "-B", "-m", "motlhala", "enable", "--disable", "--path", comp_file, "--bashrc", rc_file],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p_dis.returncode, 0, p_dis.stderr)
+            self.assertFalse(os.path.exists(comp_file))
+            with open(rc_file, encoding="utf-8") as fh:
+                rc3 = fh.read()
+            self.assertIn("export FOO=bar", rc3)
+            self.assertNotIn("motlhala bash completion", rc3)
 
 
 if __name__ == "__main__":

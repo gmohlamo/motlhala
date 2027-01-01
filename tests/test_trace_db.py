@@ -123,6 +123,34 @@ class TestTraceGraphDB(unittest.TestCase):
                 self.assertGreaterEqual(len(detail["events"]), 2)
                 self.assertTrue(any(t["trace_id"] == "TRACE-EX01" for t in detail["traces"]))
 
+                # Verify CTE counts in list_nodes and edge_limit/total counts in get_node_detail
+                nodes_list = db.list_nodes()
+                by_key = {n["node_key"]: n for n in nodes_list}
+                self.assertIn("artifact:ldap.py", by_key)
+                self.assertGreaterEqual(by_key["artifact:ldap.py"]["in_degree"], 1)
+                self.assertGreaterEqual(by_key["artifact:ldap.py"]["event_count"], 2)
+                self.assertGreaterEqual(by_key["artifact:ldap.py"]["trace_count"], 1)
+
+                web_full = db.get_node_detail("host:web01")
+                self.assertIsNotNone(web_full)
+                self.assertEqual(web_full["total_outbound"], len(web_full["outbound_edges"]))
+                self.assertGreaterEqual(web_full["total_outbound"], 2)
+                self.assertGreaterEqual(web_full["total_events"], len(web_full["events"]))
+                web_cap = db.get_node_detail("host:web01", edge_limit=1)
+                self.assertIsNotNone(web_cap)
+                self.assertEqual(len(web_cap["outbound_edges"]), 1)
+                self.assertEqual(web_cap["total_outbound"], web_full["total_outbound"])
+
+                # Verify list_nodes limit capping
+                limited_nodes = db.list_nodes(limit=1)
+                self.assertEqual(len(limited_nodes), 1)
+                self.assertGreater(len(nodes_list), 1)
+
+                # Verify non-chronological frontier BFS path query as well
+                paths_any = db.find_paths("web01", "db01.corp.local", chronological=False)
+                self.assertGreaterEqual(len(paths_any), 1)
+                self.assertEqual(paths_any[0]["hops"], 2)
+
             # --rescan with a custom rule pack preserves manual nodes/edges/traces/notes!
             custom_rules = os.path.join(tmp, "custom.json")
             with open(custom_rules, "w", encoding="utf-8") as fh:

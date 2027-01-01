@@ -38,12 +38,14 @@ import xml.etree.ElementTree as ET
 if __package__:
     from . import csv_utils as _csv_utils
     from . import payloads as _payloads
+    from . import progress as _progress
 else:
     _pkg_dir = os.path.dirname(os.path.abspath(__file__))
     if _pkg_dir not in sys.path:
         sys.path.insert(0, _pkg_dir)
     import csv_utils as _csv_utils  # type: ignore[no-redef]
     import payloads as _payloads  # type: ignore[no-redef]
+    import progress as _progress  # type: ignore[no-redef]
 from typing import (
     BinaryIO,
     Callable,
@@ -6832,11 +6834,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             try:
                 fx_in = fx_path
                 if fx_path.lower().endswith((".csv", ".tsv")):
-                    fx_in, _ = _csv_utils.maybe_clean_broken_csv(
-                        fx_path,
-                        clean_csv=args.clean_csv,
-                        interactive=not (args.no_clean_prompt or args.no_tui),
-                    )
+                    with _progress.ProgressReporter(enabled=True, plain=args.no_tui) as fx_prog:
+                        fx_in, _ = _csv_utils.maybe_clean_broken_csv(
+                            fx_path,
+                            clean_csv=args.clean_csv,
+                            interactive=not (args.no_clean_prompt or args.no_tui),
+                            progress=fx_prog,
+                        )
                 fx_res = fix_file_timestamps(
                     fx_in,
                     out_path=args.output,
@@ -6957,11 +6961,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Error: File not found: {standalone_browse_file}", file=sys.stderr)
             return 2
         if standalone_browse_file.lower().endswith((".csv", ".tsv")):
-            standalone_browse_file, _ = _csv_utils.maybe_clean_broken_csv(
-                standalone_browse_file,
-                clean_csv=args.clean_csv,
-                interactive=not (args.no_clean_prompt or args.no_tui),
-            )
+            with _progress.ProgressReporter(enabled=True, plain=args.no_tui) as br_prog:
+                standalone_browse_file, _ = _csv_utils.maybe_clean_broken_csv(
+                    standalone_browse_file,
+                    clean_csv=args.clean_csv,
+                    interactive=not (args.no_clean_prompt or args.no_tui),
+                    progress=br_prog,
+                )
         start_ep_b = start_dt.timestamp() if start_dt is not None else None
         end_ep_b = end_dt.timestamp() if end_dt is not None else None
         in_tz_opt = input_tz_obj if args.input_tz.strip().lower() != "local" else None
@@ -7169,12 +7175,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         in_tz_opt = input_tz_obj if args.input_tz.strip().lower() != "local" else None
         out_tz_opt = output_tz_obj if (args.utc or args.output_tz is not None) else None
 
-        with ExternalMatchStore(
+        with _progress.ProgressReporter(enabled=True, plain=args.no_tui) as m_prog, ExternalMatchStore(
             sort_order=args.sort,
             chunk_size=args.spill_threshold,
             cache_dir=args.cache_dir,
         ) as match_store:
-            for spec in args.merge:
+            m_prog.start_phase("Merging sources", total=len(args.merge) or None)
+            m_seen = 0
+            for spec_idx, spec in enumerate(args.merge, 1):
                 alias, fpath, is_explicit, src_tz_spec, spec_host = _parse_source_spec(
                     spec, default_alias_from_stem=not from_load_export
                 )
@@ -7183,7 +7191,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                         fpath,
                         clean_csv=args.clean_csv,
                         interactive=not (args.no_clean_prompt or args.no_tui),
+                        progress=m_prog,
                     )
+                    m_prog.start_phase("Merging sources", total=len(args.merge) or None)
+                f_base = os.path.basename(fpath)
+                m_prog.update(
+                    f"[{spec_idx}/{len(args.merge)}] {f_base} ({m_seen:,} records)",
+                    current=spec_idx - 1,
+                    total=len(args.merge) or None,
+                )
                 resolved_srcs.append((alias, fpath))
                 src_in_tz = resolve_timezone(src_tz_spec) if src_tz_spec else in_tz_opt
                 try:
@@ -7273,9 +7289,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 if sl is None or m.ts_epoch > sl[0]:
                                     m_src_last[m.source] = (m.ts_epoch, m.ts)
                         match_store.add(m)
+                        m_seen += 1
+                        if (m_seen & 2047) == 0:
+                            m_prog.update(
+                                f"[{spec_idx}/{len(args.merge)}] {f_base} ({m_seen:,} records)",
+                                current=spec_idx - 1,
+                                total=len(args.merge) or None,
+                            )
                 except (OSError, ValueError, json.JSONDecodeError) as exc:
                     merge_errs.append({"file": fpath, "message": str(exc)})
 
+            m_prog.finish_phase(f"Merged {match_store.total_count:,} record(s) from {len(args.merge)} source(s)")
             elapsed_m = time.monotonic() - t0
             finished_iso = datetime.now().astimezone().isoformat(timespec="seconds")
             for err in merge_errs:
