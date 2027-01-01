@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EDITABLE=0
+UNINSTALL=0
 INSTALL_TUI=1
 INSTALL_COMPLETION=1
 BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
@@ -17,6 +18,7 @@ and install Bash tab-completion.
 
 Options:
   -e, --editable     Install Python package in editable mode (pipx install --force -e .)
+  -u, --uninstall    Uninstall motlhala (pipx package, motlhala-tui binary, and Bash completion)
       --bin-dir DIR  Install directory for motlhala-tui (default: ~/.local/bin)
       --no-tui       Skip building/installing motlhala-tui
       --no-completion Skip installing Bash completion script
@@ -28,6 +30,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -e|--editable)
       EDITABLE=1
+      shift
+      ;;
+    -u|--uninstall)
+      UNINSTALL=1
       shift
       ;;
     --bin-dir)
@@ -53,6 +59,54 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+do_uninstall() {
+  echo "[1/3] Removing Bash completion..."
+  if command -v motlhala >/dev/null 2>&1; then
+    motlhala enable --disable >/dev/null 2>&1 || true
+  elif command -v python3 >/dev/null 2>&1; then
+    PYTHONPATH="$ROOT_DIR/src" python3 -m motlhala enable --disable >/dev/null 2>&1 || true
+  fi
+  if [[ -f "$COMP_DIR/motlhala" ]]; then
+    rm -f "$COMP_DIR/motlhala"
+    echo "      Removed: $COMP_DIR/motlhala"
+  else
+    echo "      Not present: $COMP_DIR/motlhala"
+  fi
+
+  echo "[2/3] Uninstalling motlhala Python package via pipx..."
+  if command -v pipx >/dev/null 2>&1; then
+    if ! pipx uninstall motlhala; then
+      echo "      Note: 'motlhala' was not installed via pipx (or already removed)."
+    fi
+  else
+    echo "      Note: 'pipx' not found in PATH; skipping pipx uninstall."
+  fi
+
+  echo "[3/3] Removing compiled Go TUI binary..."
+  local removed_tui=0
+  if [[ -f "$BIN_DIR/motlhala-tui" ]]; then
+    rm -f "$BIN_DIR/motlhala-tui"
+    echo "      Removed: $BIN_DIR/motlhala-tui"
+    removed_tui=1
+  fi
+  if [[ -f "$ROOT_DIR/tui/motlhala-tui" ]]; then
+    rm -f "$ROOT_DIR/tui/motlhala-tui"
+    echo "      Removed: $ROOT_DIR/tui/motlhala-tui"
+    removed_tui=1
+  fi
+  if [[ "$removed_tui" -eq 0 ]]; then
+    echo "      Not present: $BIN_DIR/motlhala-tui"
+  fi
+
+  echo ""
+  echo "Uninstall complete! Your SQLite case .db files were not touched."
+}
+
+if [[ "$UNINSTALL" -eq 1 ]]; then
+  do_uninstall
+  exit 0
+fi
 
 if ! command -v pipx >/dev/null 2>&1; then
   echo "Error: 'pipx' not found in PATH. Install pipx first or run: pip install -e \"$ROOT_DIR\"" >&2
