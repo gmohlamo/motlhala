@@ -27,7 +27,6 @@ import re
 import shlex
 import shutil
 import signal
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -37,13 +36,13 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 
 if __package__:
-    from . import excel_export as _excel_export
+    from . import csv_utils as _csv_utils
     from . import payloads as _payloads
 else:
     _pkg_dir = os.path.dirname(os.path.abspath(__file__))
     if _pkg_dir not in sys.path:
         sys.path.insert(0, _pkg_dir)
-    import excel_export as _excel_export  # type: ignore[no-redef]
+    import csv_utils as _csv_utils  # type: ignore[no-redef]
     import payloads as _payloads  # type: ignore[no-redef]
 from typing import (
     BinaryIO,
@@ -1937,196 +1936,6 @@ def _write_json_streaming(
     out_fh.flush()
 
 
-def _write_sqlite_db(
-    db_path: str,
-    summary_obj: Dict[str, object],
-    matches_iter: Iterable[LogMatch],
-    errors: Sequence[Dict[str, str]],
-    *,
-    append: bool = False,
-) -> bool:
-    """Write or append hunt/merge results, run metadata, B-tree indexes, and FTS5 index to SQLite."""
-    abs_db = os.path.abspath(db_path)
-    parent_dir = os.path.dirname(abs_db)
-    if parent_dir:
-        os.makedirs(parent_dir, exist_ok=True)
-
-    existing_append = False
-    if append:
-        if os.path.exists(abs_db) and os.path.getsize(abs_db) > 0:
-            with open(abs_db, "rb") as mfh:
-                if mfh.read(16) != SQLITE_MAGIC:
-                    raise ValueError(f"{db_path!r} exists and is not a valid SQLite database.")
-            existing_append = True
-    else:
-        for stale in (abs_db, f"{abs_db}-wal", f"{abs_db}-shm"):
-            try:
-                os.remove(stale)
-            except FileNotFoundError:
-                pass
-
-    conn = sqlite3.connect(abs_db)
-    fts5_enabled = False
-    try:
-        if existing_append:
-            conn.execute("PRAGMA synchronous = NORMAL")
-            conn.execute("PRAGMA journal_mode = DELETE")
-        else:
-            conn.execute("PRAGMA synchronous = OFF")
-            conn.execute("PRAGMA journal_mode = MEMORY")
-            conn.execute("PRAGMA temp_store = MEMORY")
-
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS runs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                started_at TEXT,
-                finished_at TEXT,
-                elapsed_seconds REAL,
-                sort_order TEXT,
-                input_tz TEXT,
-                output_tz TEXT,
-                start_date TEXT,
-                end_date TEXT,
-                total_matches INTEGER,
-                files_total INTEGER,
-                files_matched INTEGER,
-                summary_json TEXT
-            );
-            CREATE TABLE IF NOT EXISTS matches (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                run_id INTEGER,
-                ts TEXT NOT NULL,
-                ts_epoch REAL,
-                hostname TEXT NOT NULL DEFAULT '',
-                source TEXT NOT NULL,
-                file TEXT NOT NULL,
-                line_no INTEGER NOT NULL,
-                keyword TEXT NOT NULL,
-                match_text TEXT NOT NULL,
-                line TEXT NOT NULL,
-                context_before TEXT NOT NULL,
-                context_after TEXT NOT NULL,
-                notes TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS errors (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                run_id INTEGER,
-                file TEXT NOT NULL,
-                message TEXT NOT NULL
-            );
-            """
-        )
-
-        if existing_append:
-            for tbl_name in ("matches", "errors"):
-                cols = {str(r[1]).lower() for r in conn.execute(f"PRAGMA table_info({tbl_name})").fetchall()}
-                if "run_id" not in cols:
-                    conn.execute(f"ALTER TABLE {tbl_name} ADD COLUMN run_id INTEGER")
-                if tbl_name == "matches" and "hostname" not in cols:
-                    conn.execute("ALTER TABLE matches ADD COLUMN hostname TEXT NOT NULL DEFAULT ''")
-                if tbl_name == "matches" and "notes" not in cols:
-                    conn.execute("ALTER TABLE matches ADD COLUMN notes TEXT NOT NULL DEFAULT ''")
-
-        cur = conn.execute(
-            """
-            INSERT INTO runs (
-                started_at, finished_at, elapsed_seconds, sort_order, input_tz, output_tz,
-                start_date, end_date, total_matches, files_total, files_matched, summary_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                str(summary_obj.get("started_at") or ""),
-                str(summary_obj.get("finished_at") or ""),
-                float(summary_obj.get("elapsed_seconds") or 0.0),
-                str(summary_obj.get("sort") or ""),
-                str(summary_obj.get("input_tz") or ""),
-                str(summary_obj.get("output_tz") or ""),
-                summary_obj.get("start_date"),
-                summary_obj.get("end_date"),
-                int(summary_obj.get("total_matches") or 0),
-                int(summary_obj.get("files_total") or 0),
-                int(summary_obj.get("files_matched") or 0),
-                json.dumps(summary_obj, ensure_ascii=False),
-            ),
-        )
-        run_id = int(cur.lastrowid or 1)
-
-        if errors:
-            conn.executemany(
-                "INSERT INTO errors (run_id, file, message) VALUES (?, ?, ?)",
-                [(run_id, str(e.get("file") or ""), str(e.get("message") or "")) for e in errors],
-            )
-
-        insert_sql = (
-            "INSERT INTO matches "
-            "(run_id, ts, ts_epoch, hostname, source, file, line_no, keyword, match_text, line, context_before, context_after, notes) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        )
-        batch: List[Tuple[int, str, Optional[float], str, str, str, int, str, str, str, str, str, str]] = []
-        for m in matches_iter:
-            batch.append((
-                run_id,
-                m.ts,
-                m.ts_epoch,
-                m.hostname,
-                m.source,
-                m.file,
-                m.line_no,
-                m.keyword,
-                m.match_text,
-                m.line,
-                "\n".join(m.context_before),
-                "\n".join(m.context_after),
-                m.notes,
-            ))
-            if len(batch) >= 5000:
-                conn.executemany(insert_sql, batch)
-                batch.clear()
-        if batch:
-            conn.executemany(insert_sql, batch)
-
-        conn.executescript(
-            """
-            CREATE INDEX IF NOT EXISTS idx_matches_run_id ON matches(run_id);
-            CREATE INDEX IF NOT EXISTS idx_matches_ts_epoch ON matches(ts_epoch);
-            CREATE INDEX IF NOT EXISTS idx_matches_ts ON matches(ts);
-            CREATE INDEX IF NOT EXISTS idx_matches_hostname ON matches(hostname);
-            CREATE INDEX IF NOT EXISTS idx_matches_source ON matches(source);
-            CREATE INDEX IF NOT EXISTS idx_matches_keyword ON matches(keyword);
-            CREATE INDEX IF NOT EXISTS idx_matches_file ON matches(file);
-            """
-        )
-
-        try:
-            fts_tbl = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='matches_fts'"
-            ).fetchone()
-            if fts_tbl is not None:
-                fts_cols = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(matches_fts)").fetchall()}
-                if "hostname" not in fts_cols or "notes" not in fts_cols:
-                    conn.execute("DROP TABLE IF EXISTS matches_fts")
-            conn.executescript(
-                """
-                CREATE VIRTUAL TABLE IF NOT EXISTS matches_fts USING fts5(
-                    hostname, source, file, keyword, match_text, line, notes,
-                    content='matches', content_rowid='id'
-                );
-                INSERT INTO matches_fts(matches_fts) VALUES('rebuild');
-                """
-            )
-            fts5_enabled = True
-        except sqlite3.OperationalError:
-            fts5_enabled = False
-
-        conn.commit()
-        if not existing_append:
-            conn.execute("PRAGMA journal_mode = DELETE")
-    finally:
-        conn.close()
-    return fts5_enabled
-
-
 def _extract_embedded_json(text: str) -> Optional[Tuple[str, object, str]]:
     """Find and decode standalone, prefixed, or mid-line JSON objects/arrays."""
     dec = json.JSONDecoder()
@@ -3647,12 +3456,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "    log-hunt -f web=/var/log/nginx -f app=/opt/jboss/server.log -K iocs.txt -o hits.csv\n\n"
         "  Merge outputs from separate runs with source aliases into one sorted timeline & open browser:\n"
         "    log-hunt --merge nginx=web_hits.csv jboss=app_hits.json --utc -o timeline.csv --browse\n\n"
-        "  Reload a saved CSV/JSON/JSONL/SQLite output file into interactive FZF browser with an optional date window:\n"
+        "  Reload a saved CSV/JSON/JSONL output file into interactive FZF browser with an optional date window:\n"
         "    log-hunt --load hits.csv --from '2026-09-11 04:00' --to '2026-09-11 06:00'\n\n"
-        "  Export indexed SQLite database (+ FTS5 full-text search) for SQL timeline pivoting:\n"
-        "    log-hunt -f /var/log -K iocs.txt --sqlite case.db\n\n"
-        "  Append a second log source / host into an existing SQLite case database:\n"
-        "    log-hunt -f host2=/mnt/host2/logs -K iocs.txt --sqlite-append case.db\n\n"
         "  Hunt IOC wordlist + regex, save JSON, and open matching files in lnav highlighted:\n"
         "    log-hunt /path/to/logs -K iocs.txt -e '198\\.51\\.100\\.\\d+' \\\n"
         "      -o hits.json --open-lnav\n\n"
@@ -3727,7 +3532,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         nargs="+",
         default=[],
         metavar="[ALIAS][@TZ]=FILE",
-        help="Combine multiple .csv/.json/.jsonl/.db/.sqlite/.journal files (supports Defender KQL CSVs, SQLite exports, systemd journals, and ALIAS@TZ=FILE).",
+        help="Combine multiple .csv/.json/.jsonl/.journal files (supports Defender KQL CSVs, systemd journals, and ALIAS@TZ=FILE).",
     )
     parser.add_argument(
         "--regex",
@@ -3743,32 +3548,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "-o",
         "--output",
         default=None,
-        help="Output file (.csv, .json, .jsonl, .db, .sqlite). If omitted, prints hits to stdout.",
+        help="Output file (.csv, .json, .jsonl). If omitted, prints hits to stdout.",
     )
     parser.add_argument(
         "-F",
         "--format",
-        choices=("csv", "json", "jsonl", "text", "sqlite"),
+        choices=("csv", "json", "jsonl", "text"),
         default=None,
         help="Output format (default: inferred from -o extension, or 'text' on stdout).",
     )
     parser.add_argument(
-        "--sqlite",
-        "--db",
-        dest="sqlite",
+        "--clean-csv",
+        nargs="?",
+        const="__AUTO__",
         default=None,
-        metavar="FILE.db",
-        help="Export matches, run metadata, indexes, and FTS5 full-text index to a SQLite database (can be used alone or alongside -o).",
+        metavar="OUT.csv",
+        help="Write a repaired RFC-4180 copy of broken CSV inputs (defaults to <stem>_cleaned.csv).",
     )
     parser.add_argument(
-        "--sqlite-append",
-        "--append-sqlite",
-        dest="sqlite_append",
-        nargs="?",
-        const="__EXISTING__",
-        default=None,
-        metavar="FILE.db",
-        help="Append matches, run metadata, and errors to an existing SQLite DB (use with --sqlite/-o, or pass FILE.db directly).",
+        "--no-clean-prompt",
+        action="store_true",
+        help="Skip interactive prompt when broken CSV rows are detected (still parses resiliently).",
     )
     parser.add_argument(
         "-C",
@@ -3825,7 +3625,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="ts_col",
         default=None,
         metavar="COLUMN",
-        help="Explicit timestamp column/field name when reading CSV/JSON/JSONL/SQLite files (matches CSV header, JSON key, or embedded key inside 'line').",
+        help="Explicit timestamp column/field name when reading CSV/JSON/JSONL files (matches CSV header, JSON key, or embedded key inside 'line').",
     )
     parser.add_argument(
         "--fix-ts",
@@ -3834,7 +3634,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         nargs="+",
         default=[],
         metavar="FILE",
-        help="Fix/re-extract timestamps and re-sort already-generated CSV, JSON, JSONL, or SQLite file(s) using --ts-col, --input-tz, --output-tz/--utc, --ts-format, and --sort.",
+        help="Fix/re-extract timestamps and re-sort already-generated CSV, JSON, or JSONL file(s) using --ts-col, --input-tz, --output-tz/--utc, --ts-format, and --sort.",
     )
     parser.add_argument(
         "--in-place",
@@ -3958,7 +3758,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         const="__CURRENT__",
         default=None,
         metavar="FILE",
-        help="Open interactive FZF/curses browser (pass a saved .csv/.json/.jsonl/.db/.sqlite/.journal file to reload & browse with optional --from/--to date ranges, or omit FILE to browse current hunt).",
+        help="Open interactive FZF/curses browser (pass a saved .csv/.json/.jsonl/.journal file to reload & browse with optional --from/--to date ranges, or omit FILE to browse current hunt).",
     )
     parser.add_argument(
         "--ui",
@@ -4063,22 +3863,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="search_payloads",
         action="store_true",
         help="Also decode & search inside embedded Base64, compressed (GZIP/BZIP2/XZ/ZLIB), ZIP/JAR, and URL-encoded payloads (works on live hunts, --load, --merge, and interactive browsers).",
-    )
-    parser.add_argument(
-        "--xlsx",
-        "--excel",
-        dest="xlsx",
-        default=None,
-        metavar="FILE.xlsx",
-        help="Export results to a color-coded Excel workbook (.xlsx) where each host has its own color plus a Host Legend sheet.",
-    )
-    parser.add_argument(
-        "--host-color",
-        dest="host_color",
-        action="append",
-        default=[],
-        metavar="HOST=#RRGGBB",
-        help="Pin a specific hex color to a host in --xlsx output (repeatable, e.g. --host-color dc01=#FFCDD2).",
     )
     parser.add_argument(
         "--save-cleaned",
@@ -4297,17 +4081,12 @@ def iter_records_from_file(
     ts_col: Optional[str] = None,
     focus_col: Optional[str] = None,
 ) -> Iterator[LogMatch]:
-    """Stream saved IOC match entries from CSV (incl. Defender KQL CSV), JSON, JSONL, SQLite, or systemd .journal files."""
+    """Stream saved IOC match entries from CSV (incl. Defender KQL CSV), JSON, JSONL, or systemd .journal files."""
     if not os.path.isfile(path):
         raise FileNotFoundError(f"File not found: {path}")
 
-    with open(path, "rb") as bfh:
-        magic_head = bfh.read(16)
-    if magic_head == SQLITE_MAGIC:
-        fmt = "sqlite"
-    else:
-        is_journal = classify_log_file(path)[0] == "journal"
-        fmt = "journal" if is_journal else ""
+    is_journal = classify_log_file(path)[0] == "journal"
+    fmt = "journal" if is_journal else ""
     if not fmt:
         ext = os.path.splitext(path)[1].lower()
         fmt = ext.lstrip(".") if ext in (".csv", ".json", ".jsonl") else ""
@@ -4373,124 +4152,6 @@ def iter_records_from_file(
         if override_hostname and default_hostname:
             return default_hostname
         return row_host or default_hostname
-
-    if fmt == "sqlite":
-        conn = sqlite3.connect(path)
-        try:
-            tbl = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='matches'"
-            ).fetchone()
-            if tbl is None:
-                raise ValueError(f"SQLite file {path!r} does not contain a 'matches' table.")
-            mcols = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(matches)").fetchall()}
-            host_col_name = "hostname" if "hostname" in mcols else ("host" if "host" in mcols else None)
-            host_select = host_col_name if host_col_name else "''"
-            notes_select = "notes" if "notes" in mcols else "''"
-            where_clauses: List[str] = []
-            params: List[object] = []
-            if not ts_col_low and input_tz is None and (start_epoch is not None or end_epoch is not None):
-                bounds: List[str] = []
-                if start_epoch is not None:
-                    bounds.append("ts_epoch >= ?")
-                    params.append(start_epoch)
-                if end_epoch is not None:
-                    bounds.append("ts_epoch <= ?")
-                    params.append(end_epoch)
-                bound_sql = " AND ".join(bounds)
-                if include_undated:
-                    where_clauses.append(f"(ts_epoch IS NULL OR ({bound_sql}))")
-                else:
-                    where_clauses.append(f"(ts_epoch IS NOT NULL AND {bound_sql})")
-            # SQLite LOWER() only folds ASCII, so push non-ASCII filters down to the Python post-filter only.
-            src_push_ok = all(s.isascii() for s in inc_src | exc_src)
-            host_push_ok = all(h.isascii() for h in inc_host | exc_host)
-            if src_push_ok and "source" in mcols and not override_source and not default_source:
-                if inc_src:
-                    s_list = sorted(inc_src)
-                    where_clauses.append(f"LOWER(source) IN ({','.join('?' for _ in s_list)})")
-                    params.extend(s_list)
-                if exc_src:
-                    s_list = sorted(exc_src)
-                    where_clauses.append(f"LOWER(source) NOT IN ({','.join('?' for _ in s_list)})")
-                    params.extend(s_list)
-            if host_push_ok and host_col_name and not override_hostname and not default_hostname:
-                if inc_host:
-                    h_list = sorted(inc_host)
-                    where_clauses.append(f"LOWER({host_col_name}) IN ({','.join('?' for _ in h_list)})")
-                    params.extend(h_list)
-                if exc_host:
-                    h_list = sorted(exc_host)
-                    where_clauses.append(f"LOWER({host_col_name}) NOT IN ({','.join('?' for _ in h_list)})")
-                    params.extend(h_list)
-            where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
-            if sort_order == "asc":
-                order_sql = " ORDER BY (ts_epoch IS NULL) ASC, ts_epoch ASC, id ASC"
-            elif sort_order == "desc":
-                order_sql = " ORDER BY (ts_epoch IS NULL) ASC, ts_epoch DESC, id ASC"
-            else:
-                order_sql = " ORDER BY id ASC"
-            sql = (
-                f"SELECT {host_select}, source, file, line_no, ts, ts_epoch, keyword, match_text, line, context_before, context_after, {notes_select} "
-                f"FROM matches{where_sql}{order_sql}"
-            )
-            cur = conn.execute(sql, params)
-            for row_host, row_src, row_file, row_lno, row_ts, row_ep, row_kw, row_mt, row_line, row_cb, row_ca, row_notes in cur:
-                line_s = str(row_line or "")
-                ts_raw = str(row_ts or "")
-                if ts_col_low:
-                    raw_col_ts = ts_raw if ts_col_low == "ts" else _extract_field_from_line(line_s, ts_col_clean)
-                    resolved_ts, ep_f_opt = _resolve_explicit_ts(raw_col_ts)
-                    ep_f = ep_f_opt  # type: ignore[assignment]
-                elif input_tz is None and row_ep is not None:
-                    ep_f = float(row_ep)
-                    if shift_requested or ts_format or not ts_raw:
-                        dt_s = datetime.fromtimestamp(ep_f, tz=timezone.utc).astimezone(out_tz)
-                        resolved_ts = format_dt(dt_s, ts_format or TS_FORMAT_PRESETS["sql"])
-                    else:
-                        resolved_ts = ts_raw
-                else:
-                    resolved_ts, ep_f_opt = _resolve_ts(ts_raw, line_s, prefer_ts_col=True)
-                    ep_f = ep_f_opt  # type: ignore[assignment]
-                cb_s = str(row_cb or "")
-                ca_s = str(row_ca or "")
-                focus_s = ""
-                if focus_col_low:
-                    std_map = {
-                        "hostname": str(row_host or ""),
-                        "host": str(row_host or ""),
-                        "source": str(row_src or ""),
-                        "file": str(row_file or ""),
-                        "line_no": str(row_lno or ""),
-                        "ts": resolved_ts,
-                        "keyword": str(row_kw or ""),
-                        "match": str(row_mt or ""),
-                        "match_text": str(row_mt or ""),
-                        "line": line_s,
-                        "context_before": cb_s,
-                        "context_after": ca_s,
-                        "notes": str(row_notes or ""),
-                    }
-                    focus_s = std_map.get(focus_col_low) if focus_col_low in std_map else _extract_field_from_line(line_s, focus_col_clean)
-                rec = LogMatch(
-                    file=str(row_file or path),
-                    line_no=int(row_lno or 0),
-                    ts=resolved_ts,
-                    keyword=str(row_kw or ""),
-                    match_text=str(row_mt or ""),
-                    line=line_s,
-                    context_before=cb_s.splitlines() if cb_s else [],
-                    context_after=ca_s.splitlines() if ca_s else [],
-                    ts_epoch=ep_f if (ts_col_low or row_ep is not None or input_tz is not None) else None,
-                    source=_resolve_src(row_src),
-                    hostname=_resolve_host(row_host),
-                    focus_text=focus_s,
-                    notes=str(row_notes or ""),
-                )
-                if not has_meta_filter or _match_passes_filters(rec, inc_src, exc_src, inc_host, exc_host):
-                    yield rec
-        finally:
-            conn.close()
-        return
 
     def _dict_to_match(obj: Dict[str, object], raw_line: str = "", fallback_line_no: int = 0) -> LogMatch:
         if not obj.get("line") and _is_journal_dict(obj):
@@ -4609,7 +4270,7 @@ def iter_records_from_file(
                         yield rec
         return
 
-    raw_headers, reader = _excel_export.iter_csv_dicts_resilient(path, encoding="utf-8-sig")
+    raw_headers, reader = _csv_utils.iter_csv_dicts_resilient(path, encoding="utf-8-sig")
     if True:
         fieldnames = [str(f).strip() for f in raw_headers if f is not None]
         low_fields = {f.lower() for f in fieldnames}
@@ -4818,7 +4479,7 @@ def merge_output_files(
                             if end_ep is not None and m.ts_epoch > end_ep:
                                 continue
                     store.add(m)
-            except (OSError, ValueError, json.JSONDecodeError, sqlite3.Error) as exc:
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
                 errors.append({"file": fpath, "message": str(exc)})
         return list(store.iter_sorted()), sources_resolved, errors
 
@@ -4835,7 +4496,7 @@ def fix_file_timestamps(
     sort_order: str = "asc",
     in_place: bool = False,
 ) -> Dict[str, object]:
-    """Re-extract timestamps, optionally shift timezones, and re-sort an existing CSV, JSON, JSONL, or SQLite file."""
+    """Re-extract timestamps, optionally shift timezones, and re-sort an existing CSV, JSON, or JSONL file."""
     if not os.path.isfile(path):
         raise FileNotFoundError(f"File not found: {path}")
 
@@ -4851,17 +4512,12 @@ def fix_file_timestamps(
     dst_dir = os.path.dirname(dst_path) or "."
     os.makedirs(dst_dir, exist_ok=True)
 
-    with open(abs_in, "rb") as bfh:
-        magic_head = bfh.read(16)
-    if magic_head == SQLITE_MAGIC:
-        fmt = "sqlite"
-    else:
-        ext_low = os.path.splitext(abs_in)[1].lower()
-        fmt = ext_low.lstrip(".") if ext_low in (".csv", ".json", ".jsonl") else ""
-        if not fmt:
-            with open(abs_in, "r", encoding="utf-8-sig", errors="replace") as fh:
-                sample = fh.read(512).lstrip()
-            fmt = "json" if sample.startswith(("[", "{")) else "csv"
+    ext_low = os.path.splitext(abs_in)[1].lower()
+    fmt = ext_low.lstrip(".") if ext_low in (".csv", ".json", ".jsonl") else ""
+    if not fmt:
+        with open(abs_in, "r", encoding="utf-8-sig", errors="replace") as fh:
+            sample = fh.read(512).lstrip()
+        fmt = "json" if sample.startswith(("[", "{")) else "csv"
 
     in_tz = input_tz or _local_tz()
     out_tz = output_tz or (timezone.utc if utc else _local_tz())
@@ -4905,58 +4561,7 @@ def fix_file_timestamps(
     undated_n = 0
 
     try:
-        if fmt == "sqlite":
-            shutil.copy2(abs_in, tmp_path)
-            conn = sqlite3.connect(tmp_path)
-            try:
-                tbl = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='matches'").fetchone()
-                if tbl is None:
-                    raise ValueError(f"SQLite file {abs_in!r} does not contain a 'matches' table.")
-                mcols = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(matches)").fetchall()}
-                has_line = "line" in mcols
-                has_ep = "ts_epoch" in mcols
-                sel_cols = ["id", "ts"] + (["ts_epoch"] if has_ep else []) + (["line"] if has_line else [])
-                rows_db = conn.execute(f"SELECT {', '.join(sel_cols)} FROM matches ORDER BY id ASC").fetchall()
-                updates: List[Tuple[object, ...]] = []
-                for row_t in rows_db:
-                    total_n += 1
-                    r_id = row_t[0]
-                    old_ts = str(row_t[1] or "")
-                    idx_pos = 2
-                    old_ep = row_t[idx_pos] if has_ep else None
-                    if has_ep:
-                        idx_pos += 1
-                    line_s = str(row_t[idx_pos] or "") if has_line else ""
-
-                    if ts_col_low:
-                        raw_col = old_ts if ts_col_low == "ts" else _extract_field_from_line(line_s, ts_col_clean)
-                        new_ts, new_ep = _compute_ts(old_ts, raw_col, line_s, strict_col=True)
-                    else:
-                        new_ts, new_ep = _compute_ts(old_ts, "", line_s, strict_col=False)
-
-                    if new_ep is not None:
-                        dated_n += 1
-                    else:
-                        undated_n += 1
-                    if new_ts != old_ts or (has_ep and new_ep != old_ep):
-                        updated_n += 1
-                        if has_ep:
-                            updates.append((new_ts, new_ep, r_id))
-                        else:
-                            updates.append((new_ts, r_id))
-                if updates:
-                    if has_ep:
-                        conn.executemany("UPDATE matches SET ts = ?, ts_epoch = ? WHERE id = ?", updates)
-                    else:
-                        conn.executemany("UPDATE matches SET ts = ? WHERE id = ?", updates)
-                fts_tbl = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='matches_fts'").fetchone()
-                if fts_tbl is not None and updates:
-                    conn.execute("INSERT INTO matches_fts(matches_fts) VALUES('rebuild')")
-                conn.commit()
-            finally:
-                conn.close()
-
-        elif fmt == "json":
+        if fmt == "json":
             with open(abs_in, "r", encoding="utf-8-sig", errors="replace") as fh:
                 data = json.load(fh)
             if isinstance(data, dict) and isinstance(data.get("matches"), list):
@@ -5048,7 +4653,7 @@ def fix_file_timestamps(
                     out_fh.write(json.dumps(sum_obj, ensure_ascii=False) + "\n")
 
         else:
-            orig_fields_raw, reader = _excel_export.iter_csv_dicts_resilient(abs_in, encoding="utf-8-sig")
+            orig_fields_raw, reader = _csv_utils.iter_csv_dicts_resilient(abs_in, encoding="utf-8-sig")
             orig_fields = [str(f) for f in orig_fields_raw if f is not None]
             if not orig_fields:
                 raise ValueError(f"CSV file {abs_in!r} has no header columns.")
@@ -5162,7 +4767,7 @@ def cut_csv_column(
     trimmed_n = 0
 
     try:
-        orig_fields_raw, reader = _excel_export.iter_csv_dicts_resilient(abs_in, encoding="utf-8-sig")
+        orig_fields_raw, reader = _csv_utils.iter_csv_dicts_resilient(abs_in, encoding="utf-8-sig")
         orig_fields = [str(f) for f in orig_fields_raw if f is not None]
         if not orig_fields:
             raise ValueError(f"CSV file {abs_in!r} has no header columns.")
@@ -5257,6 +4862,46 @@ def _read_preview_record(index_file: str, offset: int) -> Tuple[LogMatch, int, i
         notes=str(obj.get("notes") or ""),
     )
     return m, int(obj.get("idx") or 1), int(obj.get("total") or 1), bool(obj.get("case_sensitive"))
+
+
+def _parse_preview_offset(off_str: str) -> Optional[int]:
+    """Parse an fzf-supplied byte offset string, returning None when empty, invalid, or negative."""
+    cleaned = (off_str or "").strip()
+    if not cleaned:
+        return None
+    try:
+        offset = int(cleaned)
+    except ValueError:
+        return None
+    return offset if offset >= 0 else None
+
+
+def _try_read_preview_record(
+    index_file: str,
+    off_str: str,
+) -> Optional[Tuple[LogMatch, int, int, bool]]:
+    """Safely load a preview record for an fzf offset string, returning None on missing/invalid entries."""
+    offset = _parse_preview_offset(off_str)
+    if offset is None:
+        return None
+    try:
+        return _read_preview_record(index_file, offset)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def _format_empty_preview(query: str, *, use_color: bool) -> str:
+    """Render a clean preview pane message when no records match the current fzf query."""
+    q_clean = (query or "").strip()
+    if q_clean:
+        msg = f"No matching events for: {q_clean}"
+        hint = "Edit or clear the search query to see matching records."
+    else:
+        msg = "No matching events."
+        hint = "Press Ctrl-Z to undo removals or Esc to exit."
+    if use_color:
+        return f"\x1b[33m{msg}\x1b[0m\n\x1b[2m{hint}\x1b[0m"
+    return f"{msg}\n{hint}"
 
 
 def _single_line_snippet(text: str, max_len: int = 180) -> str:
@@ -5488,7 +5133,7 @@ def _triage_mutate(
 
 
 def _write_matches_to_path(matches: Sequence[LogMatch], out_path: str, removed_count: int = 0) -> int:
-    """Write a cleaned/triaged list of LogMatch records to CSV, JSON, JSONL, SQLite, or text."""
+    """Write a cleaned/triaged list of LogMatch records to CSV, JSON, JSONL, or text."""
     abs_out = os.path.abspath(out_path)
     parent = os.path.dirname(abs_out)
     if parent:
@@ -5498,8 +5143,6 @@ def _write_matches_to_path(matches: Sequence[LogMatch], out_path: str, removed_c
         fmt = "jsonl"
     elif ext == ".json":
         fmt = "json"
-    elif ext in (".db", ".sqlite", ".sqlite3"):
-        fmt = "sqlite"
     elif ext in (".txt", ".log"):
         fmt = "text"
     else:
@@ -5522,9 +5165,7 @@ def _write_matches_to_path(matches: Sequence[LogMatch], out_path: str, removed_c
         "files_matched": len({m.file for m in matches}),
     }
 
-    if fmt == "sqlite":
-        _write_sqlite_db(abs_out, summary_obj, matches, [], append=False)
-    elif fmt == "json":
+    if fmt == "json":
         with open(abs_out, "w", encoding="utf-8") as fh:
             _write_json_streaming(fh, summary_obj, matches, [], include_ctx)
     elif fmt == "jsonl":
@@ -5848,11 +5489,11 @@ def launch_fzf_browser(
         triage_state_flag = f" --_triage-state {shlex.quote(state_path)}"
         preview_cmd = (
             f"{shlex.quote(sys.executable)} {shlex.quote(script_path)} "
-            f"--_preview {shlex.quote(index_path)} {{2}}{extra_flags}{triage_state_flag} --_query {{q}}"
+            f"--_preview {shlex.quote(index_path)} {{2}}{extra_flags}{triage_state_flag} --_query={{q}}"
         )
         pager_cmd = (
             f"{shlex.quote(sys.executable)} {shlex.quote(script_path)} "
-            f"--_preview-pager {shlex.quote(index_path)} {{2}}{extra_flags}{triage_state_flag} --_query {{q}}"
+            f"--_preview-pager {shlex.quote(index_path)} {{2}}{extra_flags}{triage_state_flag} --_query={{q}}"
         )
         export_cmd = (
             f"{shlex.quote(sys.executable)} {shlex.quote(script_path)} "
@@ -5980,7 +5621,7 @@ def launch_fzf_browser(
                     file=sys.stderr,
                 )
 
-        return 0 if proc.returncode in (0, 130) else proc.returncode
+        return 0 if proc.returncode in (0, 1, 130) else proc.returncode
 
 
 def build_curses_list_rows(
@@ -6579,8 +6220,6 @@ def resolve_format(output_path: Optional[str], explicit_fmt: Optional[str]) -> s
         return "jsonl"
     if ext == ".json":
         return "json"
-    if ext in (".db", ".sqlite", ".sqlite3"):
-        return "sqlite"
     return "text"
 
 
@@ -6755,67 +6394,6 @@ def _write_decoded_csv(
     return rows_written, rows_with_b64, total_payloads
 
 
-def _export_matches_to_xlsx(
-    matches: Iterable[LogMatch],
-    out_path: str,
-    *,
-    include_hostname: bool,
-    include_source: bool,
-    include_ctx: bool,
-    include_notes: bool = False,
-    host_colors: Optional[Dict[str, str]] = None,
-    wrap_text: bool = True,
-    source_csv_path: Optional[str] = None,
-    cache_dir: Optional[str] = None,
-) -> _excel_export.ExcelExportSummary:
-    """Export matches (or an already-written decoded/raw CSV) to a host-color-coded .xlsx workbook."""
-    if source_csv_path and os.path.isfile(source_csv_path):
-        return _excel_export.csv_to_excel(
-            source_csv_path,
-            output_path=out_path,
-            host_colors=host_colors,
-            wrap_text=wrap_text,
-        )
-
-    if cache_dir:
-        os.makedirs(cache_dir, exist_ok=True)
-    fd, tmp_csv = tempfile.mkstemp(prefix="log_hunt_xlsx_", suffix=".csv", dir=cache_dir)
-    os.close(fd)
-    try:
-        headers = (
-            (["hostname"] if include_hostname else [])
-            + (["source"] if include_source else [])
-            + ["file", "line_no", "ts", "keyword", "match", "line"]
-        )
-        if include_ctx:
-            headers.extend(["context_before", "context_after"])
-        if include_notes:
-            headers.append("notes")
-        with open(tmp_csv, "w", encoding="utf-8", newline="") as tfh:
-            cw = csv.writer(tfh)
-            cw.writerow(headers)
-            for m in matches:
-                cw.writerow(
-                    m.to_csv_row(
-                        include_ctx,
-                        include_source=include_source,
-                        include_hostname=include_hostname,
-                        include_notes=include_notes,
-                    )
-                )
-        return _excel_export.csv_to_excel(
-            tmp_csv,
-            output_path=out_path,
-            host_colors=host_colors,
-            wrap_text=wrap_text,
-        )
-    finally:
-        try:
-            os.remove(tmp_csv)
-        except OSError:
-            pass
-
-
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -6836,22 +6414,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             except re.error as exc:
                 print(f"Error: Invalid --cut-after regex {cp!r}: {exc}", file=sys.stderr)
                 return 2
-    try:
-        pinned_host_colors = _excel_export.parse_host_color_specs(args.host_color)
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 2
     parser_kind: Optional[str] = "python" if args.py_parser else ("shell" if args.sh_parser else None)
     parser_spec: Optional[str] = args.py_parser or args.sh_parser
 
     if args._preview:
         idx_file, off_str = args._preview
-        m, idx_num, total_num, cs_flag = _read_preview_record(idx_file, int(off_str))
+        rec_tuple = _try_read_preview_record(idx_file, off_str)
+        if rec_tuple is None:
+            print(_format_empty_preview(args._query, use_color=not args.no_color))
+            return 0
+        m, idx_num, total_num, cs_flag = rec_tuple
+        off_key = off_str.strip()
         if args._triage_state:
             st_p = _load_triage_state(args._triage_state)
             nm_p = st_p.get("notes")
-            if isinstance(nm_p, dict) and str(off_str) in nm_p:
-                m.notes = str(nm_p[str(off_str)])
+            if isinstance(nm_p, dict) and off_key in nm_p:
+                m.notes = str(nm_p[off_key])
         try:
             prev_cols = int(os.environ.get("FZF_PREVIEW_COLUMNS") or 0)
         except ValueError:
@@ -6881,12 +6459,16 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args._preview_pager:
         idx_file, off_str = args._preview_pager
-        m, idx_num, total_num, cs_flag = _read_preview_record(idx_file, int(off_str))
+        rec_tuple = _try_read_preview_record(idx_file, off_str)
+        if rec_tuple is None:
+            return 0
+        m, idx_num, total_num, cs_flag = rec_tuple
+        off_key = off_str.strip()
         if args._triage_state:
             st_pg = _load_triage_state(args._triage_state)
             nm_pg = st_pg.get("notes")
-            if isinstance(nm_pg, dict) and str(off_str) in nm_pg:
-                m.notes = str(nm_pg[str(off_str)])
+            if isinstance(nm_pg, dict) and off_key in nm_pg:
+                m.notes = str(nm_pg[off_key])
         term_cols = shutil.get_terminal_size((100, 24)).columns
         max_w_p = (term_cols - 2) if (args.wrap and term_cols >= 20) else None
         try:
@@ -6921,7 +6503,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args._export:
         idx_file, off_str = args._export
-        m, idx_num, _, _ = _read_preview_record(idx_file, int(off_str))
+        rec_tuple = _try_read_preview_record(idx_file, off_str)
+        if rec_tuple is None:
+            return 0
+        m, idx_num, _, _ = rec_tuple
         exp_dir = os.path.abspath(args.export_dir or os.path.join(os.getcwd(), "motlhala_exports"))
         exported = _payloads.export_payloads(
             export_dir=exp_dir,
@@ -7081,7 +6666,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 try:
                     sys.stdout.write(
                         f"Save {kept_est:,} kept row(s) (removed {len(rem_set):,}) "
-                        f"to [{def_p}]\n(Enter=accept, type new path [.csv/.json/.jsonl/.db], or 'c'=cancel): "
+                        f"to [{def_p}]\n(Enter=accept, type new path [.csv/.json/.jsonl], or 'c'=cancel): "
                     )
                     sys.stdout.flush()
                     ans = input().strip()
@@ -7198,14 +6783,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     out_fmt = resolve_format(args.output, args.format)
-    sqlite_append = args.sqlite_append is not None
-    if args.sqlite_append is not None and args.sqlite_append != "__EXISTING__":
-        if args.sqlite or out_fmt == "sqlite" or os.path.isdir(args.sqlite_append):
-            args.paths = [args.sqlite_append, *args.paths]
-        else:
-            args.sqlite = args.sqlite_append
 
-    _structured_load_exts = (".csv", ".tsv", ".json", ".jsonl", ".ndjson", ".db", ".sqlite", ".sqlite3")
+    _structured_load_exts = (".csv", ".tsv", ".json", ".jsonl", ".ndjson")
     browse_after = False
     standalone_browse_file: Optional[str] = None
     if args.browse is not None:
@@ -7251,8 +6830,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         last_fx: Optional[Dict[str, object]] = None
         for fx_path in args.fix_ts:
             try:
+                fx_in = fx_path
+                if fx_path.lower().endswith((".csv", ".tsv")):
+                    fx_in, _ = _csv_utils.maybe_clean_broken_csv(
+                        fx_path,
+                        clean_csv=args.clean_csv,
+                        interactive=not (args.no_clean_prompt or args.no_tui),
+                    )
                 fx_res = fix_file_timestamps(
-                    fx_path,
+                    fx_in,
                     out_path=args.output,
                     ts_col=args.ts_col,
                     utc=args.utc,
@@ -7269,25 +6855,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     f"-> {fx_res['output']}",
                     file=sys.stderr,
                 )
-            except (OSError, ValueError, json.JSONDecodeError, sqlite3.Error) as exc:
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
                 fix_failed = True
                 print(f"[ERROR] {fx_path}: {exc}", file=sys.stderr)
-        if args.xlsx and not fix_failed and len(args.fix_ts) == 1 and last_fx and last_fx["format"] == "csv":
-            try:
-                xl_fx = _excel_export.csv_to_excel(
-                    str(last_fx["output"]),
-                    output_path=args.xlsx,
-                    ts_column="ts",
-                    host_colors=pinned_host_colors,
-                    wrap_text=args.wrap,
-                )
-                print(
-                    f"Excel export: {xl_fx.row_count:,} row(s), {len(xl_fx.host_colors)} host color(s) -> {xl_fx.output_path}",
-                    file=sys.stderr,
-                )
-            except (OSError, ValueError) as exc:
-                fix_failed = True
-                print(f"[ERROR] Excel export failed: {exc}", file=sys.stderr)
         return 2 if fix_failed else 0
 
     display_tz = output_tz_obj
@@ -7336,8 +6906,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         and not args.regex_pattern
         and not args.keywords_files
         and not args.merge
-        and not args.sqlite
-        and not sqlite_append
         and not args.decode_csv
         and not args.export_payloads
         and not inc_sources
@@ -7373,25 +6941,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     f"trimmed {cut_res['trimmed']:,}/{cut_res['total']:,} row(s) -> {cut_res['output']}",
                     file=sys.stderr,
                 )
-                if args.xlsx:
-                    xl_cut = _excel_export.csv_to_excel(
-                        str(cut_res["output"]),
-                        output_path=args.xlsx,
-                        ts_column=args.ts_col,
-                        host_colors=pinned_host_colors,
-                        wrap_text=args.wrap,
-                    )
-                    print(
-                        f"Excel export: {xl_cut.row_count:,} row(s), {len(xl_cut.host_colors)} host color(s) -> {xl_cut.output_path}",
-                        file=sys.stderr,
-                    )
                 return 0
             except (OSError, ValueError) as exc:
                 print(f"Error: {exc}", file=sys.stderr)
                 return 2
 
     from_load_export = False
-    if standalone_browse_file is not None and (args.output or args.sqlite or sqlite_append):
+    if standalone_browse_file is not None and args.output:
         args.merge = [standalone_browse_file]
         standalone_browse_file = None
         from_load_export = True
@@ -7400,6 +6956,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not os.path.isfile(standalone_browse_file):
             print(f"Error: File not found: {standalone_browse_file}", file=sys.stderr)
             return 2
+        if standalone_browse_file.lower().endswith((".csv", ".tsv")):
+            standalone_browse_file, _ = _csv_utils.maybe_clean_broken_csv(
+                standalone_browse_file,
+                clean_csv=args.clean_csv,
+                interactive=not (args.no_clean_prompt or args.no_tui),
+            )
         start_ep_b = start_dt.timestamp() if start_dt is not None else None
         end_ep_b = end_dt.timestamp() if end_dt is not None else None
         in_tz_opt = input_tz_obj if args.input_tz.strip().lower() != "local" else None
@@ -7524,24 +7086,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         f"Exported {cnt_exp:,} decoded payload(s) across {store.total_count:,} record(s) -> {exp_dir_b}",
                         file=sys.stderr,
                     )
-                if args.xlsx:
-                    xl_sum = _export_matches_to_xlsx(
-                        store.iter_sorted(),
-                        args.xlsx,
-                        include_hostname=has_host_b,
-                        include_source=has_src_b,
-                        include_ctx=has_ctx_b,
-                        include_notes=has_notes_b,
-                        host_colors=pinned_host_colors,
-                        wrap_text=args.wrap,
-                        source_csv_path=args.decode_csv,
-                        cache_dir=args.cache_dir,
-                    )
-                    print(
-                        f"Excel export: {xl_sum.row_count:,} row(s), {len(xl_sum.host_colors)} host color(s) -> {xl_sum.output_path}",
-                        file=sys.stderr,
-                    )
-                if args.decode_csv or args.export_payloads or args.xlsx:
+                if args.decode_csv or args.export_payloads:
                     return 0
                 b_color = (not args.no_color) and ("NO_COLOR" not in os.environ)
                 src_lbl = os.path.basename(standalone_browse_file)
@@ -7570,32 +7115,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     focus_col=args.focus_col,
                     search_payloads=args.search_payloads,
                 )
-        except (OSError, ValueError, json.JSONDecodeError, sqlite3.Error) as exc:
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
             print(f"Error loading {standalone_browse_file}: {exc}", file=sys.stderr)
-            return 2
-
-    if out_fmt == "sqlite":
-        if not args.output and not args.sqlite:
-            print("Error: SQLite format requires an output path (-o FILE.db or --sqlite FILE.db).", file=sys.stderr)
-            return 2
-        sqlite_out_path: Optional[str] = args.output or args.sqlite
-    else:
-        sqlite_out_path = args.sqlite
-
-    if sqlite_append and not sqlite_out_path:
-        print(
-            "Error: --sqlite-append requires a SQLite file path (--sqlite FILE.db, -o FILE.db, or --sqlite-append FILE.db).",
-            file=sys.stderr,
-        )
-        return 2
-    if sqlite_append and sqlite_out_path and os.path.exists(sqlite_out_path) and os.path.getsize(sqlite_out_path) > 0:
-        try:
-            with open(sqlite_out_path, "rb") as sqfh:
-                if sqfh.read(16) != SQLITE_MAGIC:
-                    print(f"Error: {sqlite_out_path!r} exists and is not a valid SQLite database.", file=sys.stderr)
-                    return 2
-        except OSError as exc:
-            print(f"Error checking SQLite file {sqlite_out_path!r}: {exc}", file=sys.stderr)
             return 2
 
     md_path: Optional[str] = None
@@ -7605,18 +7126,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif args.output:
             stem, _ = os.path.splitext(args.output)
             md_path = f"{stem}_summary.md"
-        elif sqlite_out_path:
-            stem, _ = os.path.splitext(sqlite_out_path)
-            md_path = f"{stem}_summary.md"
 
-    if args.output and out_fmt != "sqlite":
+    if args.output:
         out_dir = os.path.dirname(os.path.abspath(args.output))
         if out_dir:
             os.makedirs(out_dir, exist_ok=True)
-    if sqlite_out_path:
-        sq_dir = os.path.dirname(os.path.abspath(sqlite_out_path))
-        if sq_dir:
-            os.makedirs(sq_dir, exist_ok=True)
     if md_path:
         md_dir = os.path.dirname(os.path.abspath(md_path))
         if md_dir:
@@ -7664,6 +7178,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 alias, fpath, is_explicit, src_tz_spec, spec_host = _parse_source_spec(
                     spec, default_alias_from_stem=not from_load_export
                 )
+                if fpath.lower().endswith((".csv", ".tsv")) and os.path.isfile(fpath):
+                    fpath, _ = _csv_utils.maybe_clean_broken_csv(
+                        fpath,
+                        clean_csv=args.clean_csv,
+                        interactive=not (args.no_clean_prompt or args.no_tui),
+                    )
                 resolved_srcs.append((alias, fpath))
                 src_in_tz = resolve_timezone(src_tz_spec) if src_tz_spec else in_tz_opt
                 try:
@@ -7753,7 +7273,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 if sl is None or m.ts_epoch > sl[0]:
                                     m_src_last[m.source] = (m.ts_epoch, m.ts)
                         match_store.add(m)
-                except (OSError, ValueError, json.JSONDecodeError, sqlite3.Error) as exc:
+                except (OSError, ValueError, json.JSONDecodeError) as exc:
                     merge_errs.append({"file": fpath, "message": str(exc)})
 
             elapsed_m = time.monotonic() - t0
@@ -7799,25 +7319,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             written_m: List[str] = []
             text_color_m = (not args.output) and sys.stdout.isatty() and (not args.no_color) and ("NO_COLOR" not in os.environ)
             text_uni_m = True if args.output else ("utf" in (getattr(sys.stdout, "encoding", None) or "").lower())
-            suppress_m_txt = (browse_after or bool(sqlite_out_path)) and (not args.output) and (out_fmt == "text")
+            suppress_m_txt = browse_after and (not args.output) and (out_fmt == "text")
 
             out_fh_m = (
                 open(args.output, "w", encoding="utf-8", newline="" if out_fmt == "csv" else None)
-                if (args.output and out_fmt != "sqlite")
+                if args.output
                 else sys.stdout
             )
             try:
-                if out_fmt == "sqlite":
-                    assert sqlite_out_path is not None
-                    _write_sqlite_db(
-                        sqlite_out_path,
-                        summary_m,
-                        _iter_m_with_samples(),
-                        merge_errs,
-                        append=sqlite_append,
-                    )
-                    written_m.append(sqlite_out_path)
-                elif out_fmt == "json":
+                if out_fmt == "json":
                     _write_json_streaming(out_fh_m, summary_m, _iter_m_with_samples(), merge_errs, include_ctx_m)
                     if args.output:
                         written_m.append(args.output)
@@ -7880,17 +7390,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if args.output:
                         written_m.append(args.output)
 
-                if out_fmt != "sqlite" and sqlite_out_path:
-                    _write_sqlite_db(
-                        sqlite_out_path,
-                        summary_m,
-                        _iter_m_with_samples() if not m_samples else match_store.iter_sorted(),
-                        merge_errs,
-                        append=sqlite_append,
-                    )
-                    written_m.append(sqlite_out_path)
             finally:
-                if args.output and out_fmt != "sqlite":
+                if args.output:
                     out_fh_m.close()
 
             if args.cut_after and args.output and out_fmt == "csv":
@@ -8017,23 +7518,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                     f"Exported {cnt_m:,} decoded payload(s) -> {exp_dir_m}",
                     file=sys.stderr,
                 )
-            if args.xlsx and match_store.total_count > 0:
-                xl_sum_m = _export_matches_to_xlsx(
-                    match_store.iter_sorted(),
-                    args.xlsx,
-                    include_hostname=include_host_m,
-                    include_source=include_src_m,
-                    include_ctx=include_ctx_m,
-                    include_notes=include_notes_m,
-                    host_colors=pinned_host_colors,
-                    wrap_text=args.wrap,
-                    source_csv_path=args.decode_csv,
-                    cache_dir=args.cache_dir,
-                )
-                print(
-                    f"Excel export: {xl_sum_m.row_count:,} row(s), {len(xl_sum_m.host_colors)} host color(s) -> {xl_sum_m.output_path}",
-                    file=sys.stderr,
-                )
             if browse_after:
                 if match_store.total_count == 0:
                     print("No merged entries found — skipping interactive browser.", file=sys.stderr)
@@ -8056,8 +7540,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         shell_path=args.shell,
                         transform_list=args.transform_list,
                         export_dir=args.export_dir,
-                        default_save_path=args.save_cleaned or _default_cleaned_path(args.output or sqlite_out_path),
-                        default_decoded_path=args.decode_csv or _default_decoded_path(args.output or sqlite_out_path),
+                        default_save_path=args.save_cleaned or _default_cleaned_path(args.output),
+                        default_decoded_path=args.decode_csv or _default_decoded_path(args.output),
                         decoded_only=args.decoded_only,
                         focus_col=args.focus_col,
                         search_payloads=args.search_payloads,
@@ -8170,14 +7654,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         b64_depth=args.b64_depth,
     )
 
-    if out_fmt == "sqlite":
-        assert sqlite_out_path is not None
-        out_desc = f"{os.path.basename(sqlite_out_path)} (sqlite)"
-    elif args.output and sqlite_out_path:
-        out_desc = f"{os.path.basename(args.output)} ({out_fmt}) + {os.path.basename(sqlite_out_path)} (sqlite)"
-    elif sqlite_out_path:
-        out_desc = f"{os.path.basename(sqlite_out_path)} (sqlite)"
-    elif args.output:
+    if args.output:
         out_desc = f"{os.path.basename(args.output)} ({out_fmt})"
     else:
         out_desc = f"stdout ({out_fmt})"
@@ -8205,17 +7682,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     stream_output = (
         (args.sort == "none")
         and (not browse_after)
-        and (out_fmt not in ("json", "sqlite"))
-        and (not sqlite_out_path)
+        and (out_fmt != "json")
         and (not args.decode_csv)
         and (not args.export_payloads)
-        and (not args.xlsx)
     )
-    suppress_text_stdout = (browse_after or bool(sqlite_out_path)) and (not args.output) and (out_fmt == "text")
+    suppress_text_stdout = browse_after and (not args.output) and (out_fmt == "text")
 
     out_fh = (
         open(args.output, "w", encoding="utf-8", newline="" if out_fmt == "csv" else None)
-        if (args.output and out_fmt != "sqlite")
+        if args.output
         else sys.stdout
     )
     csv_writer = None
@@ -8575,17 +8050,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not stream_output:
             sample_matches = []
             sample_counts_by_kw = {}
-            if out_fmt == "sqlite":
-                assert sqlite_out_path is not None
-                _write_sqlite_db(
-                    sqlite_out_path,
-                    summary_obj,
-                    _iter_sorted_with_samples(),
-                    errors,
-                    append=sqlite_append,
-                )
-                written_files.append(sqlite_out_path)
-            elif out_fmt == "json":
+            if out_fmt == "json":
                 _write_json_streaming(out_fh, summary_obj, _iter_sorted_with_samples(), errors, include_ctx)
                 if args.output:
                     written_files.append(args.output)
@@ -8631,15 +8096,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                             break
                 if args.output:
                     written_files.append(args.output)
-            if out_fmt != "sqlite" and sqlite_out_path:
-                _write_sqlite_db(
-                    sqlite_out_path,
-                    summary_obj,
-                    _iter_sorted_with_samples() if not sample_matches else match_store.iter_sorted(),
-                    errors,
-                    append=sqlite_append,
-                )
-                written_files.append(sqlite_out_path)
         else:
             if out_fmt == "jsonl":
                 out_fh.write(json.dumps({"type": "summary", **summary_obj}, ensure_ascii=False) + "\n")
@@ -8657,7 +8113,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.output:
                 written_files.append(args.output)
 
-        if args.output and out_fmt != "sqlite":
+        if args.output:
             out_fh.close()
 
         if args.cut_after and args.output and out_fmt == "csv" and not interrupted:
@@ -8796,23 +8252,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"Exported {cnt_live:,} decoded payload(s) -> {exp_dir_live}",
                 file=sys.stderr,
             )
-        if args.xlsx and not interrupted and match_store.total_count > 0:
-            include_host_xl = include_hostname or bool(counts_by_host)
-            xl_sum_live = _export_matches_to_xlsx(
-                match_store.iter_sorted(),
-                args.xlsx,
-                include_hostname=include_host_xl,
-                include_source=include_source,
-                include_ctx=include_ctx,
-                host_colors=pinned_host_colors,
-                wrap_text=args.wrap,
-                source_csv_path=args.decode_csv,
-                cache_dir=args.cache_dir,
-            )
-            print(
-                f"Excel export: {xl_sum_live.row_count:,} row(s), {len(xl_sum_live.host_colors)} host color(s) -> {xl_sum_live.output_path}",
-                file=sys.stderr,
-            )
         if browse_after and not interrupted:
             if match_store.total_count == 0:
                 print("No matching entries found — skipping interactive browser.", file=sys.stderr)
@@ -8838,8 +8277,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     shell_path=args.shell,
                     transform_list=args.transform_list,
                     export_dir=args.export_dir,
-                    default_save_path=args.save_cleaned or _default_cleaned_path(args.output or sqlite_out_path),
-                    default_decoded_path=args.decode_csv or _default_decoded_path(args.output or sqlite_out_path),
+                    default_save_path=args.save_cleaned or _default_cleaned_path(args.output),
+                    default_decoded_path=args.decode_csv or _default_decoded_path(args.output),
                     decoded_only=args.decoded_only,
                     focus_col=args.focus_col,
                     search_payloads=args.search_payloads,

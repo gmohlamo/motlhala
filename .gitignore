@@ -12,3 +12,4 @@ venv/
 *.sqlite3
 *.sqlite*-wal
 *.sqlite*-shm
+tui/motlhala-tui

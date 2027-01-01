@@ -1,0 +1,315 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"sync"
+)
+
+type GraphSummary struct {
+	DBPath      string         `json:"db_path"`
+	Events      int            `json:"events"`
+	Findings    int            `json:"findings"`
+	Nodes       int            `json:"nodes"`
+	Edges       int            `json:"edges"`
+	Traces      int            `json:"traces"`
+	ManualNodes int            `json:"manual_nodes"`
+	ManualEdges int            `json:"manual_edges"`
+	NodeTypes   map[string]int `json:"node_types"`
+}
+
+type Node struct {
+	ID         int    `json:"id"`
+	NodeKey    string `json:"node_key"`
+	NodeType   string `json:"node_type"`
+	Label      string `json:"label"`
+	Severity   string `json:"severity"`
+	Notes      string `json:"notes"`
+	Manual     int    `json:"manual"`
+	FirstSeen  string `json:"first_seen"`
+	LastSeen   string `json:"last_seen"`
+	InDegree   int    `json:"in_degree"`
+	OutDegree  int    `json:"out_degree"`
+	EventCount int    `json:"event_count"`
+	TraceCount int    `json:"trace_count"`
+}
+
+type Edge struct {
+	ID        int    `json:"id"`
+	SrcNodeID int    `json:"src_node_id"`
+	RelType   string `json:"rel_type"`
+	DstNodeID int    `json:"dst_node_id"`
+	EventID   *int   `json:"event_id"`
+	TraceDBID *int   `json:"trace_db_id"`
+	TS        string `json:"ts"`
+	Severity  string `json:"severity"`
+	Notes     string `json:"notes"`
+	Manual    int    `json:"manual"`
+	SrcType   string `json:"src_type"`
+	SrcLabel  string `json:"src_label"`
+	DstType   string `json:"dst_type"`
+	DstLabel  string `json:"dst_label"`
+	EventText string `json:"event_text"`
+	TraceCode string `json:"trace_code"`
+}
+
+type EventItem struct {
+	ID     int    `json:"id"`
+	TS     string `json:"ts"`
+	Host   string `json:"host"`
+	Source string `json:"source"`
+	File   string `json:"file"`
+	LineNo int    `json:"line_no"`
+	Text   string `json:"text"`
+	Manual int    `json:"manual"`
+	Notes  string `json:"notes"`
+	Role   string `json:"role"`
+}
+
+type TraceStep struct {
+	StepIndex int    `json:"step_index"`
+	Stage     string `json:"stage"`
+	RuleID    string `json:"rule_id"`
+	Severity  string `json:"severity"`
+	Summary   string `json:"summary"`
+	EventTS   string `json:"event_ts"`
+	EventText string `json:"event_text"`
+	EventHost string `json:"event_host"`
+}
+
+type TraceItem struct {
+	ID          int         `json:"id"`
+	TraceID     string      `json:"trace_id"`
+	Kind        string      `json:"kind"`
+	Title       string      `json:"title"`
+	Description string      `json:"description"`
+	Severity    string      `json:"severity"`
+	Host        string      `json:"host"`
+	Target      string      `json:"target"`
+	Manual      int         `json:"manual"`
+	Steps       []TraceStep `json:"steps"`
+}
+
+type NodeDetail struct {
+	Node          Node        `json:"node"`
+	InboundEdges  []Edge      `json:"inbound_edges"`
+	OutboundEdges []Edge      `json:"outbound_edges"`
+	Events        []EventItem `json:"events"`
+	Traces        []TraceItem `json:"traces"`
+}
+
+type PathResult struct {
+	Hops          int    `json:"hops"`
+	Src           string `json:"src"`
+	Dst           string `json:"dst"`
+	Chronological bool   `json:"chronological"`
+	Edges         []Edge `json:"edges"`
+}
+
+type rpcRequest struct {
+	ID     int            `json:"id"`
+	Method string         `json:"method"`
+	Params map[string]any `json:"params,omitempty"`
+}
+
+type rpcResponse struct {
+	ID     int             `json:"id"`
+	OK     bool            `json:"ok"`
+	Result json.RawMessage `json:"result"`
+	Error  string          `json:"error"`
+}
+
+type RPCClient struct {
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	reader *bufio.Reader
+	mu     sync.Mutex
+	nextID int
+}
+
+func StartRPC(pythonBin, pythonPath, dbPath string) (*RPCClient, error) {
+	if pythonBin == "" {
+		pythonBin = "python3"
+	}
+	cmd := exec.Command(pythonBin, "-B", "-m", "motlhala", "trace", "--db", dbPath, "--_rpc")
+	env := os.Environ()
+	if pythonPath != "" {
+		env = append(env, "PYTHONPATH="+pythonPath)
+	}
+	cmd.Env = env
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	c := &RPCClient{
+		cmd:    cmd,
+		stdin:  stdin,
+		reader: bufio.NewReaderSize(stdout, 256*1024),
+		nextID: 1,
+	}
+	if err := c.callInto("ping", nil, nil); err != nil {
+		c.Close()
+		return nil, fmt.Errorf("rpc ping failed: %w", err)
+	}
+	return c, nil
+}
+
+func (c *RPCClient) Close() {
+	if c == nil {
+		return
+	}
+	if c.stdin != nil {
+		_ = c.stdin.Close()
+	}
+	if c.cmd != nil && c.cmd.Process != nil {
+		_ = c.cmd.Wait()
+	}
+}
+
+func (c *RPCClient) callInto(method string, params map[string]any, out any) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	id := c.nextID
+	c.nextID++
+	req := rpcRequest{ID: id, Method: method, Params: params}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	if _, err := c.stdin.Write(append(raw, '\n')); err != nil {
+		return err
+	}
+	line, err := c.reader.ReadBytes('\n')
+	if err != nil {
+		return err
+	}
+	var resp rpcResponse
+	if err := json.Unmarshal(line, &resp); err != nil {
+		return fmt.Errorf("bad rpc json: %w", err)
+	}
+	if !resp.OK {
+		if resp.Error == "" {
+			return errors.New("rpc error")
+		}
+		return errors.New(resp.Error)
+	}
+	if out != nil && len(resp.Result) > 0 && string(resp.Result) != "null" {
+		return json.Unmarshal(resp.Result, out)
+	}
+	return nil
+}
+
+func (c *RPCClient) Summary() (GraphSummary, error) {
+	var s GraphSummary
+	err := c.callInto("summary", nil, &s)
+	return s, err
+}
+
+func (c *RPCClient) ListNodes(nodeType, query string) ([]Node, error) {
+	var nodes []Node
+	err := c.callInto("list_nodes", map[string]any{"node_type": nodeType, "query": query}, &nodes)
+	return nodes, err
+}
+
+func (c *RPCClient) NodeDetail(nodeID int) (*NodeDetail, error) {
+	var d NodeDetail
+	err := c.callInto("node_detail", map[string]any{"node_id": nodeID}, &d)
+	if err != nil {
+		return nil, err
+	}
+	if d.Node.ID == 0 {
+		return nil, nil
+	}
+	return &d, nil
+}
+
+func (c *RPCClient) FindPaths(src, dst string, maxDepth int, chronological bool) ([]PathResult, error) {
+	var paths []PathResult
+	err := c.callInto("find_paths", map[string]any{
+		"src":           src,
+		"dst":           dst,
+		"max_depth":     maxDepth,
+		"chronological": chronological,
+	}, &paths)
+	return paths, err
+}
+
+func (c *RPCClient) AddNode(nodeType, label, severity, notes string) (Node, error) {
+	var n Node
+	err := c.callInto("add_node", map[string]any{
+		"node_type": nodeType,
+		"label":     label,
+		"severity":  severity,
+		"notes":     notes,
+	}, &n)
+	return n, err
+}
+
+func (c *RPCClient) AddEdge(src, relType, dst, eventText, traceID, severity, notes string) (Edge, error) {
+	var e Edge
+	err := c.callInto("add_edge", map[string]any{
+		"src":        src,
+		"rel_type":   relType,
+		"dst":        dst,
+		"event_text": eventText,
+		"trace_id":   traceID,
+		"severity":   severity,
+		"notes":      notes,
+	}, &e)
+	return e, err
+}
+
+func (c *RPCClient) AddEvent(text, ts, traceID, stage string, nodeSpecs []string, severity string) error {
+	return c.callInto("add_event", map[string]any{
+		"text":       text,
+		"ts":         ts,
+		"trace_id":   traceID,
+		"stage":      stage,
+		"node_specs": nodeSpecs,
+		"severity":   severity,
+	}, nil)
+}
+
+func (c *RPCClient) AddToTrace(traceID, title, stage, summary string, nodeID int, severity string) error {
+	return c.callInto("add_to_trace", map[string]any{
+		"trace_id": traceID,
+		"title":    title,
+		"stage":    stage,
+		"summary":  summary,
+		"node_id":  nodeID,
+		"severity": severity,
+	}, nil)
+}
+
+func (c *RPCClient) UpdateNote(nodeID int, notes string) error {
+	return c.callInto("update_note", map[string]any{"node_id": nodeID, "notes": notes}, nil)
+}
+
+func (c *RPCClient) DeleteEdge(edgeID int) error {
+	return c.callInto("delete_edge", map[string]any{"edge_id": edgeID}, nil)
+}
+
+func (c *RPCClient) DeleteNode(nodeID int) error {
+	return c.callInto("delete_node", map[string]any{"node_id": nodeID}, nil)
+}
+
+func (c *RPCClient) ExportOutputs(format, path string) (string, error) {
+	var res struct {
+		Path string `json:"path"`
+	}
+	err := c.callInto("export_outputs", map[string]any{"format": format, "path": path}, &res)
+	return res.Path, err
+}

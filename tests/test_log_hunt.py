@@ -1567,8 +1567,8 @@ def test_fzf_search_pretty_exceptions_compact_ts_and_load() -> None:
     assert "--delimiter=\t" in captured_cmds[0] and "--with-nth=3.." in captured_cmds[0], captured_cmds[0]
     assert "--exact" in captured_cmds[0], captured_cmds[0]
     assert "--exact" not in captured_cmds[1], captured_cmds[1]
-    assert any(a.startswith("--preview=") and "--_query {q}" in a for a in captured_cmds[0]), captured_cmds[0]
-    assert any(a.startswith("--bind=enter:execute(") and "--_query {q}" in a for a in captured_cmds[0]), captured_cmds[0]
+    assert any(a.startswith("--preview=") and "--_query={q}" in a for a in captured_cmds[0]), captured_cmds[0]
+    assert any(a.startswith("--bind=enter:execute(") and "--_query={q}" in a for a in captured_cmds[0]), captured_cmds[0]
 
     # Live query term parsing & dual-highlighting in expanded preview
     q_terms = lh._parse_fzf_query_terms("sshd !healthcheck 'root ^admin | .php$")
@@ -2123,7 +2123,7 @@ def test_hostname_column_and_source_filtering() -> None:
         assert re.search(r"\|\s*db01\s*\|\s*1\s*\|", md_txt), md_txt
         _assert_md_tables_aligned(md_txt)
 
-        # 3. Post-generation --merge with HOST:=FILE preserves existing source while setting hostname in CSV + SQLite
+        # 3. Post-generation --merge with HOST:=FILE preserves existing source while setting hostname in CSV
         web02_no_host = os.path.join(tmp, "web02_raw.csv")
         p3a = subprocess.run(
             [sys.executable, "-B", script, "-f", f"nginx={nginx2_log}", "-k", "ioc_host_alpha", "-o", web02_no_host, "--no-tui"],
@@ -2133,13 +2133,11 @@ def test_hostname_column_and_source_filtering() -> None:
         assert p3a.returncode == 0, p3a.stderr
 
         merged_csv = os.path.join(tmp, "merged.csv")
-        merged_db = os.path.join(tmp, "merged.db")
         p3b = subprocess.run(
             [
                 sys.executable, "-B", script,
                 "--merge", multi_csv, f"web02:={web02_no_host}",
                 "-o", merged_csv,
-                "--sqlite", merged_db,
                 "--no-tui",
             ],
             capture_output=True,
@@ -2154,19 +2152,7 @@ def test_hostname_column_and_source_filtering() -> None:
             ("web02", "nginx"),
         ], mr
 
-        conn = sqlite3.connect(merged_db)
-        try:
-            idx_names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
-            assert "idx_matches_hostname" in idx_names, idx_names
-            fts_rows = conn.execute(
-                "SELECT m.hostname, m.source FROM matches_fts f JOIN matches m ON m.id = f.rowid "
-                "WHERE matches_fts MATCH 'hostname:web02'"
-            ).fetchall()
-            assert fts_rows == [("web02", "nginx")], fts_rows
-        finally:
-            conn.close()
-
-        # 4. Post-generation filtering on CSV and SQLite (--load/--merge + --filter-source/--exclude-source/--filter-host/--exclude-host)
+        # 4. Post-generation filtering on CSV (--load/--merge + --filter-source/--exclude-source/--filter-host/--exclude-host)
         only_nginx = os.path.join(tmp, "only_nginx.csv")
         p4a = subprocess.run(
             [sys.executable, "-B", script, "--load", merged_csv, "--filter-source", "NGINX", "-o", only_nginx, "--no-tui"],
@@ -2207,90 +2193,31 @@ def test_hostname_column_and_source_filtering() -> None:
             r4c = list(csv.DictReader(fh))
         assert [(x["hostname"], x["source"]) for x in r4c] == [("web01", "nginx")], r4c
 
-        from_db = os.path.join(tmp, "from_db.csv")
+        from_multi = os.path.join(tmp, "from_multi.csv")
         p4d = subprocess.run(
             [
                 sys.executable, "-B", script,
-                "--merge", merged_db,
+                "--merge", merged_csv,
                 "--filter-source", "mysql,nginx",
                 "--exclude-host", "web01,web02",
-                "-o", from_db,
+                "-o", from_multi,
                 "--no-tui",
             ],
             capture_output=True,
             text=True,
         )
         assert p4d.returncode == 0, p4d.stderr
-        with open(from_db, encoding="utf-8", newline="") as fh:
+        with open(from_multi, encoding="utf-8", newline="") as fh:
             r4d = list(csv.DictReader(fh))
         assert [(x["hostname"], x["source"]) for x in r4d] == [("db01", "mysql")], r4d
 
-        # 5. Backwards compatibility: legacy SQLite DB without hostname column reads cleanly and migrates on --sqlite-append
-        legacy_db = os.path.join(tmp, "legacy.db")
-        lconn = sqlite3.connect(legacy_db)
-        try:
-            lconn.executescript(
-                """
-                CREATE TABLE runs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    started_at TEXT,
-                    finished_at TEXT,
-                    elapsed_seconds REAL,
-                    sort_order TEXT,
-                    input_tz TEXT,
-                    output_tz TEXT,
-                    start_date TEXT,
-                    end_date TEXT,
-                    total_matches INTEGER,
-                    files_total INTEGER,
-                    files_matched INTEGER,
-                    summary_json TEXT
-                );
-                CREATE TABLE matches (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    run_id INTEGER,
-                    ts TEXT NOT NULL,
-                    ts_epoch REAL,
-                    source TEXT NOT NULL,
-                    file TEXT NOT NULL,
-                    line_no INTEGER NOT NULL,
-                    keyword TEXT NOT NULL,
-                    match_text TEXT NOT NULL,
-                    line TEXT NOT NULL,
-                    context_before TEXT NOT NULL,
-                    context_after TEXT NOT NULL
-                );
-                CREATE TABLE errors (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, file TEXT NOT NULL, message TEXT NOT NULL);
-                CREATE VIRTUAL TABLE matches_fts USING fts5(source, file, keyword, match_text, line, content='matches', content_rowid='id');
-                """
-            )
-            lconn.execute(
-                "INSERT INTO matches (run_id, ts, ts_epoch, source, file, line_no, keyword, match_text, line, context_before, context_after) "
-                "VALUES (1, '2026-11-15 07:59:00', 1794729540.0, 'oldsrc', '/var/log/old.log', 1, 'ioc_host_alpha', 'ioc_host_alpha', 'legacy hit', '', '')"
-            )
-            lconn.commit()
-        finally:
-            lconn.close()
-
-        legacy_recs = lh.load_records_from_file(legacy_db)
-        assert len(legacy_recs) == 1 and legacy_recs[0].hostname == "" and legacy_recs[0].source == "oldsrc", legacy_recs
-
-        p5 = subprocess.run(
-            [sys.executable, "-B", script, "--merge", web01_csv, "--sqlite-append", legacy_db, "--no-tui"],
+        # 5. Confirm --sqlite flag was removed from log_hunt (exit code 2)
+        p_sq_gone = subprocess.run(
+            [sys.executable, "-B", script, "--sqlite", os.path.join(tmp, "nope.db")],
             capture_output=True,
             text=True,
         )
-        assert p5.returncode == 0, p5.stderr
-        migrated_recs = lh.load_records_from_file(legacy_db)
-        assert [(r.hostname, r.source) for r in migrated_recs] == [("", "oldsrc"), ("web01", "nginx")], migrated_recs
-        mconn = sqlite3.connect(legacy_db)
-        try:
-            fts_migrated = mconn.execute(
-                "SELECT m.hostname FROM matches_fts f JOIN matches m ON m.id = f.rowid WHERE matches_fts MATCH 'hostname:web01'"
-            ).fetchall()
-            assert fts_migrated == [("web01",)], fts_migrated
-        finally:
-            mconn.close()
+        assert p_sq_gone.returncode == 2, (p_sq_gone.returncode, p_sq_gone.stderr)
 
         # 6. Auto-extraction from Defender KQL DeviceName CSV and systemd journal _HOSTNAME
         kql_csv = os.path.join(tmp, "defender.csv")
@@ -2388,9 +2315,6 @@ class TestLogHunt(unittest.TestCase):
     def test_fzf_search_pretty_exceptions_compact_ts_and_load(self) -> None:
         test_fzf_search_pretty_exceptions_compact_ts_and_load()
 
-    def test_sqlite_export_fts_load_and_merge(self) -> None:
-        test_sqlite_export_fts_load_and_merge()
-
     def test_search_tui_widths(self) -> None:
         test_search_tui_widths()
 
@@ -2436,20 +2360,18 @@ class TestLogHunt(unittest.TestCase):
                     "decoded_c", "0",
                 ])
 
-            fixed_xlsx = os.path.join(tmp, "hits_fixed.xlsx")
             p_fix_csv = subprocess.run(
                 [
                     sys.executable, "-B", script,
                     "--fix-ts", gen_csv, "--ts-col", "EventCreated",
                     "--input-tz", "UTC", "--output-tz", "+02:00",
-                    "--xlsx", fixed_xlsx, "--no-tui",
+                    "--no-tui",
                 ],
                 capture_output=True, text=True,
             )
             self.assertEqual(p_fix_csv.returncode, 0, p_fix_csv.stderr)
             fixed_csv = os.path.join(tmp, "hits_fixed.csv")
             self.assertTrue(os.path.isfile(fixed_csv))
-            self.assertTrue(os.path.isfile(fixed_xlsx))
             with open(fixed_csv, encoding="utf-8", newline="") as ffh:
                 frows = list(csv.DictReader(ffh))
             self.assertEqual([r["hostname"] for r in frows], ["db01", "web01"])
@@ -2491,30 +2413,6 @@ class TestLogHunt(unittest.TestCase):
             self.assertEqual([jlines[0]["hostname"], jlines[1]["hostname"]], ["db01", "web01"])
             self.assertEqual(jlines[0]["ts"], "2026-12-21 08:00:00")
             self.assertEqual(jlines[2]["type"], "summary")
-
-            gen_db = os.path.join(tmp, "case.db")
-            m_db = [
-                lh.LogMatch(
-                    file="raw.csv", line_no=1, ts="2026-12-27 12:00:00", keyword="k", match_text="k",
-                    line="Timestamp=2026-12-27 12:00:00 | EventCreated=2026-12-15 03:00:00Z | msg=alpha_token",
-                    ts_epoch=1798365600.0, source="kql", hostname="web01",
-                ),
-            ]
-            lh._write_sqlite_db(gen_db, {"started_at": "x", "finished_at": "x", "total_matches": 1}, m_db, [], append=False)
-            p_db = subprocess.run(
-                [sys.executable, "-B", script, "--fix-ts", gen_db, "--ts-col", "EventCreated", "--utc", "--in-place", "--no-tui"],
-                capture_output=True, text=True,
-            )
-            self.assertEqual(p_db.returncode, 0, p_db.stderr)
-            conn = sqlite3.connect(gen_db)
-            try:
-                row = conn.execute("SELECT ts, ts_epoch FROM matches").fetchone()
-                self.assertEqual(row[0], "2026-12-15 03:00:00")
-                self.assertAlmostEqual(row[1], datetime(2026, 12, 15, 3, 0, 0, tzinfo=timezone.utc).timestamp(), places=2)
-                fts_hit = conn.execute("SELECT rowid FROM matches_fts WHERE matches_fts MATCH 'alpha_token'").fetchall()
-                self.assertEqual(len(fts_hit), 1)
-            finally:
-                conn.close()
 
     def test_cut_after_column_trimming(self) -> None:
         import base64
@@ -2610,14 +2508,13 @@ class TestLogHunt(unittest.TestCase):
                 rrows = list(csv.DictReader(rfh))
             self.assertEqual(rrows[0]["clean_line"], "ERROR boot")
 
-            # 3. Combined --decode-csv + --cut-col decoded_line + --xlsx
+            # 3. Combined --decode-csv + --cut-col decoded_line
             dec_csv = os.path.join(tmp, "decoded.csv")
-            dec_xlsx = os.path.join(tmp, "decoded.xlsx")
             p_dec = subprocess.run(
                 [
                     sys.executable, "-B", script, "--load", hits_csv,
                     "--decode-csv", dec_csv, "--cut-col", "decoded_line",
-                    "--cut-after", "| secret.java", "--xlsx", dec_xlsx, "--no-tui",
+                    "--cut-after", "| secret.java", "--no-tui",
                 ],
                 capture_output=True, text=True,
             )
@@ -2625,15 +2522,6 @@ class TestLogHunt(unittest.TestCase):
             with open(dec_csv, encoding="utf-8", newline="") as dfh:
                 drows = list(csv.DictReader(dfh))
             self.assertEqual(drows[1]["decoded_line_trimmed"], "INFO enc=exec payload")
-            self.assertTrue(os.path.isfile(dec_xlsx))
-            with zipfile.ZipFile(dec_xlsx, "r") as zf:
-                s1 = ET.fromstring(zf.read("xl/worksheets/sheet1.xml"))
-            ns = {"ss": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
-            hdrs = [
-                el.text or ""
-                for el in s1.findall("./ss:sheetData/ss:row[@r='1']/ss:c/ss:is/ss:t", ns)
-            ]
-            self.assertIn("decoded_line_trimmed", hdrs)
 
             # Default column 'line' -> 'trimmed_line' with --in-place
             p_ip = subprocess.run(

@@ -22,11 +22,32 @@ class TestCliAndApi(unittest.TestCase):
         for sym in (
             "log_hunt",
             "binlog_hunt",
-            "excel_export",
+            "csv_utils",
+            "completion",
             "payloads",
-            "ExcelExportSummary",
-            "csv_to_excel",
-            "rows_to_excel",
+            "trace_hunt",
+            "trace_rules",
+            "trace_report",
+            "TraceEvent",
+            "FindingRule",
+            "SequenceStep",
+            "SequenceRule",
+            "Finding",
+            "ChainNode",
+            "EventChain",
+            "TraceReport",
+            "RuleRegistry",
+            "build_default_registry",
+            "run_trace",
+            "write_trace_csv",
+            "render_typst_diagram",
+            "render_markdown_report",
+            "CsvBreakReport",
+            "iter_csv_rows_resilient",
+            "iter_csv_dicts_resilient",
+            "inspect_csv_breaks",
+            "clean_csv_file",
+            "maybe_clean_broken_csv",
             "LogMatch",
             "SearchConfig",
             "ExternalMatchStore",
@@ -56,7 +77,7 @@ class TestCliAndApi(unittest.TestCase):
         self.assertEqual(p_ver.returncode, 0, p_ver.stderr)
         self.assertEqual(p_ver.stdout.strip(), f"motlhala {motlhala.__version__}")
 
-        for sub in ([], ["--help"], ["log", "--help"], ["binlog", "--help"], ["excel", "--help"]):
+        for sub in ([], ["--help"], ["log", "--help"], ["binlog", "--help"], ["trace", "--help"], ["completion", "--help"]):
             p_h = subprocess.run(
                 [sys.executable, "-B", "-m", "motlhala", *sub],
                 capture_output=True,
@@ -66,6 +87,29 @@ class TestCliAndApi(unittest.TestCase):
             self.assertEqual(p_h.returncode, 0, (sub, p_h.stderr))
             if sub in ([], ["--help"]):
                 self.assertIn("usage: motlhala", p_h.stdout)
+
+        p_comp = subprocess.run(
+            [sys.executable, "-B", "-m", "motlhala", "completion", "bash"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(p_comp.returncode, 0, p_comp.stderr)
+        for token in ("log binlog trace completion", "--clean-csv", "--ts-col", "--event-col", "--tui", "complete -o default -o bashdefault -F _motlhala_complete motlhala"):
+            self.assertIn(token, p_comp.stdout)
+        self.assertNotIn("--xlsx", p_comp.stdout)
+        self.assertNotIn("--_rpc", p_comp.stdout)
+        self.assertNotIn("--_preview", p_comp.stdout)
+        p_bash = subprocess.run(["bash", "-n"], input=p_comp.stdout, capture_output=True, text=True)
+        self.assertEqual(p_bash.returncode, 0, p_bash.stderr)
+
+        p_excel_gone = subprocess.run(
+            [sys.executable, "-B", "-m", "motlhala", "excel"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(p_excel_gone.returncode, 2)
 
         p_bad = subprocess.run(
             [sys.executable, "-B", "-m", "motlhala", "unknown_cmd"],

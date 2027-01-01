@@ -2,8 +2,30 @@
 
 from __future__ import annotations
 
-from . import binlog_hunt, excel_export, log_hunt, payloads
-from .excel_export import ExcelExportSummary, csv_to_excel, rows_to_excel
+from . import binlog_hunt, completion, csv_utils, log_hunt, payloads, trace_db, trace_hunt, trace_report, trace_rules
+from .trace_db import TraceGraphDB
+from .trace_hunt import run_trace
+from .trace_report import render_markdown_report, render_typst_diagram, write_trace_csv
+from .trace_rules import (
+    ChainNode,
+    EventChain,
+    Finding,
+    FindingRule,
+    RuleRegistry,
+    SequenceRule,
+    SequenceStep,
+    TraceEvent,
+    TraceReport,
+    build_default_registry,
+)
+from .csv_utils import (
+    CsvBreakReport,
+    clean_csv_file,
+    inspect_csv_breaks,
+    iter_csv_dicts_resilient,
+    iter_csv_rows_resilient,
+    maybe_clean_broken_csv,
+)
 from .binlog_hunt import (
     AuthAggregate,
     AuthRecord,
@@ -42,12 +64,36 @@ __all__ = [
     "__version__",
     "log_hunt",
     "binlog_hunt",
-    "excel_export",
+    "csv_utils",
+    "completion",
     "payloads",
+    "trace_hunt",
+    "trace_db",
+    "trace_rules",
+    "trace_report",
+    # Trace IOC extraction & provenance
+    "TraceGraphDB",
+    "TraceEvent",
+    "FindingRule",
+    "SequenceStep",
+    "SequenceRule",
+    "Finding",
+    "ChainNode",
+    "EventChain",
+    "TraceReport",
+    "RuleRegistry",
+    "build_default_registry",
+    "run_trace",
+    "write_trace_csv",
+    "render_typst_diagram",
+    "render_markdown_report",
     # Excel export
-    "ExcelExportSummary",
-    "csv_to_excel",
-    "rows_to_excel",
+    "CsvBreakReport",
+    "iter_csv_rows_resilient",
+    "iter_csv_dicts_resilient",
+    "inspect_csv_breaks",
+    "clean_csv_file",
+    "maybe_clean_broken_csv",
     # Log hunting
     "LogMatch",
     "FileSearchResult",

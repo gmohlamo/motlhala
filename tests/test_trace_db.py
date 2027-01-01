@@ -1,0 +1,280 @@
+"""Unit, RPC, CLI, and live Go TUI PTY tests for `motlhala trace --db` Case Graph."""
+
+from __future__ import annotations
+
+import csv
+import fcntl
+import json
+import os
+import pty
+import select
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import unittest
+
+_SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+from motlhala import trace_db, trace_hunt
+
+
+class TestTraceGraphDB(unittest.TestCase):
+    def test_incremental_ingest_dedup_stitch_paths_and_rescan(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mh_cdb_") as tmp:
+            db_p = os.path.join(tmp, "case.db")
+            log1 = os.path.join(tmp, "web01.log")
+            log2 = os.path.join(tmp, "pivot.log")
+
+            with open(log1, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "\n".join(
+                        [
+                            "2026-12-01 10:00:00 cat /opt/app/.env",
+                            "2026-12-01 10:02:00 ssh svc_app@10.10.10.50",
+                        ]
+                    )
+                    + "\n"
+                )
+            with open(log2, "w", encoding="utf-8") as fh:
+                fh.write("2026-12-01 10:05:00 psql -h db01.corp.local -U postgres\n")
+
+            env = os.environ.copy()
+            env["PYTHONPATH"] = _SRC_DIR
+
+            # Ingest host 1
+            p1 = subprocess.run(
+                [sys.executable, "-B", "-m", "motlhala", "trace", "--db", db_p, f"web01:auth={log1}"],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+
+            # Re-ingest same file -> 0 new events (idempotent)
+            p1_dup = subprocess.run(
+                [sys.executable, "-B", "-m", "motlhala", "trace", "--db", db_p, f"web01:auth={log1}"],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p1_dup.returncode, 0, p1_dup.stderr)
+            self.assertIn("+0 event(s)", p1_dup.stderr)
+
+            # Ingest host 2 (10.10.10.50) -> stitches web01 -> 10.10.10.50 -> db01.corp.local!
+            p2 = subprocess.run(
+                [sys.executable, "-B", "-m", "motlhala", "trace", "--db", db_p, f"10.10.10.50:db={log2}"],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+
+            # Manual authoring: node, edge, event linked to trace + analyst note
+            p_man_n = subprocess.run(
+                [
+                    sys.executable, "-B", "-m", "motlhala", "trace", "--db", db_p,
+                    "--add-node", "artifact:ldap.py", "--severity", "critical", "--note", "manual IOC note",
+                ],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p_man_n.returncode, 0, p_man_n.stderr)
+
+            p_man_e = subprocess.run(
+                [
+                    sys.executable, "-B", "-m", "motlhala", "trace", "--db", db_p,
+                    "--add-edge", "host:web01", "DROPPED", "artifact:ldap.py",
+                    "--ts", "2026-12-01 10:01:00",
+                    "--event-text", "dropped ldap.py via webshell",
+                    "--trace-id", "TRACE-EX01",
+                    "--stage", "drop",
+                    "--severity", "critical",
+                ],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p_man_e.returncode, 0, p_man_e.stderr)
+
+            p_man_ev = subprocess.run(
+                [
+                    sys.executable, "-B", "-m", "motlhala", "trace", "--db", db_p,
+                    "--add-event", "analyst confirmed webshell staging",
+                    "--link-node", "artifact:ldap.py",
+                    "--trace-id", "TRACE-EX01",
+                    "--stage", "confirmed",
+                    "--ts", "2026-12-01 10:01:30",
+                ],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p_man_ev.returncode, 0, p_man_ev.stderr)
+
+            # Verify stitched chronological path & pivot
+            with trace_db.TraceGraphDB(db_p) as db:
+                paths = db.find_paths("web01", "db01.corp.local", chronological=True)
+                self.assertGreaterEqual(len(paths), 1, paths)
+                self.assertEqual(paths[0]["hops"], 2)
+                rel_seqs = [[e["rel_type"] for e in p["edges"]] for p in paths]
+                self.assertIn(["SSH_TO", "DB_ACCESS"], rel_seqs)
+
+                # Reverse path should not exist
+                self.assertEqual(db.find_paths("db01.corp.local", "web01"), [])
+
+                detail = db.get_node_detail("artifact:ldap.py")
+                self.assertIsNotNone(detail)
+                self.assertEqual(detail["node"]["node_type"], "artifact")
+                self.assertIn("manual IOC note", detail["node"]["notes"])
+                self.assertGreaterEqual(len(detail["events"]), 2)
+                self.assertTrue(any(t["trace_id"] == "TRACE-EX01" for t in detail["traces"]))
+
+            # --rescan with a custom rule pack preserves manual nodes/edges/traces/notes!
+            custom_rules = os.path.join(tmp, "custom.json")
+            with open(custom_rules, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "finding_rules": [
+                            {
+                                "id": "custom_env_hit",
+                                "name": "Custom Env Check",
+                                "category": "credential_access",
+                                "severity": "critical",
+                                "patterns": [r"\.env\b"],
+                            }
+                        ]
+                    },
+                    fh,
+                )
+            p_rescan = subprocess.run(
+                [sys.executable, "-B", "-m", "motlhala", "trace", "--db", db_p, "--rules", custom_rules, "--rescan"],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p_rescan.returncode, 0, p_rescan.stderr)
+
+            with trace_db.TraceGraphDB(db_p) as db:
+                rep = db.export_report()
+                self.assertIn("custom_env_hit", {f.rule_id for f in rep.findings})
+                detail_after = db.get_node_detail("artifact:ldap.py")
+                self.assertIsNotNone(detail_after)
+                self.assertIn("manual IOC note", detail_after["node"]["notes"])
+                self.assertTrue(any(t["trace_id"] == "TRACE-EX01" for t in detail_after["traces"]))
+                self.assertTrue(any(e["rel_type"] == "DROPPED" for e in detail_after["inbound_edges"]))
+
+            # CLI queries + export from DB
+            p_sum = subprocess.run(
+                [sys.executable, "-B", "-m", "motlhala", "trace", "--db", db_p, "--graph-summary"],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p_sum.returncode, 0, p_sum.stderr)
+            self.assertIn("Case Graph:", p_sum.stdout)
+
+            p_path = subprocess.run(
+                [
+                    sys.executable, "-B", "-m", "motlhala", "trace", "--db", db_p,
+                    "--path-from", "web01", "--path-to", "db01.corp.local", "--chronological",
+                ],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p_path.returncode, 0, p_path.stderr)
+            self.assertIn("SSH_TO", p_path.stdout)
+            self.assertIn("DB_ACCESS", p_path.stdout)
+
+            out_csv = os.path.join(tmp, "case.csv")
+            out_typ = os.path.join(tmp, "case.typ")
+            out_md = os.path.join(tmp, "case.md")
+            p_exp = subprocess.run(
+                [
+                    sys.executable, "-B", "-m", "motlhala", "trace", "--db", db_p,
+                    "-o", out_csv, "--typst", out_typ, "--md", out_md,
+                ],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p_exp.returncode, 0, p_exp.stderr)
+            for fp in (out_csv, out_typ, out_md):
+                self.assertTrue(os.path.isfile(fp), fp)
+            with open(out_csv, encoding="utf-8", newline="") as fh:
+                self.assertGreaterEqual(len(list(csv.DictReader(fh))), 2)
+
+    def test_rpc_roundtrip_and_go_tui_pty_smoke(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mh_rpc_") as tmp:
+            db_p = os.path.join(tmp, "rpc.db")
+            env = os.environ.copy()
+            env["PYTHONPATH"] = _SRC_DIR
+
+            reqs = [
+                {"id": 1, "method": "ping"},
+                {"id": 2, "method": "add_node", "params": {"node_type": "host", "label": "web01", "severity": "high"}},
+                {"id": 3, "method": "add_edge", "params": {"src": "host:web01", "rel_type": "SSH_TO", "dst": "ip:10.0.0.9", "event_text": "ssh root@10.0.0.9", "trace_id": "TR-1"}},
+                {"id": 4, "method": "add_event", "params": {"text": "manual observation", "node_specs": ["host:web01"], "trace_id": "TR-1", "stage": "note"}},
+                {"id": 5, "method": "summary"},
+                {"id": 6, "method": "list_nodes", "params": {"node_type": "all"}},
+                {"id": 7, "method": "node_detail", "params": {"node_ref": "host:web01"}},
+                {"id": 8, "method": "find_paths", "params": {"src": "web01", "dst": "10.0.0.9"}},
+                {"id": 9, "method": "export_outputs", "params": {"format": "csv", "path": os.path.join(tmp, "rpc.csv")}},
+            ]
+            proc = subprocess.run(
+                [sys.executable, "-B", "-m", "motlhala", "trace", "--db", db_p, "--_rpc"],
+                input="\n".join(json.dumps(r) for r in reqs) + "\n",
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            resps = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
+            self.assertEqual(len(resps), len(reqs))
+            for r in resps:
+                self.assertTrue(r["ok"], r)
+            self.assertEqual(resps[4]["result"]["nodes"], 2)
+            self.assertEqual(resps[4]["result"]["edges"], 1)
+            self.assertEqual(resps[7]["result"][0]["hops"], 1)
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "rpc.csv")))
+
+            # Live PTY smoke test of compiled Go TUI binary if present
+            tui_bin = os.path.abspath(os.path.join(_SRC_DIR, "..", "tui", "motlhala-tui"))
+            if os.path.isfile(tui_bin) and os.access(tui_bin, os.X_OK):
+                pid, fd = pty.fork()
+                if pid == 0:
+                    os.execvpe(
+                        tui_bin,
+                        [tui_bin, "--db", db_p, "--python", sys.executable, "--pythonpath", _SRC_DIR],
+                        {**env, "TERM": "xterm-256color"},
+                    )
+                fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 110, 0, 0))
+                out = b""
+
+                def drain(sec: float) -> None:
+                    nonlocal out
+                    end = time.time() + sec
+                    while time.time() < end:
+                        r, _, _ = select.select([fd], [], [], 0.05)
+                        if r:
+                            try:
+                                chunk = os.read(fd, 65536)
+                                if not chunk:
+                                    break
+                                out += chunk
+                            except OSError:
+                                break
+
+                drain(0.6)
+                for key in (b"\t", b"T", b"I", b"E", b"?", b"\x1b", b"q"):
+                    os.write(fd, key)
+                    drain(0.25)
+
+                deadline = time.time() + 2.0
+                exited = False
+                st = 0
+                while time.time() < deadline:
+                    drain(0.05)
+                    wp, st = os.waitpid(pid, os.WNOHANG)
+                    if wp == pid:
+                        exited = True
+                        break
+                if not exited:
+                    os.kill(pid, 9)
+                    _, st = os.waitpid(pid, 0)
+                os.close(fd)
+                rc = os.waitstatus_to_exitcode(st)
+                decoded = out.decode("utf-8", errors="replace")
+                self.assertEqual(rc, 0, f"TUI exited {rc}: {decoded[-400:]}")
+                self.assertIn("MOTLHALA CASE GRAPH", decoded)
+                self.assertIn("web01", decoded)
+                self.assertNotIn("panic:", decoded)
+                self.assertNotIn("Traceback", decoded)
+
+
+if __name__ == "__main__":
+    unittest.main()

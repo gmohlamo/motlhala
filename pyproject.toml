@@ -38,6 +38,7 @@ classifiers = [
 motlhala = "motlhala.cli:main"
 log-hunt = "motlhala.log_hunt:main"
 binlog-hunt = "motlhala.binlog_hunt:main"
+trace-hunt = "motlhala.trace_hunt:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

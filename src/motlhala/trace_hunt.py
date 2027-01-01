@@ -1,0 +1,1837 @@
+"""IOC extraction, sequence correlation, and backward provenance tracer (`motlhala trace`)."""
+
+from __future__ import annotations
+
+import argparse
+import bz2
+from collections import defaultdict
+from datetime import datetime, tzinfo
+import gzip
+import ipaddress
+import lzma
+import os
+import re
+import shutil
+import subprocess
+import sys
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+from . import csv_utils, log_hunt, payloads, trace_db, trace_report, trace_rules
+from .trace_rules import (
+    SEVERITY_RANK,
+    ChainNode,
+    EventChain,
+    Finding,
+    FindingRule,
+    RuleRegistry,
+    SequenceRule,
+    SequenceStep,
+    TraceEvent,
+    TraceReport,
+    build_default_registry,
+)
+
+_STRUCTURED_EXTS: Tuple[str, ...] = (
+    ".csv",
+    ".tsv",
+    ".json",
+    ".jsonl",
+    ".ndjson",
+)
+
+_DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$", re.IGNORECASE)
+_DURATION_MULT: Dict[str, float] = {"": 1.0, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+
+# Entity extraction regexes
+_RE_IPV4 = re.compile(r"(?<![\d.])((?:\d{1,3}\.){3}\d{1,3})(?![\d.])")
+_RE_URL_HOST = re.compile(r"https?://(?:[^/@\s]+@)?([A-Za-z0-9.-]+\.[A-Za-z]{2,}|(?:\d{1,3}\.){3}\d{1,3})(?::\d+)?")
+_RE_USER_AT_HOST = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,}|(?:\d{1,3}\.){3}\d{1,3})\b")
+_RE_REMOTE_CMD_HOST = re.compile(
+    r"\b(?:ssh|scp|sftp|telnet|nmap|psql|mysql|mariadb|ping)\s+(?:-[^\s]+\s+)*"
+    r"(?:[A-Za-z0-9._%+-]+@)?([A-Za-z0-9][A-Za-z0-9.-]{1,62})(?=$|[\s:/;&|])",
+    re.IGNORECASE,
+)
+_RE_HOST_FLAG = re.compile(r"(?:--host[=\s]+|\s-h\s+)([A-Za-z0-9.-]+)", re.IGNORECASE)
+_RE_UNC_HOST = re.compile(r"\\\\([A-Za-z0-9.-]+)\\")
+
+_RE_DOMAIN_USER_PASS_HOST = re.compile(
+    r"\b([A-Za-z0-9_.-]+[\\/][A-Za-z0-9_.-]+:[^\s@/:]{2,}@[A-Za-z0-9.-]+)"
+)
+_RE_USER_PASS_HOST = re.compile(
+    r"\b([A-Za-z0-9._%+-]+:[^\s@/:]{2,}@(?:[A-Za-z0-9.-]+|(?:\d{1,3}\.){3}\d{1,3}))"
+)
+_RE_ENV_CRED = re.compile(r"\b((?:PGPASSWORD|MYSQL_PWD|SSHPASS)\s*=\s*['\"]?[^\s'\";&|]+)")
+_RE_SSHPASS_FLAG = re.compile(r"\bsshpass\s+-p\s*(['\"]?[^\s'\";&|]+)", re.IGNORECASE)
+_RE_LONG_PASS_FLAG = re.compile(r"(--password(?:=|\s+)['\"]?[^\s'\";&|]+)", re.IGNORECASE)
+_RE_DB_SHORT_PASS = re.compile(r"\b(?:mysql|mariadb|mysqldump)\b[^\n]*?\s(-p[^\s'\";&|]{2,})", re.IGNORECASE)
+_RE_AUTH_HEADER = re.compile(r"\b(Authorization:\s*(?:Basic|Bearer)\s+[A-Za-z0-9._~+/=-]+)", re.IGNORECASE)
+_RE_API_KEY_HEADER = re.compile(r"\b(X-API-Key:\s*[A-Za-z0-9._-]+)", re.IGNORECASE)
+_RE_CURL_USER = re.compile(r"\b(?:curl|wget)\b[^\n]*?\s(?:-u|--user)[=\s]+(['\"]?[^\s'\"]+:[^\s'\"]+)", re.IGNORECASE)
+_RE_KV_SECRET = re.compile(
+    r"\b((?:password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]\s*['\"]?[^\s'\",;&|]{3,})",
+    re.IGNORECASE,
+)
+_RE_NTLM_HASH = re.compile(r"\s-H\s+((?:[0-9a-fA-F]{32}:)?[0-9a-fA-F]{32})\b")
+
+_RE_ARTIFACT = re.compile(
+    r"(?:(?:/[A-Za-z0-9._-]+)+(?:\.[A-Za-z0-9_-]{1,10})?|"
+    r"\b[A-Za-z0-9._-]+\.(?:py|sh|ps1|bat|exe|elf|bin|pl|rb|php|jar|war|"
+    r"zip|tar\.gz|tgz|tar\.bz2|tar\.xz|7z|gz|env|conf|cfg|ini|yml|yaml|json|xml|key|pem|pfx|kdbx)\b|"
+    r"\.(?:env|pgpass|netrc|my\.cnf|git-credentials|bash_history|zsh_history)\b)",
+    re.IGNORECASE,
+)
+_RE_ARCHIVE = re.compile(r"([A-Za-z0-9._/-]+\.(?:zip|tar\.gz|tgz|tar\.bz2|tar\.xz|tar|7z|gz))\b", re.IGNORECASE)
+
+# Hosts/tokens to ignore during host extraction
+_IGNORED_HOSTS: Set[str] = {
+    "localhost",
+    "localhost.localdomain",
+    "0.0.0.0",
+    "255.255.255.255",
+    "dev",
+    "tmp",
+    "etc",
+    "var",
+    "usr",
+    "opt",
+    "root",
+    "home",
+}
+
+
+def parse_duration_seconds(spec: str) -> float:
+    """Parse a duration string such as '30s', '15m', '6h', '24h', '7d', or raw seconds."""
+    m = _DURATION_RE.match(spec or "")
+    if not m:
+        raise ValueError(f"Invalid duration {spec!r}; use formats like 30s, 15m, 6h, 24h, 7d, or seconds")
+    return float(m.group(1)) * _DURATION_MULT[m.group(2).lower()]
+
+
+def _dedupe_preserve(items: Sequence[str]) -> List[str]:
+    seen: Set[str] = set()
+    out: List[str] = []
+    for item in items:
+        clean = item.strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
+def _is_valid_remote_host(cand: str, exclude_host: str = "") -> bool:
+    h = cand.strip().strip(".,;:()[]{}'\"").lower()
+    if not h or h in _IGNORED_HOSTS:
+        return False
+    if exclude_host and h == exclude_host.strip().lower():
+        return False
+    if h.startswith("-"):
+        return False
+    try:
+        ip = ipaddress.ip_address(h)
+        if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
+            return False
+        return True
+    except ValueError:
+        pass
+    # Must look like a hostname/FQDN (contains dot or reasonable short hostname in remote cmd context)
+    if "/" in h or "\\" in h:
+        return False
+    return bool(re.match(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$", h))
+
+
+def extract_hosts_from_text(text: str, *, exclude_host: str = "") -> List[str]:
+    """Extract remote IPv4 addresses and hostnames referenced in a command or log line."""
+    found: List[str] = []
+    for pat in (_RE_IPV4, _RE_URL_HOST, _RE_USER_AT_HOST, _RE_HOST_FLAG, _RE_UNC_HOST):
+        for m in pat.finditer(text):
+            cand = m.group(1)
+            if _is_valid_remote_host(cand, exclude_host=exclude_host):
+                found.append(cand.strip(".,;:()[]{}'\""))
+    for m in _RE_REMOTE_CMD_HOST.finditer(text):
+        cand = m.group(1)
+        if cand.lower() in ("true", "false", "null", "none", "echo", "cat", "grep"):
+            continue
+        if _is_valid_remote_host(cand, exclude_host=exclude_host) and ("." in cand or not cand.isdigit()):
+            # Avoid grabbing bare command flags/subcommands or file names with script extensions
+            if cand.lower().endswith((".py", ".sh", ".log", ".txt", ".csv", ".json", ".sql", ".conf")):
+                continue
+            found.append(cand.strip(".,;:()[]{}'\""))
+    return _dedupe_preserve(found)
+
+
+def _redact_cred_indicator(raw: str) -> str:
+    if ":" in raw and "@" in raw:
+        # [domain/]user:pass@host -> [domain/]user:<REDACTED>@host
+        head, tail = raw.rsplit("@", 1)
+        if ":" in head:
+            u, _ = head.split(":", 1)
+            return f"{u}:<REDACTED>@{tail}"
+    if "=" in raw:
+        k, _ = raw.split("=", 1)
+        return f"{k}=<REDACTED>"
+    if ":" in raw:
+        k, rest = raw.split(":", 1)
+        low_rest = rest.lstrip()
+        if low_rest.lower().startswith(("bearer ", "basic ")):
+            scheme = low_rest.split(" ", 1)[0]
+            return f"{k}: {scheme} <REDACTED>"
+        if re.match(r"^[0-9a-fA-F]{32}:[0-9a-fA-F]{32}$", raw):
+            return "<NTLM_HASH_REDACTED>"
+        return f"{k}:<REDACTED>"
+    if raw.startswith("-p") and len(raw) > 2:
+        return "-p<REDACTED>"
+    if re.match(r"^[0-9a-fA-F]{32}$", raw):
+        return "<NTLM_HASH_REDACTED>"
+    return "<REDACTED>"
+
+
+def extract_creds_from_text(text: str, *, redact: bool = False) -> List[str]:
+    """Extract credential indicators (URI creds, env vars, auth headers, passwords, hashes)."""
+    raw_hits: List[str] = []
+    for pat in (
+        _RE_DOMAIN_USER_PASS_HOST,
+        _RE_USER_PASS_HOST,
+        _RE_ENV_CRED,
+        _RE_SSHPASS_FLAG,
+        _RE_LONG_PASS_FLAG,
+        _RE_DB_SHORT_PASS,
+        _RE_AUTH_HEADER,
+        _RE_API_KEY_HEADER,
+        _RE_CURL_USER,
+        _RE_KV_SECRET,
+        _RE_NTLM_HASH,
+    ):
+        for m in pat.finditer(text):
+            val = m.group(1).strip().strip("'\"")
+            if val:
+                raw_hits.append(val)
+    deduped = _dedupe_preserve(raw_hits)
+    if redact:
+        return _dedupe_preserve([_redact_cred_indicator(x) for x in deduped])
+    return deduped
+
+
+def extract_artifacts_from_text(text: str) -> List[str]:
+    """Extract file paths and notable script, archive, or config artifacts from event text."""
+    hits: List[str] = []
+    for m in _RE_ARTIFACT.finditer(text):
+        tok = m.group(0).strip(".,;:()[]{}'\"")
+        # Skip URL path-like fragments that start with // or common /dev/null
+        if not tok or tok in ("/dev/null", "/dev/stdout", "/dev/stderr"):
+            continue
+        hits.append(tok)
+    return _dedupe_preserve(hits)
+
+
+def _is_structured_input(path: str) -> bool:
+    if not os.path.isfile(path):
+        return False
+    return path.lower().endswith(_STRUCTURED_EXTS)
+
+
+def _parse_col_list(values: Sequence[str]) -> List[str]:
+    """Split repeatable or comma-separated column names while preserving order."""
+    out: List[str] = []
+    seen: Set[str] = set()
+    for raw in values:
+        for part in str(raw).split(","):
+            col = part.strip()
+            low = col.lower()
+            if col and low not in seen:
+                seen.add(low)
+                out.append(col)
+    return out
+
+
+def _ingest_custom_csv(
+    path: str,
+    *,
+    alias: str,
+    has_alias: bool,
+    src_host: str,
+    default_hostname: str,
+    in_tz: tzinfo,
+    out_tz: tzinfo,
+    start_epoch: Optional[float],
+    end_epoch: Optional[float],
+    decode_b64: bool,
+    b64_depth: int,
+    ts_col: Optional[str],
+    event_cols: Sequence[str],
+    host_col: Optional[str],
+    source_col: Optional[str],
+) -> List[TraceEvent]:
+    """Ingest a CSV/TSV using explicit column mappings (failing fast on missing columns)."""
+    raw_headers, reader = csv_utils.iter_csv_dicts_resilient(path, encoding="utf-8-sig")
+    headers = [str(h).strip() for h in raw_headers if h is not None]
+    low_to_orig = {h.lower(): h for h in headers}
+
+    ts_key = (ts_col or "").strip().lower()
+    host_key = (host_col or "").strip().lower()
+    src_key = (source_col or "").strip().lower()
+    ev_keys = [c.strip().lower() for c in event_cols if c.strip()]
+
+    for col_name, col_key in (
+        (ts_col, ts_key),
+        (host_col, host_key),
+        (source_col, src_key),
+    ):
+        if col_key and col_key not in low_to_orig:
+            raise ValueError(
+                f"Column {col_name!r} not found in CSV headers of {path!r}: {', '.join(headers)}"
+            )
+    for col_name, col_key in zip(event_cols, ev_keys):
+        if col_key and col_key not in low_to_orig:
+            raise ValueError(
+                f"Column {col_name!r} not found in CSV headers of {path!r}: {', '.join(headers)}"
+            )
+
+    try:
+        mtime_dt = datetime.fromtimestamp(os.path.getmtime(path))
+    except OSError:
+        mtime_dt = datetime.now()
+    fb_year, fb_month = mtime_dt.year, mtime_dt.month
+
+    events: List[TraceEvent] = []
+    for idx, row in enumerate(reader, 1):
+        low_row = {str(k).strip().lower(): str(v or "") for k, v in row.items() if k is not None}
+
+        if len(ev_keys) == 1:
+            text = low_row.get(ev_keys[0], "").strip()
+        elif len(ev_keys) > 1:
+            parts: List[str] = []
+            for ek in ev_keys:
+                val = low_row.get(ek, "").strip()
+                if val:
+                    parts.append(f"{low_to_orig[ek]}={val}")
+            text = " | ".join(parts)
+        elif "line" in low_row and low_row["line"].strip():
+            text = low_row["line"].strip()
+        else:
+            text = " | ".join(
+                f"{str(k).strip()}={v}" for k, v in row.items() if k is not None and str(v or "").strip()
+            )
+        if not text:
+            continue
+
+        raw_ts = ""
+        dt: Optional[datetime] = None
+        if ts_key:
+            raw_ts = low_row.get(ts_key, "").strip()
+            if raw_ts:
+                dt = log_hunt._parse_ts_cell_value(raw_ts, fb_year, fb_month, in_tz, out_tz)
+        else:
+            for cand in log_hunt._TS_CSV_CANDIDATES:
+                val = low_row.get(cand, "").strip()
+                if val:
+                    raw_ts = val
+                    dt = log_hunt._parse_ts_cell_value(raw_ts, fb_year, fb_month, in_tz, out_tz)
+                    if dt is not None:
+                        break
+            if dt is None:
+                dt = log_hunt.extract_line_timestamp(
+                    text, fallback_year=fb_year, fallback_month=fb_month, input_tz=in_tz, output_tz=out_tz
+                )
+
+        ts_epoch = dt.timestamp() if dt is not None else None
+        if start_epoch is not None and (ts_epoch is None or ts_epoch < start_epoch):
+            continue
+        if end_epoch is not None and (ts_epoch is None or ts_epoch > end_epoch):
+            continue
+        ts_str = log_hunt.format_dt(dt, "%Y-%m-%d %H:%M:%S") if dt is not None else raw_ts
+
+        if src_host:
+            host_val = src_host
+        elif host_key:
+            host_val = low_row.get(host_key, "").strip() or default_hostname
+        else:
+            host_val = ""
+            for h_cand in ("hostname", "host", "devicename", "computer", "computername", "_hostname"):
+                hv = low_row.get(h_cand, "").strip()
+                if hv:
+                    host_val = hv
+                    break
+            if not host_val:
+                host_val = default_hostname
+
+        if has_alias:
+            src_val = alias
+        elif src_key:
+            src_val = low_row.get(src_key, "").strip() or os.path.basename(path)
+        else:
+            src_val = low_row.get("source", "").strip() or os.path.basename(path)
+
+        dec = ""
+        if decode_b64:
+            dec, _ = payloads.extract_searchable_payload_text(text, max_depth=b64_depth)
+
+        events.append(
+            TraceEvent(
+                event_id=0,
+                ts=ts_str,
+                ts_epoch=ts_epoch,
+                host=host_val,
+                source=src_val,
+                file=path,
+                line_no=idx,
+                text=text,
+                decoded_text=dec,
+            )
+        )
+    return events
+
+
+def ingest_trace_events(
+    input_specs: Sequence[str],
+    *,
+    recursive: bool = True,
+    includes: Sequence[str] = (),
+    excludes: Sequence[str] = (),
+    default_hostname: str = "",
+    input_tz: str = "local",
+    output_tz: str = "local",
+    start_dt: Optional[datetime] = None,
+    end_dt: Optional[datetime] = None,
+    decode_b64: bool = True,
+    b64_depth: int = payloads.DEFAULT_MAX_B64_DEPTH,
+    ts_col: Optional[str] = None,
+    event_cols: Sequence[str] = (),
+    host_col: Optional[str] = None,
+    source_col: Optional[str] = None,
+) -> Tuple[List[TraceEvent], List[Tuple[str, str]]]:
+    """Ingest raw logs, compressed archives, journals, and saved exports into sorted TraceEvents."""
+    events: List[TraceEvent] = []
+    errors: List[Tuple[str, str]] = []
+    in_tz_obj: tzinfo = log_hunt.resolve_timezone(input_tz)
+    out_tz_obj: tzinfo = log_hunt.resolve_timezone(output_tz)
+    start_epoch = start_dt.timestamp() if start_dt else None
+    end_epoch = end_dt.timestamp() if end_dt else None
+
+    raw_targets: List[Tuple[str, str, Optional[str], str]] = []
+
+    for spec in input_specs:
+        alias, path, has_alias, src_tz, src_host = log_hunt._parse_source_spec(spec)
+        if not os.path.exists(path):
+            errors.append((path, "Path does not exist"))
+            continue
+        if _is_structured_input(path):
+            eff_in_tz = log_hunt.resolve_timezone(src_tz) if src_tz else in_tz_obj
+            has_col_override = bool(ts_col or event_cols or host_col or source_col)
+            if path.lower().endswith((".csv", ".tsv")) and has_col_override:
+                events.extend(
+                    _ingest_custom_csv(
+                        path,
+                        alias=alias,
+                        has_alias=has_alias,
+                        src_host=src_host,
+                        default_hostname=default_hostname,
+                        in_tz=eff_in_tz,
+                        out_tz=out_tz_obj,
+                        start_epoch=start_epoch,
+                        end_epoch=end_epoch,
+                        decode_b64=decode_b64,
+                        b64_depth=b64_depth,
+                        ts_col=ts_col,
+                        event_cols=event_cols,
+                        host_col=host_col,
+                        source_col=source_col,
+                    )
+                )
+                continue
+            try:
+                for rec in log_hunt.iter_records_from_file(
+                    path,
+                    default_source=alias if has_alias else "",
+                    override_source=has_alias,
+                    input_tz=eff_in_tz,
+                    output_tz=out_tz_obj,
+                    start_epoch=start_epoch,
+                    end_epoch=end_epoch,
+                    include_undated=(start_epoch is None and end_epoch is None),
+                    default_hostname=src_host or default_hostname,
+                    override_hostname=bool(src_host),
+                    ts_col=ts_col,
+                    focus_col=event_cols[0] if len(event_cols) == 1 else None,
+                ):
+                    text = rec.focus_text or rec.line
+                    dec = rec.decoded_text or ""
+                    if decode_b64 and text:
+                        extra_dec, _ = payloads.extract_searchable_payload_text(
+                            text, max_depth=b64_depth
+                        )
+                        if extra_dec and extra_dec not in dec:
+                            dec = f"{dec} | {extra_dec}" if dec else extra_dec
+                    events.append(
+                        TraceEvent(
+                            event_id=0,
+                            ts=rec.ts,
+                            ts_epoch=rec.ts_epoch,
+                            host=rec.hostname or src_host or default_hostname,
+                            source=rec.source or (alias if has_alias else os.path.basename(path)),
+                            file=rec.file or path,
+                            line_no=rec.line_no,
+                            text=text,
+                            decoded_text=dec,
+                            raw_keyword=rec.keyword,
+                            notes=rec.notes,
+                        )
+                    )
+            except ValueError:
+                if has_col_override:
+                    raise
+                errors.append((path, "Failed to parse structured input"))
+            except Exception as exc:
+                errors.append((path, str(exc)))
+        else:
+            raw_targets.append((alias if has_alias else "", path, src_tz, src_host))
+
+    if raw_targets:
+        discovered, _, disc_errs = log_hunt.discover_log_files(
+            raw_targets,
+            recursive=recursive,
+            includes=includes,
+            excludes=excludes,
+        )
+        errors.extend(disc_errs)
+        for fpath, comp, _sz, src_alias, src_tz, src_host in discovered:
+            try:
+                mtime_dt = datetime.fromtimestamp(os.path.getmtime(fpath))
+            except OSError:
+                mtime_dt = datetime.now()
+            eff_in_tz = log_hunt.resolve_timezone(src_tz) if src_tz else in_tz_obj
+            eff_host = src_host or default_hostname
+            eff_src = src_alias or os.path.basename(fpath)
+
+            def _open_file(p: str, c: str):
+                if c == "gz":
+                    return gzip.open(p, "rb")
+                if c == "bz2":
+                    return bz2.open(p, "rb")
+                if c == "xz":
+                    return lzma.open(p, "rb")
+                if c == "journal":
+                    return log_hunt._JournalStream(p)
+                return open(p, "rb")
+
+            try:
+                with _open_file(fpath, comp) as fh:
+                    for line_no, raw_line in enumerate(fh, 1):
+                        if isinstance(raw_line, bytes):
+                            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                        else:
+                            line = str(raw_line).rstrip("\r\n")
+                        if not line.strip():
+                            continue
+                        dt = log_hunt.extract_line_timestamp(
+                            line,
+                            fallback_year=mtime_dt.year,
+                            fallback_month=mtime_dt.month,
+                            input_tz=eff_in_tz,
+                            output_tz=out_tz_obj,
+                        )
+                        ts_epoch = dt.timestamp() if dt is not None else None
+                        if start_epoch is not None and (ts_epoch is None or ts_epoch < start_epoch):
+                            continue
+                        if end_epoch is not None and (ts_epoch is None or ts_epoch > end_epoch):
+                            continue
+                        ts_str = log_hunt.format_dt(dt, "%Y-%m-%d %H:%M:%S") if dt is not None else ""
+                        dec = ""
+                        if decode_b64:
+                            dec, _ = payloads.extract_searchable_payload_text(
+                                line, max_depth=b64_depth
+                            )
+                        events.append(
+                            TraceEvent(
+                                event_id=0,
+                                ts=ts_str,
+                                ts_epoch=ts_epoch,
+                                host=eff_host,
+                                source=eff_src,
+                                file=fpath,
+                                line_no=line_no,
+                                text=line,
+                                decoded_text=dec,
+                            )
+                        )
+            except OSError as exc:
+                errors.append((fpath, str(exc)))
+
+    events.sort(key=lambda ev: (0 if ev.ts_epoch is not None else 1, ev.ts_epoch or 0.0, ev.file, ev.line_no))
+    for idx, ev in enumerate(events, 1):
+        ev.event_id = idx
+    return events, errors
+
+
+def _compile_rule(rule: FindingRule):
+    flags = 0 if rule.case_sensitive else re.IGNORECASE
+    pats = [re.compile(p, flags) for p in rule.patterns]
+    ex_pats = [re.compile(p, flags) for p in rule.exclude_patterns]
+    kws = [k if rule.case_sensitive else k.lower() for k in rule.keywords if k]
+    return rule, pats, ex_pats, kws
+
+
+def evaluate_findings(
+    events: Sequence[TraceEvent],
+    registry: RuleRegistry,
+    *,
+    categories: Optional[Set[str]] = None,
+    min_severity: str = "low",
+    redact_creds: bool = False,
+) -> List[Finding]:
+    """Evaluate all active FindingRules against chronological TraceEvents."""
+    min_rank = SEVERITY_RANK.get((min_severity or "low").lower(), 1)
+    cat_filter = {c.strip().lower() for c in categories if c.strip()} if categories else None
+    compiled = [
+        _compile_rule(r)
+        for r in registry.finding_rules
+        if (cat_filter is None or r.category in cat_filter)
+        and SEVERITY_RANK.get(r.severity, 2) >= min_rank
+    ]
+
+    findings: List[Finding] = []
+    fid = 1
+    for ev in events:
+        hay = ev.searchable_text
+        hay_low = hay.lower()
+        for rule, pats, ex_pats, kws in compiled:
+            if ex_pats and any(ep.search(hay) for ep in ex_pats):
+                continue
+
+            matched_text = ""
+            plugin_entities: Dict[str, List[str]] = {}
+
+            if rule.matcher is not None:
+                res = rule.matcher(ev)
+                if res is not None:
+                    matched_text, raw_ent = res
+                    if isinstance(raw_ent, dict):
+                        for k, vals in raw_ent.items():
+                            plugin_entities[str(k)] = [str(v) for v in vals if v]
+            if not matched_text and pats:
+                for p in pats:
+                    m = p.search(hay)
+                    if m:
+                        matched_text = m.group(0)
+                        break
+            if not matched_text and kws:
+                for raw_kw, cmp_kw in zip(rule.keywords, kws):
+                    if (raw_kw in hay) if rule.case_sensitive else (cmp_kw in hay_low):
+                        matched_text = raw_kw
+                        break
+            if not matched_text:
+                continue
+
+            entities: Dict[str, List[str]] = {k: list(v) for k, v in plugin_entities.items()}
+            if rule.extract_hosts:
+                hosts = extract_hosts_from_text(hay, exclude_host=ev.host)
+                if hosts:
+                    entities["hosts"] = _dedupe_preserve(entities.get("hosts", []) + hosts)
+            if rule.extract_creds:
+                creds = extract_creds_from_text(hay, redact=redact_creds)
+                if creds:
+                    entities["creds"] = _dedupe_preserve(entities.get("creds", []) + creds)
+            if rule.extract_artifacts:
+                arts = extract_artifacts_from_text(hay)
+                if arts:
+                    entities["artifacts"] = _dedupe_preserve(entities.get("artifacts", []) + arts)
+
+            findings.append(
+                Finding(
+                    finding_id=f"F{fid:04d}",
+                    event=ev,
+                    rule_id=rule.id,
+                    rule_name=rule.name,
+                    category=rule.category,
+                    severity=rule.severity,
+                    matched_text=matched_text.strip(),
+                    tags=rule.tags,
+                    entities=entities,
+                )
+            )
+            fid += 1
+    return findings
+
+
+def _step_matches_finding(step: SequenceStep, finding: Finding, step_pats: Sequence[re.Pattern[str]]) -> bool:
+    if step.categories and finding.category not in step.categories:
+        return False
+    if step.rule_ids and finding.rule_id not in step.rule_ids:
+        return False
+    if step.tags and not any(t in finding.tags for t in step.tags):
+        return False
+    if step_pats and not any(p.search(finding.event.searchable_text) for p in step_pats):
+        return False
+    return True
+
+
+def _shared_entity_present(prev: Finding, cur: Finding, entity_key: str) -> bool:
+    a = set(prev.entities.get(entity_key, []))
+    b = set(cur.entities.get(entity_key, []))
+    return bool(a and b and (a & b))
+
+
+def match_sequences(
+    findings: Sequence[Finding],
+    registry: RuleRegistry,
+    *,
+    window_override: Optional[float] = None,
+    cross_host: bool = False,
+) -> List[EventChain]:
+    """Correlate ordered multi-step SequenceRules across findings."""
+    chains: List[EventChain] = []
+    seq_idx = 1
+    for rule in registry.sequence_rules:
+        eff_win = window_override if window_override is not None else rule.window_seconds
+        step_pats = [[re.compile(p, re.IGNORECASE) for p in st.patterns] for st in rule.steps]
+        # Track active partial chains keyed by host scope ("" when cross-host)
+        active_by_scope: Dict[str, List[Tuple[Finding, SequenceStep]]] = {}
+        emitted_signatures: Set[Tuple[int, ...]] = set()
+
+        for f in findings:
+            scope = "" if (cross_host or not rule.same_host) else (f.event.host or "__default__")
+            partial = active_by_scope.get(scope, [])
+
+            if partial:
+                next_idx = len(partial)
+                if next_idx < len(rule.steps):
+                    st = rule.steps[next_idx]
+                    prev_f, _ = partial[-1]
+                    first_f, _ = partial[0]
+                    in_window = True
+                    if eff_win > 0 and first_f.event.ts_epoch is not None and f.event.ts_epoch is not None:
+                        in_window = (f.event.ts_epoch - first_f.event.ts_epoch) <= eff_win
+                    if not in_window:
+                        partial = []
+                        active_by_scope[scope] = partial
+
+            # Re-evaluate step match cleanly
+            if partial and len(partial) < len(rule.steps):
+                next_idx = len(partial)
+                st = rule.steps[next_idx]
+                prev_f, _ = partial[-1]
+                if f.event.event_id > prev_f.event.event_id and _step_matches_finding(st, f, step_pats[next_idx]):
+                    ent_ok = True
+                    if st.require_shared_entity:
+                        ent_ok = _shared_entity_present(prev_f, f, st.require_shared_entity)
+                    if ent_ok:
+                        partial.append((f, st))
+                        active_by_scope[scope] = partial
+                        if len(partial) == len(rule.steps):
+                            sig = tuple(pf.event.event_id for pf, _ in partial)
+                            if sig not in emitted_signatures:
+                                emitted_signatures.add(sig)
+                                cid = f"SEQ-{seq_idx:03d}"
+                                seq_idx += 1
+                                nodes: List[ChainNode] = []
+                                for s_i, (pf, pst) in enumerate(partial, 1):
+                                    if cid not in pf.chain_ids:
+                                        pf.chain_ids.append(cid)
+                                    role = f"{pst.name}"
+                                    if role not in pf.chain_roles:
+                                        pf.chain_roles.append(role)
+                                    nodes.append(
+                                        ChainNode(
+                                            step_index=s_i,
+                                            stage=pst.name,
+                                            event=pf.event,
+                                            category=pf.category,
+                                            rule_id=pf.rule_id,
+                                            severity=pf.severity,
+                                            summary=pf.rule_name,
+                                            matched_text=pf.matched_text,
+                                            entities=dict(pf.entities),
+                                        )
+                                    )
+                                chains.append(
+                                    EventChain(
+                                        chain_id=cid,
+                                        kind="sequence",
+                                        title=rule.name,
+                                        description=rule.description,
+                                        severity=rule.severity,
+                                        host=partial[0][0].event.host if scope else "cross-host",
+                                        target="",
+                                        nodes=nodes,
+                                        tags=rule.tags,
+                                    )
+                                )
+                            active_by_scope[scope] = []
+                        continue
+
+            # Start a new partial chain if this finding matches step 0
+            if _step_matches_finding(rule.steps[0], f, step_pats[0]):
+                active_by_scope[scope] = [(f, rule.steps[0])]
+
+    return chains
+
+
+def classify_artifact_action(text: str, target: str) -> str:
+    """Classify how an event interacts with a traced artifact (e.g. `ldap.py`)."""
+    low = text.lower()
+    if re.search(r"\b(?:curl|wget|scp|sftp|rsync|ftp|git\s+clone|Invoke-WebRequest|iwr|certutil)\b", low):
+        return "download"
+    if re.search(r"\b(?:unzip|tar\s+[^\n]*x|gunzip|7z\s+x|bunzip2|unxz)\b", low):
+        return "extract"
+    if re.search(r"\b(?:cat|printf|echo|tee|base64\s+-d|vi|vim|nano|sed\s+-i|touch|cp)\b", low) or ">" in low:
+        if re.search(r"(?:cat\s*>|tee\s+|echo\s+.*>|printf\s+.*>|base64\s+-d|>\s*\S*" + re.escape(target.lower()) + r"|\b(?:vi|vim|nano|touch|cp)\b)", low):
+            return "create_write"
+    if re.search(r"\b(?:chmod|chown|mv|install)\b", low):
+        return "stage_perm"
+    if re.search(r"\b(?:rm|unlink|shred|del|Remove-Item)\b", low):
+        return "delete_cleanup"
+    if re.search(r"\b(?:python\d*|bash|sh|perl|ruby|node|powershell|pwsh|php|./)\b", low):
+        return "execute"
+    if re.search(r"\b(?:ssh|telnet|psql|mysql|nmap|nc|ncat|socat|/dev/tcp)\b", low):
+        return "network_use"
+    return "reference"
+
+
+def _event_mentions_target(ev: TraceEvent, target: str) -> bool:
+    t_low = target.strip().lower()
+    if not t_low:
+        return False
+    base = os.path.basename(t_low)
+    hay = ev.searchable_text.lower()
+    return (t_low in hay) or (bool(base) and base in hay)
+
+
+def trace_artifact_provenance(
+    events: Sequence[TraceEvent],
+    findings: List[Finding],
+    targets: Sequence[str],
+    *,
+    lookback_seconds: float = 86400.0,
+    cross_host: bool = False,
+    redact_creds: bool = False,
+) -> Tuple[List[EventChain], List[Finding]]:
+    """Trace backward (plus cleanup follow-ons) for how each target keyword/file came into play."""
+    chains: List[EventChain] = []
+    added_findings: List[Finding] = []
+    by_event_id: Dict[int, List[Finding]] = defaultdict(list)
+    for f in findings:
+        by_event_id[f.event.event_id].append(f)
+
+    next_fid = len(findings) + 1
+    origin_idx = 1
+
+    for raw_target in _dedupe_preserve(targets):
+        tgt = raw_target.strip()
+        if not tgt:
+            continue
+        direct_events = [ev for ev in events if _event_mentions_target(ev, tgt)]
+        if not direct_events:
+            continue
+
+        grouped: Dict[str, List[TraceEvent]] = defaultdict(list)
+        for ev in direct_events:
+            key = "" if cross_host else (ev.host or "__default__")
+            grouped[key].append(ev)
+
+        for scope_host, host_events in grouped.items():
+            # Anchor at the last execution/primary mention, walk backward for origins
+            exec_events = [
+                ev for ev in host_events if classify_artifact_action(ev.searchable_text, tgt) == "execute"
+            ]
+            anchor = exec_events[-1] if exec_events else host_events[-1]
+            selected_map: Dict[int, Tuple[TraceEvent, str]] = {}
+
+            for ev in host_events:
+                in_lookback = True
+                if (
+                    lookback_seconds > 0
+                    and anchor.ts_epoch is not None
+                    and ev.ts_epoch is not None
+                ):
+                    delta = anchor.ts_epoch - ev.ts_epoch
+                    # Keep events within lookback before anchor, or follow-on actions (e.g. rm) shortly after
+                    in_lookback = (-lookback_seconds <= delta <= lookback_seconds)
+                if in_lookback:
+                    selected_map[ev.event_id] = (ev, classify_artifact_action(ev.searchable_text, tgt))
+
+            # 1-hop archive provenance: if an extract event references an archive (e.g., tools.zip),
+            # also pull earlier download/create_write events referencing that archive.
+            archive_names: Set[str] = set()
+            for ev, stg in list(selected_map.values()):
+                if stg == "extract":
+                    for am in _RE_ARCHIVE.finditer(ev.searchable_text):
+                        arch = os.path.basename(am.group(1)).lower()
+                        if arch and arch != os.path.basename(tgt).lower():
+                            archive_names.add(arch)
+            if archive_names:
+                for ev in events:
+                    if not cross_host and (ev.host or "__default__") != scope_host:
+                        continue
+                    if ev.event_id >= anchor.event_id or ev.event_id in selected_map:
+                        continue
+                    if (
+                        lookback_seconds > 0
+                        and anchor.ts_epoch is not None
+                        and ev.ts_epoch is not None
+                        and (anchor.ts_epoch - ev.ts_epoch) > lookback_seconds
+                    ):
+                        continue
+                    low = ev.searchable_text.lower()
+                    matched_arch = next((an for an in archive_names if an in low), None)
+                    if matched_arch:
+                        stg = classify_artifact_action(ev.searchable_text, matched_arch)
+                        if stg in ("download", "create_write", "stage_perm"):
+                            selected_map[ev.event_id] = (ev, stg)
+
+            ordered = sorted(
+                selected_map.values(),
+                key=lambda item: (0 if item[0].ts_epoch is not None else 1, item[0].ts_epoch or 0.0, item[0].event_id),
+            )
+            if not ordered:
+                continue
+
+            cid = f"ORIGIN-{origin_idx:03d}"
+            origin_idx += 1
+            nodes: List[ChainNode] = []
+            max_sev_rank = 2
+            max_sev = "medium"
+
+            for step_i, (ev, stage) in enumerate(ordered, 1):
+                existing = by_event_id.get(ev.event_id, [])
+                if existing:
+                    rep_f = max(existing, key=lambda item: SEVERITY_RANK.get(item.severity, 1))
+                    for ef in existing:
+                        if cid not in ef.chain_ids:
+                            ef.chain_ids.append(cid)
+                        if stage not in ef.chain_roles:
+                            ef.chain_roles.append(stage)
+                    node_cat = rep_f.category
+                    node_rule = rep_f.rule_id
+                    node_sev = rep_f.severity
+                    node_ent = dict(rep_f.entities)
+                else:
+                    # Promote untracked origin event into Findings so CSV shows the complete chain
+                    hosts = extract_hosts_from_text(ev.searchable_text, exclude_host=ev.host)
+                    creds = extract_creds_from_text(ev.searchable_text, redact=redact_creds)
+                    arts = extract_artifacts_from_text(ev.searchable_text)
+                    node_ent = {}
+                    if hosts:
+                        node_ent["hosts"] = hosts
+                    if creds:
+                        node_ent["creds"] = creds
+                    if arts:
+                        node_ent["artifacts"] = arts
+                    new_f = Finding(
+                        finding_id=f"F{next_fid:04d}",
+                        event=ev,
+                        rule_id=f"trace_{stage}",
+                        rule_name=f"Provenance ({stage}): {tgt}",
+                        category="provenance",
+                        severity="medium" if stage in ("download", "extract", "create_write", "execute") else "low",
+                        matched_text=tgt,
+                        tags=("provenance", stage),
+                        entities=node_ent,
+                        chain_ids=[cid],
+                        chain_roles=[stage],
+                    )
+                    next_fid += 1
+                    findings.append(new_f)
+                    added_findings.append(new_f)
+                    by_event_id[ev.event_id].append(new_f)
+                    node_cat = new_f.category
+                    node_rule = new_f.rule_id
+                    node_sev = new_f.severity
+
+                r_rank = SEVERITY_RANK.get(node_sev, 2)
+                if r_rank > max_sev_rank:
+                    max_sev_rank = r_rank
+                    max_sev = node_sev
+
+                summary_map = {
+                    "download": f"Download/fetch related to {tgt}",
+                    "extract": f"Archive extracted for {tgt}",
+                    "create_write": f"Created/wrote {tgt}",
+                    "stage_perm": f"Staged/changed permissions for {tgt}",
+                    "execute": f"Executed {tgt}",
+                    "network_use": f"Network usage involving {tgt}",
+                    "delete_cleanup": f"Cleanup/removal of {tgt}",
+                    "reference": f"Referenced {tgt}",
+                }
+                nodes.append(
+                    ChainNode(
+                        step_index=step_i,
+                        stage=stage,
+                        event=ev,
+                        category=node_cat,
+                        rule_id=node_rule,
+                        severity=node_sev,
+                        summary=summary_map.get(stage, f"Activity involving {tgt}"),
+                        matched_text=tgt,
+                        entities=node_ent,
+                    )
+                )
+
+            chains.append(
+                EventChain(
+                    chain_id=cid,
+                    kind="provenance",
+                    title=f"Provenance Trace: {tgt}",
+                    description=f"Backward lifecycle trace showing how '{tgt}' was staged, used, and cleaned up.",
+                    severity=max_sev,
+                    host=scope_host if scope_host and scope_host != "__default__" else (ordered[0][0].host or "multi-host"),
+                    target=tgt,
+                    nodes=nodes,
+                    tags=("provenance",),
+                )
+            )
+
+    return chains, added_findings
+
+
+def _summarize_hosts_and_creds(
+    findings: Sequence[Finding],
+) -> Tuple[Dict[str, Dict[str, object]], List[Dict[str, str]]]:
+    host_summary: Dict[str, Dict[str, object]] = {}
+    creds_out: List[Dict[str, str]] = []
+    seen_creds: Set[Tuple[str, str, str]] = set()
+
+    for f in findings:
+        for h in f.entities.get("hosts", []):
+            key = h.lower()
+            entry = host_summary.get(key)
+            if entry is None:
+                entry = {
+                    "display": h,
+                    "count": 0,
+                    "first_seen": f.event.ts,
+                    "last_seen": f.event.ts,
+                    "rules": set(),
+                }
+                host_summary[key] = entry
+            entry["count"] = int(entry["count"]) + 1  # type: ignore[arg-type]
+            if f.event.ts and (not entry["first_seen"] or f.event.ts < str(entry["first_seen"])):
+                entry["first_seen"] = f.event.ts
+            if f.event.ts and (not entry["last_seen"] or f.event.ts > str(entry["last_seen"])):
+                entry["last_seen"] = f.event.ts
+            entry["rules"].add(f.rule_id)  # type: ignore[union-attr]
+
+        for c in f.entities.get("creds", []):
+            sig = (f.event.host, f.rule_id, c)
+            if sig in seen_creds:
+                continue
+            seen_creds.add(sig)
+            creds_out.append(
+                {
+                    "ts": f.event.ts,
+                    "host": f.event.host,
+                    "rule_id": f.rule_id,
+                    "indicator": c,
+                    "file": f.event.file,
+                }
+            )
+
+    out_hosts = {
+        str(meta["display"]): {
+            "count": meta["count"],
+            "first_seen": meta["first_seen"],
+            "last_seen": meta["last_seen"],
+            "rules": meta["rules"],
+        }
+        for meta in host_summary.values()
+    }
+    return out_hosts, creds_out
+
+
+def _run_analysis_on_events(
+    events: Sequence[TraceEvent],
+    *,
+    input_specs: Sequence[str],
+    errors: Sequence[Tuple[str, str]],
+    reg: RuleRegistry,
+    trace_targets: Sequence[str],
+    categories: Optional[Set[str]],
+    min_severity: str,
+    window_override: Optional[float],
+    lookback_seconds: float,
+    cross_host: bool,
+    redact_creds: bool,
+    title: str,
+) -> TraceReport:
+    findings = evaluate_findings(
+        events,
+        reg,
+        categories=categories,
+        min_severity=min_severity,
+        redact_creds=redact_creds,
+    )
+    seq_chains = match_sequences(
+        findings,
+        reg,
+        window_override=window_override,
+        cross_host=cross_host,
+    )
+    prov_chains, _ = trace_artifact_provenance(
+        events,
+        findings,
+        trace_targets,
+        lookback_seconds=lookback_seconds,
+        cross_host=cross_host,
+        redact_creds=redact_creds,
+    )
+    findings.sort(
+        key=lambda f: (0 if f.event.ts_epoch is not None else 1, f.event.ts_epoch or 0.0, f.event.event_id, f.finding_id)
+    )
+    hosts_map, creds_list = _summarize_hosts_and_creds(findings)
+    return TraceReport(
+        title=title,
+        inputs=list(input_specs),
+        events_scanned=len(events),
+        findings=findings,
+        chains=[*seq_chains, *prov_chains],
+        additional_hosts=hosts_map,
+        compromised_creds=creds_list,
+        errors=list(errors),
+    )
+
+
+def run_trace_with_events(
+    input_specs: Sequence[str],
+    *,
+    registry: Optional[RuleRegistry] = None,
+    keywords: Sequence[str] = (),
+    trace_targets: Sequence[str] = (),
+    categories: Optional[Set[str]] = None,
+    min_severity: str = "low",
+    window_override: Optional[float] = None,
+    lookback_seconds: float = 86400.0,
+    cross_host: bool = False,
+    redact_creds: bool = False,
+    recursive: bool = True,
+    includes: Sequence[str] = (),
+    excludes: Sequence[str] = (),
+    default_hostname: str = "",
+    input_tz: str = "local",
+    output_tz: str = "local",
+    start_dt: Optional[datetime] = None,
+    end_dt: Optional[datetime] = None,
+    decode_b64: bool = True,
+    b64_depth: int = payloads.DEFAULT_MAX_B64_DEPTH,
+    case_sensitive: bool = False,
+    ts_col: Optional[str] = None,
+    event_cols: Sequence[str] = (),
+    host_col: Optional[str] = None,
+    source_col: Optional[str] = None,
+    title: str = "Motlhala Trace Report",
+) -> Tuple[TraceReport, List[TraceEvent]]:
+    """Run ingestion + analysis and return both the TraceReport and normalized TraceEvents."""
+    reg = registry if registry is not None else build_default_registry()
+    if keywords:
+        reg.add_keyword_rules(keywords, case_sensitive=case_sensitive)
+
+    events, errors = ingest_trace_events(
+        input_specs,
+        recursive=recursive,
+        includes=includes,
+        excludes=excludes,
+        default_hostname=default_hostname,
+        input_tz=input_tz,
+        output_tz=output_tz,
+        start_dt=start_dt,
+        end_dt=end_dt,
+        decode_b64=decode_b64,
+        b64_depth=b64_depth,
+        ts_col=ts_col,
+        event_cols=event_cols,
+        host_col=host_col,
+        source_col=source_col,
+    )
+    all_targets = list(trace_targets)
+    if not all_targets and keywords:
+        all_targets.extend(keywords)
+    report = _run_analysis_on_events(
+        events,
+        input_specs=input_specs,
+        errors=errors,
+        reg=reg,
+        trace_targets=all_targets,
+        categories=categories,
+        min_severity=min_severity,
+        window_override=window_override,
+        lookback_seconds=lookback_seconds,
+        cross_host=cross_host,
+        redact_creds=redact_creds,
+        title=title,
+    )
+    return report, events
+
+
+def run_trace(
+    input_specs: Sequence[str],
+    *,
+    registry: Optional[RuleRegistry] = None,
+    keywords: Sequence[str] = (),
+    trace_targets: Sequence[str] = (),
+    categories: Optional[Set[str]] = None,
+    min_severity: str = "low",
+    window_override: Optional[float] = None,
+    lookback_seconds: float = 86400.0,
+    cross_host: bool = False,
+    redact_creds: bool = False,
+    recursive: bool = True,
+    includes: Sequence[str] = (),
+    excludes: Sequence[str] = (),
+    default_hostname: str = "",
+    input_tz: str = "local",
+    output_tz: str = "local",
+    start_dt: Optional[datetime] = None,
+    end_dt: Optional[datetime] = None,
+    decode_b64: bool = True,
+    b64_depth: int = payloads.DEFAULT_MAX_B64_DEPTH,
+    case_sensitive: bool = False,
+    ts_col: Optional[str] = None,
+    event_cols: Sequence[str] = (),
+    host_col: Optional[str] = None,
+    source_col: Optional[str] = None,
+    title: str = "Motlhala Trace Report",
+) -> TraceReport:
+    """Execute end-to-end ingestion, IOC extraction, sequence correlation, and provenance tracing."""
+    report, _ = run_trace_with_events(
+        input_specs,
+        registry=registry,
+        keywords=keywords,
+        trace_targets=trace_targets,
+        categories=categories,
+        min_severity=min_severity,
+        window_override=window_override,
+        lookback_seconds=lookback_seconds,
+        cross_host=cross_host,
+        redact_creds=redact_creds,
+        recursive=recursive,
+        includes=includes,
+        excludes=excludes,
+        default_hostname=default_hostname,
+        input_tz=input_tz,
+        output_tz=output_tz,
+        start_dt=start_dt,
+        end_dt=end_dt,
+        decode_b64=decode_b64,
+        b64_depth=b64_depth,
+        case_sensitive=case_sensitive,
+        ts_col=ts_col,
+        event_cols=event_cols,
+        host_col=host_col,
+        source_col=source_col,
+        title=title,
+    )
+    return report
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    epilog = (
+        "Examples:\n"
+        "  motlhala trace -f auth=/var/log/auth.log -k ldap.py -o trace.csv --typst chain.typ --md report.md\n"
+        "  motlhala trace hits.csv --trace ldap.py --lookback 24h --typst chain.typ --typst-style style.typ\n"
+        "  motlhala trace edr.csv --ts-col EventTime --host-col DeviceName --event-col ProcessCommandLine,FileName --trace ldap.py\n"
+        "  motlhala trace logs/ --rules custom_rules.json --rules my_plugin.py --redact-creds -o trace.csv\n"
+        "  motlhala trace --db case.db web01_auth.log --host web01\n"
+        "  motlhala trace --db case.db --path-from web01 --path-to db01 --chronological\n"
+        "  motlhala trace --db case.db --tui\n"
+        "  motlhala trace --print-rule-schema > custom_rules.json\n"
+        "  motlhala trace --print-typst-style > trace_style.typ\n"
+    )
+    parser = argparse.ArgumentParser(
+        prog="motlhala trace",
+        description=(
+            "Expandable IOC extractor, sequence correlator, and backward provenance tracer "
+            "with CSV, pure-native Typst diagram, Markdown, and JSON outputs."
+        ),
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "paths",
+        nargs="*",
+        help="Input log files, directories, .gz/.bz2/.xz/.journal files, or saved CSV/JSON/JSONL exports.",
+    )
+    parser.add_argument(
+        "-f",
+        "--file",
+        dest="files",
+        action="append",
+        default=[],
+        metavar="[HOST:][ALIAS][@TZ]=PATH",
+        help="Explicit input source specification (repeatable).",
+    )
+    parser.add_argument("--no-recursive", action="store_true", help="Do not recurse into subdirectories.")
+    parser.add_argument("--include", action="append", default=[], metavar="GLOB", help="Only scan files matching GLOB.")
+    parser.add_argument("--exclude", action="append", default=[], metavar="GLOB", help="Skip files matching GLOB.")
+    parser.add_argument("--host", "--hostname", dest="hostname", default="", metavar="HOST", help="Default hostname tag.")
+    parser.add_argument("--input-tz", default="local", metavar="TZ", help="Assumed timezone for naive timestamps.")
+    parser.add_argument("--output-tz", default=None, metavar="TZ", help="Convert output timestamps to TZ.")
+    parser.add_argument("--utc", action="store_true", help="Format output timestamps in UTC.")
+    parser.add_argument("--from", "--start-date", dest="start_date", default=None, metavar="DT", help="Start timestamp filter.")
+    parser.add_argument("--to", "--end-date", dest="end_date", default=None, metavar="DT", help="End timestamp filter.")
+    parser.add_argument(
+        "--ts-col",
+        dest="ts_col",
+        default=None,
+        metavar="COL",
+        help="CSV/structured column containing the event timestamp (case-insensitive).",
+    )
+    parser.add_argument(
+        "--event-col",
+        dest="event_cols",
+        action="append",
+        default=[],
+        metavar="COL[,COL2...]",
+        help="CSV column(s) containing event/command text to scan and trace (repeatable or comma-separated; ignores unselected columns).",
+    )
+    parser.add_argument(
+        "--host-col",
+        dest="host_col",
+        default=None,
+        metavar="COL",
+        help="CSV column identifying the host/device for attribution and per-host chaining.",
+    )
+    parser.add_argument(
+        "--source-col",
+        dest="source_col",
+        default=None,
+        metavar="COL",
+        help="CSV column identifying the event source or table/channel name.",
+    )
+    parser.add_argument(
+        "--clean-csv",
+        nargs="?",
+        const="__AUTO__",
+        default=None,
+        metavar="OUT.csv",
+        help="Write a repaired RFC-4180 copy of broken CSV inputs (defaults to <stem>_cleaned.csv).",
+    )
+    parser.add_argument(
+        "--no-clean-prompt",
+        action="store_true",
+        help="Skip interactive prompt when broken CSV rows are detected (still parses resiliently).",
+    )
+
+    parser.add_argument(
+        "-k",
+        "--keyword",
+        dest="keywords",
+        action="append",
+        default=[],
+        metavar="WORD",
+        help="Keyword to match inside commands/logs and trace backward (repeatable).",
+    )
+    parser.add_argument(
+        "-K",
+        "--keyword-file",
+        dest="keyword_files",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="File containing one keyword per line (comments starting with # ignored).",
+    )
+    parser.add_argument(
+        "--trace",
+        dest="trace_targets",
+        action="append",
+        default=[],
+        metavar="TARGET",
+        help="Explicit artifact/filename/keyword to trace backward (e.g. ldap.py; repeatable).",
+    )
+    parser.add_argument("--case-sensitive", action="store_true", help="Enable case-sensitive keyword matching.")
+    parser.add_argument("--rules", action="append", default=[], metavar="PATH", help="Extra JSON rule pack, Python plugin (.py), or directory.")
+    parser.add_argument("--no-default-rules", action="store_true", help="Disable built-in rules (use only --rules and -k/-K).")
+    parser.add_argument("--category", action="append", default=[], metavar="CAT", help="Restrict findings to category (repeatable or comma-separated).")
+    parser.add_argument(
+        "--min-severity",
+        choices=("low", "medium", "high", "critical"),
+        default="low",
+        help="Minimum severity threshold (default: low).",
+    )
+    parser.add_argument("--window", default=None, metavar="DUR", help="Override sequence correlation window (e.g. 30m, 1h, 6h).")
+    parser.add_argument("--lookback", default="24h", metavar="DUR", help="Backward provenance lookback window (default: 24h).")
+    parser.add_argument("--cross-host", action="store_true", help="Allow sequences and provenance traces to span multiple hosts.")
+    parser.add_argument("--redact-creds", action="store_true", help="Mask secret values in extracted credential indicators.")
+    parser.add_argument("--no-decode-b64", action="store_true", help="Disable embedded Base64/payload decoding before rule evaluation.")
+    parser.add_argument("--b64-depth", type=int, default=payloads.DEFAULT_MAX_B64_DEPTH, metavar="N", help="Maximum recursive Base64 decode depth.")
+
+    parser.add_argument("-o", "--csv", dest="csv_out", default=None, metavar="PATH", help="Output CSV path (default: ./motlhala_trace.csv if no output flag given).")
+    parser.add_argument("--typst", dest="typst_out", default=None, metavar="PATH", help="Write pure-native Typst (.typ) event-chain diagram.")
+    parser.add_argument("--typst-style", dest="typst_style", default=None, metavar="PATH", help="Custom Typst style override file imported by the generated diagram.")
+    parser.add_argument("--compile", dest="compile_fmt", nargs="?", const="pdf", default=None, metavar="FMT", help="Compile the generated Typst diagram (pdf, svg, png) if `typst` is installed.")
+    parser.add_argument("--md", dest="md_out", default=None, metavar="PATH", help="Write Markdown report with summary tables and Mermaid chains.")
+    parser.add_argument("--json", dest="json_out", default=None, metavar="PATH", help="Write structured JSON report.")
+    parser.add_argument("--title", default="Motlhala Trace Report", metavar="TEXT", help="Report and diagram title.")
+
+    parser.add_argument("--list-rules", action="store_true", help="List active finding and sequence rules and exit.")
+    parser.add_argument("--print-rule-schema", action="store_true", help="Print an example JSON rule pack and exit.")
+    parser.add_argument("--print-plugin-template", action="store_true", help="Print an example Python plugin template and exit.")
+    parser.add_argument("--print-typst-style", action="store_true", help="Print an example Typst style override file and exit.")
+
+    # Persistent SQLite Case Graph ("BloodHound for Defenders") & Go TUI
+    parser.add_argument("--db", dest="db_path", default=None, metavar="PATH", help="Persistent SQLite Case Graph DB path (append inputs, query paths/pivots, or launch TUI).")
+    parser.add_argument("--tui", action="store_true", help="Launch the interactive Go BloodHound-style graph TUI against --db.")
+    parser.add_argument("--graph-summary", action="store_true", help="Print node/edge/event/trace summary for --db.")
+    parser.add_argument("--pivot", default=None, metavar="NODE", help="Show k-hop neighborhood subgraph around NODE in --db.")
+    parser.add_argument("--depth", type=int, default=2, metavar="N", help="Hop depth for --pivot (default: 2).")
+    parser.add_argument("--path-from", default=None, metavar="SRC", help="Source node for directed path query in --db.")
+    parser.add_argument("--path-to", default=None, metavar="DST", help="Destination node for directed path query in --db.")
+    parser.add_argument("--max-depth", type=int, default=6, metavar="N", help="Maximum hops for --path-from/--path-to (default: 6).")
+    parser.add_argument("--chronological", action="store_true", help="Enforce non-decreasing timestamps along --path-from/--path-to paths.")
+    parser.add_argument("--rescan", action="store_true", help="Re-evaluate rules over all events stored in --db (preserves manual nodes/edges/events/traces/notes).")
+
+    # Manual authoring into --db
+    parser.add_argument("--add-node", default=None, metavar="TYPE:LABEL", help="Manually add a typed node (e.g. host:dc01, cred:svc_sql, artifact:ldap.py) to --db.")
+    parser.add_argument("--add-edge", nargs=3, metavar=("SRC", "REL", "DST"), help="Manually add a directed edge SRC REL DST to --db.")
+    parser.add_argument("--add-event", default=None, metavar="TEXT", help="Manually add an event line to --db.")
+    parser.add_argument("--link-node", dest="link_nodes", action="append", default=[], metavar="TYPE:LABEL", help="Link --add-event to this node (repeatable).")
+    parser.add_argument("--trace-id", default="", metavar="ID", help="Associate manual edge/event with trace ID (creates trace if new).")
+    parser.add_argument("--stage", default="manual", metavar="STAGE", help="Stage name for manual trace step (default: manual).")
+    parser.add_argument("--ts", default="", metavar="TS", help="Timestamp string for manual event/edge.")
+    parser.add_argument("--severity", choices=("low", "medium", "high", "critical"), default="medium", help="Severity for manual node/edge/event.")
+    parser.add_argument("--note", default="", metavar="TEXT", help="Analyst note attached to manual node/edge/event.")
+    parser.add_argument("--event-text", default="", metavar="TEXT", help="Optional evidence event text attached to --add-edge.")
+    parser.add_argument("--_rpc", action="store_true", help=argparse.SUPPRESS)
+    return parser
+
+
+def _load_keyword_files(paths: Sequence[str]) -> List[str]:
+    out: List[str] = []
+    for p in paths:
+        with open(p, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if s and not s.startswith("#"):
+                    out.append(s)
+    return out
+
+
+def _locate_or_build_tui() -> str:
+    """Locate the compiled Go `motlhala-tui` binary or build it from `motlhala/tui/`."""
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    tui_dir = os.path.join(repo_root, "tui")
+    local_bin = os.path.join(tui_dir, "motlhala-tui")
+    if os.path.isfile(local_bin) and os.access(local_bin, os.X_OK):
+        return local_bin
+    on_path = shutil.which("motlhala-tui")
+    if on_path:
+        return on_path
+    go_bin = shutil.which("go")
+    if go_bin and os.path.isfile(os.path.join(tui_dir, "main.go")):
+        print("Building motlhala-tui (zero-dependency Go binary)...", file=sys.stderr)
+        proc = subprocess.run([go_bin, "build", "-o", local_bin, "."], cwd=tui_dir, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Failed to build motlhala-tui: {(proc.stderr or proc.stdout).strip()}")
+        return local_bin
+    raise RuntimeError(
+        "motlhala-tui binary not found and 'go' is unavailable to build it from motlhala/tui/."
+    )
+
+
+def _write_trace_outputs(
+    report: TraceReport,
+    *,
+    csv_out: Optional[str],
+    typst_out: Optional[str],
+    typst_style: Optional[str],
+    compile_fmt: Optional[str],
+    md_out: Optional[str],
+    json_out: Optional[str],
+    title: str,
+) -> List[str]:
+    if compile_fmt and not typst_out:
+        base_stem = os.path.splitext(csv_out or "motlhala_trace")[0]
+        typst_out = f"{base_stem}.typ"
+    written: List[str] = []
+    if csv_out:
+        trace_report.write_trace_csv(report, csv_out)
+        written.append(f"CSV={os.path.abspath(csv_out)}")
+    if typst_out:
+        t_path = trace_report.write_typst_diagram(report, typst_out, style_path=typst_style, title=title)
+        written.append(f"Typst={t_path}")
+        if compile_fmt:
+            ok, msg = trace_report.compile_typst_file(t_path, out_format=compile_fmt)
+            if ok:
+                written.append(f"Compiled={msg}")
+            else:
+                print(f"[WARN] {msg}", file=sys.stderr)
+    if md_out:
+        m_path = trace_report.write_markdown_report(report, md_out, title=title)
+        written.append(f"MD={m_path}")
+    if json_out:
+        j_path = trace_report.write_trace_json(report, json_out)
+        written.append(f"JSON={j_path}")
+    return written
+
+
+def _preprocess_csv_inputs(
+    input_specs: Sequence[str],
+    *,
+    clean_csv: Optional[str],
+    interactive: bool,
+) -> List[str]:
+    out: List[str] = []
+    for spec in input_specs:
+        alias, path, has_alias, src_tz, src_host = log_hunt._parse_source_spec(spec)
+        if path.lower().endswith((".csv", ".tsv")) and os.path.isfile(path):
+            cleaned_p, _ = csv_utils.maybe_clean_broken_csv(
+                path,
+                clean_csv=clean_csv,
+                interactive=interactive,
+            )
+            if cleaned_p != path:
+                prefix = ""
+                if src_host:
+                    prefix += f"{src_host}:"
+                if has_alias:
+                    prefix += alias
+                if src_tz:
+                    prefix += f"@{src_tz}"
+                out.append(f"{prefix}={cleaned_p}" if prefix else cleaned_p)
+                continue
+        out.append(spec)
+    return out
+
+
+def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List[str], inputs: List[str]) -> int:
+    db_path = args.db_path
+    out_tz_spec = "UTC" if args.utc else (args.output_tz or "local")
+    try:
+        out_tz_obj = log_hunt.resolve_timezone(out_tz_spec)
+        log_hunt.resolve_timezone(args.input_tz)
+        start_dt = log_hunt.parse_user_datetime(args.start_date, is_end=False, tz=out_tz_obj) if args.start_date else None
+        end_dt = log_hunt.parse_user_datetime(args.end_date, is_end=True, tz=out_tz_obj) if args.end_date else None
+        window_override = parse_duration_seconds(args.window) if args.window is not None else None
+        lookback_sec = parse_duration_seconds(args.lookback)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    cats: Optional[Set[str]] = None
+    if args.category:
+        cats = {item.strip().lower() for raw_c in args.category for item in raw_c.split(",") if item.strip()}
+    event_cols = _parse_col_list(args.event_cols)
+
+    try:
+        with trace_db.TraceGraphDB(db_path) as db:
+            did_action = False
+
+            if args.add_node:
+                nt, nl = trace_db.parse_node_spec(args.add_node, default_type="host")
+                node = db.add_node(nt, nl, severity=args.severity, notes=args.note, manual=True)
+                print(f"Added node [{node['node_type']}] {node['label']} (id={node['id']})")
+                did_action = True
+
+            if args.add_edge:
+                src_s, rel_s, dst_s = args.add_edge
+                edge = db.add_edge(
+                    src_s, rel_s, dst_s,
+                    ts=args.ts, event_text=args.event_text, trace_id=args.trace_id,
+                    stage=args.stage, severity=args.severity, notes=args.note, manual=True,
+                )
+                print(f"Added edge {src_s} --[{edge['rel_type']}]--> {dst_s} (id={edge['id']})")
+                did_action = True
+
+            if args.add_event:
+                ev = db.add_event(
+                    args.add_event,
+                    host=args.hostname, ts=args.ts, source="manual",
+                    node_specs=args.link_nodes, trace_id=args.trace_id,
+                    stage=args.stage, severity=args.severity, notes=args.note, manual=True,
+                )
+                print(f"Added event (id={ev['id']}) {args.add_event}")
+                did_action = True
+
+            if inputs:
+                inputs = _preprocess_csv_inputs(
+                    inputs,
+                    clean_csv=args.clean_csv,
+                    interactive=not args.no_clean_prompt,
+                )
+                rep, evs = run_trace_with_events(
+                    inputs,
+                    registry=reg,
+                    keywords=(),
+                    trace_targets=[*args.trace_targets, *all_keywords],
+                    categories=cats,
+                    min_severity=args.min_severity,
+                    window_override=window_override,
+                    lookback_seconds=lookback_sec,
+                    cross_host=args.cross_host,
+                    redact_creds=args.redact_creds,
+                    recursive=not args.no_recursive,
+                    includes=args.include,
+                    excludes=args.exclude,
+                    default_hostname=args.hostname,
+                    input_tz=args.input_tz,
+                    output_tz=out_tz_spec,
+                    start_dt=start_dt,
+                    end_dt=end_dt,
+                    decode_b64=not args.no_decode_b64,
+                    b64_depth=args.b64_depth,
+                    case_sensitive=args.case_sensitive,
+                    ts_col=args.ts_col,
+                    event_cols=event_cols,
+                    host_col=args.host_col,
+                    source_col=args.source_col,
+                    title=args.title,
+                )
+                stats = db.ingest_report(rep, evs)
+                for p, err in rep.errors:
+                    print(f"[ERROR] {p}: {err}", file=sys.stderr)
+                print(
+                    f"Ingested into {db.db_path}: +{stats['events_added']} event(s) "
+                    f"({stats['events_skipped']} duplicate(s) skipped), "
+                    f"+{stats['findings_added']} finding(s), +{stats['chains_added']} trace(s)",
+                    file=sys.stderr,
+                )
+                did_action = True
+
+            if args.rescan:
+                stored_evs = db.load_all_events()
+                db.clear_auto_derived()
+                rep_r = _run_analysis_on_events(
+                    stored_evs,
+                    input_specs=[db.db_path],
+                    errors=(),
+                    reg=reg,
+                    trace_targets=[*args.trace_targets, *all_keywords],
+                    categories=cats,
+                    min_severity=args.min_severity,
+                    window_override=window_override,
+                    lookback_seconds=lookback_sec,
+                    cross_host=args.cross_host,
+                    redact_creds=args.redact_creds,
+                    title=args.title,
+                )
+                stats_r = db.ingest_report(rep_r, stored_evs, record_ingestion=False)
+                print(
+                    f"Rescanned {len(stored_evs)} event(s) in {db.db_path}: "
+                    f"{stats_r['findings_added']} finding(s), {stats_r['chains_added']} trace(s) (manual items preserved)",
+                    file=sys.stderr,
+                )
+                did_action = True
+
+            if args.graph_summary or (not did_action and not args.pivot and not args.path_from and not args.tui and not any((args.csv_out, args.typst_out, args.md_out, args.json_out))):
+                s = db.get_graph_summary()
+                print(f"Case Graph: {s['db_path']}")
+                print(f"  Events: {s['events']} | Findings: {s['findings']} | Traces: {s['traces']}")
+                print(f"  Nodes:  {s['nodes']} (manual: {s['manual_nodes']}) | Edges: {s['edges']} (manual: {s['manual_edges']})")
+                if s["node_types"]:
+                    parts = ", ".join(f"{k}={v}" for k, v in s["node_types"].items())  # type: ignore[union-attr]
+                    print(f"  Types:  {parts}")
+                did_action = True
+
+            if args.pivot:
+                sub = db.pivot_subgraph(args.pivot, depth=args.depth)
+                if sub["root"] is None:
+                    print(f"No node matching {args.pivot!r} found in {db.db_path}", file=sys.stderr)
+                else:
+                    root = sub["root"]
+                    print(f"Pivot [{root['node_type']}] {root['label']} (depth={args.depth}): {len(sub['nodes'])} node(s), {len(sub['edges'])} edge(s)")
+                    for e in sub["edges"]:  # type: ignore[union-attr]
+                        ts_p = f"[{e['ts']}] " if e.get("ts") else ""
+                        print(f"  {ts_p}{e['src_type']}:{e['src_label']} --[{e['rel_type']}]--> {e['dst_type']}:{e['dst_label']}")
+                did_action = True
+
+            if args.path_from or args.path_to:
+                if not (args.path_from and args.path_to):
+                    print("Error: Specify both --path-from and --path-to.", file=sys.stderr)
+                    return 2
+                paths = db.find_paths(
+                    args.path_from, args.path_to,
+                    max_depth=args.max_depth, chronological=args.chronological,
+                )
+                if not paths:
+                    print(f"No {'chronological ' if args.chronological else ''}path found from {args.path_from!r} to {args.path_to!r}.")
+                else:
+                    for idx_p, p_item in enumerate(paths, 1):
+                        print(f"Path #{idx_p} ({p_item['hops']} hop(s)):")
+                        for e in p_item["edges"]:  # type: ignore[union-attr]
+                            ts_p = f"[{e['ts']}] " if e.get("ts") else ""
+                            print(f"  {ts_p}{e['src_type']}:{e['src_label']} --[{e['rel_type']}]--> {e['dst_type']}:{e['dst_label']}")
+                did_action = True
+
+            if any((args.csv_out, args.typst_out, args.md_out, args.json_out, args.compile_fmt)):
+                rep_exp = db.export_report(title=args.title)
+                written = _write_trace_outputs(
+                    rep_exp,
+                    csv_out=args.csv_out,
+                    typst_out=args.typst_out,
+                    typst_style=args.typst_style,
+                    compile_fmt=args.compile_fmt,
+                    md_out=args.md_out,
+                    json_out=args.json_out,
+                    title=args.title,
+                )
+                if written:
+                    print(f"Exported from {db.db_path} -> {', '.join(written)}", file=sys.stderr)
+                did_action = True
+    except (ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.tui:
+        try:
+            tui_bin = _locate_or_build_tui()
+            src_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+            proc = subprocess.run(
+                [tui_bin, "--db", os.path.abspath(db_path), "--python", sys.executable, "--pythonpath", src_dir]
+            )
+            return proc.returncode
+        except RuntimeError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    if args._rpc:
+        if not args.db_path:
+            print("Error: --_rpc requires --db PATH.", file=sys.stderr)
+            return 2
+        return trace_db.serve_rpc(args.db_path)
+
+    if args.print_rule_schema:
+        sys.stdout.write(trace_rules.dump_example_rule_pack())
+        return 0
+    if args.print_plugin_template:
+        sys.stdout.write(trace_rules.dump_example_plugin())
+        return 0
+    if args.print_typst_style:
+        sys.stdout.write(trace_report.dump_example_typst_style())
+        return 0
+
+    if args.utc and args.output_tz is not None:
+        print("Error: Specify either --utc or --output-tz, not both.", file=sys.stderr)
+        return 2
+    if args.b64_depth < 1:
+        print("Error: --b64-depth must be >= 1.", file=sys.stderr)
+        return 2
+
+    reg = RuleRegistry() if args.no_default_rules else build_default_registry()
+    for rp in args.rules:
+        try:
+            reg.load_rules_path(rp)
+        except (OSError, ValueError, SyntaxError) as exc:
+            print(f"Error loading rules from {rp!r}: {exc}", file=sys.stderr)
+            return 2
+
+    all_keywords = list(args.keywords)
+    if args.keyword_files:
+        try:
+            all_keywords.extend(_load_keyword_files(args.keyword_files))
+        except OSError as exc:
+            print(f"Error reading --keyword-file: {exc}", file=sys.stderr)
+            return 2
+    if all_keywords:
+        reg.add_keyword_rules(all_keywords, case_sensitive=args.case_sensitive)
+
+    if args.list_rules:
+        print("Finding Rules:")
+        for r in reg.finding_rules:
+            print(f"  - {r.id:<26} [{r.category:<17}] ({r.severity:<8}) {r.name}")
+        print("\nSequence Rules:")
+        for s in reg.sequence_rules:
+            steps_s = " -> ".join(st.name for st in s.steps)
+            print(f"  - {s.id:<26} ({s.severity:<8}) {s.name} [{steps_s}]")
+        return 0
+
+    inputs = [*args.files, *args.paths]
+    if args.db_path:
+        return _run_db_mode(args, reg, all_keywords, inputs)
+    if args.tui:
+        print("Error: --tui requires --db PATH.", file=sys.stderr)
+        return 2
+    if not inputs:
+        print("Error: Specify at least one input path, -f/--file source, or --db PATH.", file=sys.stderr)
+        return 2
+
+    out_tz_spec = "UTC" if args.utc else (args.output_tz or "local")
+    try:
+        out_tz_obj = log_hunt.resolve_timezone(out_tz_spec)
+        log_hunt.resolve_timezone(args.input_tz)
+        start_dt = log_hunt.parse_user_datetime(args.start_date, is_end=False, tz=out_tz_obj) if args.start_date else None
+        end_dt = log_hunt.parse_user_datetime(args.end_date, is_end=True, tz=out_tz_obj) if args.end_date else None
+        window_override = parse_duration_seconds(args.window) if args.window is not None else None
+        lookback_sec = parse_duration_seconds(args.lookback)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    cats: Optional[Set[str]] = None
+    if args.category:
+        cats = set()
+        for raw_c in args.category:
+            for item in raw_c.split(","):
+                if item.strip():
+                    cats.add(item.strip().lower())
+
+    event_cols = _parse_col_list(args.event_cols)
+    inputs = _preprocess_csv_inputs(
+        inputs,
+        clean_csv=args.clean_csv,
+        interactive=not args.no_clean_prompt,
+    )
+    try:
+        report = run_trace(
+            inputs,
+            registry=reg,
+            keywords=(),  # already registered above
+            trace_targets=[*args.trace_targets, *all_keywords],
+            categories=cats,
+            min_severity=args.min_severity,
+            window_override=window_override,
+            lookback_seconds=lookback_sec,
+            cross_host=args.cross_host,
+            redact_creds=args.redact_creds,
+            recursive=not args.no_recursive,
+            includes=args.include,
+            excludes=args.exclude,
+            default_hostname=args.hostname,
+            input_tz=args.input_tz,
+            output_tz=out_tz_spec,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            decode_b64=not args.no_decode_b64,
+            b64_depth=args.b64_depth,
+            case_sensitive=args.case_sensitive,
+            ts_col=args.ts_col,
+            event_cols=event_cols,
+            host_col=args.host_col,
+            source_col=args.source_col,
+            title=args.title,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    csv_out = args.csv_out
+    if not any((csv_out, args.typst_out, args.md_out, args.json_out)):
+        csv_out = "motlhala_trace.csv"
+
+    written = _write_trace_outputs(
+        report,
+        csv_out=csv_out,
+        typst_out=args.typst_out,
+        typst_style=args.typst_style,
+        compile_fmt=args.compile_fmt,
+        md_out=args.md_out,
+        json_out=args.json_out,
+        title=args.title,
+    )
+
+    for p, err in report.errors:
+        print(f"[ERROR] {p}: {err}", file=sys.stderr)
+
+    print(
+        f"Trace complete: {report.events_scanned:,} event(s) scanned | "
+        f"{len(report.findings):,} finding(s) | {len(report.chains):,} chain(s) | "
+        f"{len(report.additional_hosts):,} host(s) | {len(report.compromised_creds):,} cred(s)"
+        + (f" -> {', '.join(written)}" if written else ""),
+        file=sys.stderr,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

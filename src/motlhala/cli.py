@@ -6,21 +6,23 @@ import argparse
 import sys
 from typing import List, Optional
 
-from . import __version__, binlog_hunt, excel_export, log_hunt
+from . import __version__, binlog_hunt, completion, log_hunt, trace_hunt
 
 
 def _build_top_parser() -> argparse.ArgumentParser:
     epilog = (
         "Subcommands:\n"
-        "  log       Hunt heterogeneous logs (text, .gz/.bz2/.xz, systemd .journal, CSV/JSON/SQLite)\n"
-        "  binlog    Analyze MySQL/MariaDB binary logs via mysqlbinlog\n"
-        "  excel     Convert any CSV into a host-color-coded Excel (.xlsx) workbook\n\n"
-        "Direct entrypoints are also installed as `log-hunt` and `binlog-hunt`.\n\n"
+        "  log         Hunt heterogeneous logs (text, .gz/.bz2/.xz, systemd .journal, CSV/JSON/JSONL)\n"
+        "  binlog      Analyze MySQL/MariaDB binary logs via mysqlbinlog\n"
+        "  trace       Extract IOCs, correlate sequences, trace artifact origins, and explore Case Graph DB\n"
+        "  completion  Generate shell completion scripts (bash)\n\n"
+        "Direct entrypoints are also installed as `log-hunt`, `binlog-hunt`, and `trace-hunt`.\n\n"
         "Examples:\n"
-        "  motlhala log -f web=/var/log/nginx -f jrn=/var/log/journal -K iocs.txt --sqlite case.db\n"
-        "  motlhala log --load case.db --from '2026-09-11 04:00' --to '2026-09-11 06:00'\n"
+        "  motlhala log -f web=/var/log/nginx -f jrn=/var/log/journal -K iocs.txt -o hits.csv\n"
+        "  motlhala log --load hits.csv --from '2026-09-11 04:00' --to '2026-09-11 06:00'\n"
         "  motlhala binlog /var/lib/mysql -o binlog_hits.json --from 2026-11-01\n"
-        "  motlhala excel hits.csv -o hits_colorized.xlsx\n"
+        "  motlhala trace --db case.db logs/ -k ldap.py --tui\n"
+        "  source <(motlhala completion bash)\n"
     )
     parser = argparse.ArgumentParser(
         prog="motlhala",
@@ -37,8 +39,8 @@ def _build_top_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=("log", "binlog", "excel"),
-        help="Subcommand to run ('log', 'binlog', or 'excel').",
+        choices=("log", "binlog", "trace", "completion"),
+        help="Subcommand to run ('log', 'binlog', 'trace', or 'completion').",
     )
     parser.add_argument(
         "args",
@@ -65,11 +67,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         return log_hunt.main(raw[1:])
     if first == "binlog":
         return binlog_hunt.main(raw[1:])
-    if first == "excel":
-        return excel_export.main(raw[1:])
+    if first == "trace":
+        return trace_hunt.main(raw[1:])
+    if first == "completion":
+        return completion.main(raw[1:])
 
     print(
-        f"motlhala: unknown command {first!r}. Choose 'log', 'binlog', or 'excel' (run 'motlhala --help').",
+        f"motlhala: unknown command {first!r}. Choose 'log', 'binlog', 'trace', or 'completion' (run 'motlhala --help').",
         file=sys.stderr,
     )
     return 2

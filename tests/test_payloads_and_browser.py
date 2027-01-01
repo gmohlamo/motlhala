@@ -420,22 +420,23 @@ class TestPayloadsAndBrowser(unittest.TestCase):
                 self.assertEqual(len(list(csv.DictReader(ofh))), 4)
             self.assertFalse(lh._load_triage_state(state_path)["dirty"])
 
-            # Save cleaned SQLite DB preserves ts_epoch and rows
-            cleaned_db = os.path.join(tmp, "cleaned.db")
-            p_sv_db = subprocess.run(
+            # Save cleaned JSONL preserves ts_epoch and rows
+            cleaned_jsonl = os.path.join(tmp, "cleaned.jsonl")
+            p_sv_jl = subprocess.run(
                 [
                     sys.executable, "-B", script, "--_triage", "save", state_path, idx_path,
-                    "--save-cleaned", cleaned_db, "--no-tui",
+                    "--save-cleaned", cleaned_jsonl, "--no-tui",
                 ],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True,
             )
-            self.assertEqual(p_sv_db.returncode, 0, p_sv_db.stderr)
-            db_conn = sqlite3.connect(cleaned_db)
-            try:
-                db_rows = db_conn.execute("SELECT hostname, source, ts_epoch FROM matches ORDER BY id").fetchall()
-                self.assertEqual(db_rows, [("web01", "nginx", 1797231600.0), ("app01", "jboss", 1797231720.0)])
-            finally:
-                db_conn.close()
+            self.assertEqual(p_sv_jl.returncode, 0, p_sv_jl.stderr)
+            with open(cleaned_jsonl, encoding="utf-8") as jfh:
+                jl_rows = [json.loads(ln) for ln in jfh if ln.strip()]
+            jl_matches = [r for r in jl_rows if r.get("type") != "summary"]
+            self.assertEqual(
+                [(r["hostname"], r["source"], r["ts"]) for r in jl_matches],
+                [("web01", "nginx", "2026-12-14 09:00:00"), ("app01", "jboss", "2026-12-14 09:02:00")],
+            )
 
     def test_legacy_fzf_version_compatibility(self) -> None:
         m = lh.LogMatch(file="a.log", line_no=1, ts="2026-12-14 09:00:00", keyword="k", match_text="k", line="k hit")
@@ -999,7 +1000,7 @@ class TestPayloadsAndBrowser(unittest.TestCase):
             self.assertEqual(prev.returncode, 0, prev.stderr)
             self.assertIn("Note    : confirmed web shell\n          escalated_triage", prev.stdout)
 
-            # Save to CSV, SQLite (+ FTS5), and decoded CSV
+            # Save to CSV, JSONL, and decoded CSV
             p_sc = subprocess.run(
                 [sys.executable, "-B", script, "--_triage", "save", state_path, idx_path, "--save-cleaned", saved_csv, "--no-tui"],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True,
@@ -1013,13 +1014,14 @@ class TestPayloadsAndBrowser(unittest.TestCase):
             )
             self.assertEqual(p_sd.returncode, 0, p_sd.stderr)
 
-            p_sq = subprocess.run(
-                [sys.executable, "-B", script, "--_triage", "save", state_path, idx_path, "--save-cleaned", saved_db, "--no-tui"],
+            saved_jsonl = os.path.join(tmp, "noted.jsonl")
+            p_jl = subprocess.run(
+                [sys.executable, "-B", script, "--_triage", "save", state_path, idx_path, "--save-cleaned", saved_jsonl, "--no-tui"],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True,
             )
-            self.assertEqual(p_sq.returncode, 0, p_sq.stderr)
+            self.assertEqual(p_jl.returncode, 0, p_jl.stderr)
 
-            # Reload CSV, decoded CSV, and SQLite DB and verify multi-line notes survived round-trip
+            # Reload CSV, decoded CSV, and JSONL and verify multi-line notes survived round-trip
             reloaded_csv = lh.load_records_from_file(saved_csv)
             self.assertEqual(reloaded_csv[0].notes, "existing; decoded payload")
             self.assertEqual(reloaded_csv[1].notes, "confirmed web shell\nescalated_triage")
@@ -1031,18 +1033,8 @@ class TestPayloadsAndBrowser(unittest.TestCase):
             self.assertIn("id && uname -a", dec_rows[0]["decoded_line"])
             self.assertEqual(dec_rows[1]["notes"], "confirmed web shell\nescalated_triage")
 
-            reloaded_db = lh.load_records_from_file(saved_db)
-            self.assertEqual([r.notes for r in reloaded_db], [r.notes for r in reloaded_csv])
-
-            # FTS5 indexes analyst notes directly
-            conn = sqlite3.connect(saved_db)
-            try:
-                hits = conn.execute(
-                    "SELECT m.hostname FROM matches_fts f JOIN matches m ON m.id = f.rowid WHERE matches_fts MATCH 'escalated_triage'"
-                ).fetchall()
-            finally:
-                conn.close()
-            self.assertEqual(hits, [("app01",)])
+            reloaded_jl = lh.load_records_from_file(saved_jsonl)
+            self.assertEqual([r.notes for r in reloaded_jl], [r.notes for r in reloaded_csv])
 
     def test_search_embedded_payloads_live_load_merge_and_browser(self) -> None:
         script = os.path.abspath(lh.__file__)
@@ -1125,11 +1117,11 @@ class TestPayloadsAndBrowser(unittest.TestCase):
             self.assertEqual(res_on.match_count, 6)
             self.assertEqual(set(res_on.keyword_counts.keys()), {k for k, _ in cfg_off.keywords})
 
-            # 3. Saved CSV & SQLite --load + -k + --search-payloads, and --merge + -k + --search-payloads
+            # 3. Saved CSV & JSONL --load + -k + --search-payloads, and --merge + -k + --search-payloads
             all_csv = os.path.join(tmp, "all.csv")
-            all_db = os.path.join(tmp, "all.db")
+            all_jsonl = os.path.join(tmp, "all.jsonl")
             lh._write_matches_to_path(res_on.matches, all_csv)
-            lh._write_sqlite_db(all_db, {"total_matches": len(res_on.matches)}, res_on.matches, [])
+            lh._write_matches_to_path(res_on.matches, all_jsonl)
 
             filtered_csv = os.path.join(tmp, "filtered_gz.csv")
             p_ld_csv = subprocess.run(
@@ -1141,13 +1133,13 @@ class TestPayloadsAndBrowser(unittest.TestCase):
             self.assertEqual(len(loaded_gz), 1)
             self.assertEqual(loaded_gz[0].keyword, "needle_gz_drop")
 
-            filtered_db_csv = os.path.join(tmp, "filtered_zip.csv")
-            p_ld_db = subprocess.run(
-                [sys.executable, "-B", script, "--load", all_db, "-k", "needle_zip_member", "--search-payloads", "-o", filtered_db_csv, "--no-tui"],
+            filtered_jl_csv = os.path.join(tmp, "filtered_zip.csv")
+            p_ld_jl = subprocess.run(
+                [sys.executable, "-B", script, "--load", all_jsonl, "-k", "needle_zip_member", "--search-payloads", "-o", filtered_jl_csv, "--no-tui"],
                 capture_output=True, text=True,
             )
-            self.assertEqual(p_ld_db.returncode, 0, p_ld_db.stderr)
-            loaded_zip = lh.load_records_from_file(filtered_db_csv)
+            self.assertEqual(p_ld_jl.returncode, 0, p_ld_jl.stderr)
+            loaded_zip = lh.load_records_from_file(filtered_jl_csv)
             self.assertEqual(len(loaded_zip), 1)
             self.assertEqual(loaded_zip[0].keyword, "needle_zip_member")
 
@@ -1262,6 +1254,109 @@ class TestPayloadsAndBrowser(unittest.TestCase):
                         p.stdout.startswith(expected_idx),
                         f"query={query!r} matched {p.stdout!r}, expected prefix {expected_idx!r}",
                     )
+
+    def test_fzf_unfound_query_and_empty_offset_no_exception(self) -> None:
+        script = os.path.abspath(lh.__file__)
+        m = lh.LogMatch(
+            file="app.log",
+            line_no=1,
+            ts="2026-12-27 10:00:00",
+            keyword="ioc",
+            match_text="ioc",
+            line="2026-12-27 10:00:00 ioc hello world",
+        )
+        with tempfile.TemporaryDirectory(prefix="mh_fzf_empty_") as tmp:
+            idx_p = os.path.join(tmp, "records.jsonl")
+            rec_obj = {
+                "idx": 1,
+                "total": 1,
+                "file": m.file,
+                "line_no": m.line_no,
+                "ts": m.ts,
+                "keyword": m.keyword,
+                "match": m.match_text,
+                "line": m.line,
+                "context_before": [],
+                "context_after": [],
+                "case_sensitive": False,
+                "source": "",
+            }
+            with open(idx_p, "wb") as ifh:
+                ifh.write((json.dumps(rec_obj) + "\n").encode("utf-8"))
+
+            # Empty offset with non-matching query
+            p_empty_q = subprocess.run(
+                [sys.executable, "-B", script, "--_preview", idx_p, "", "--_query=nonexistent_needle", "--no-color"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_empty_q.returncode, 0, p_empty_q.stderr)
+            self.assertEqual(p_empty_q.stderr, "")
+            self.assertIn("No matching events for: nonexistent_needle", p_empty_q.stdout)
+
+            # Empty offset with empty query
+            p_empty = subprocess.run(
+                [sys.executable, "-B", script, "--_preview", idx_p, "", "--_query=", "--no-color"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_empty.returncode, 0, p_empty.stderr)
+            self.assertIn("No matching events.", p_empty.stdout)
+
+            # Dash-prefixed query with empty offset must not trigger argparse error
+            p_dash_empty = subprocess.run(
+                [sys.executable, "-B", script, "--_preview", idx_p, "", "--_query=-enc", "--no-color"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_dash_empty.returncode, 0, p_dash_empty.stderr)
+            self.assertEqual(p_dash_empty.stderr, "")
+            self.assertIn("No matching events for: -enc", p_dash_empty.stdout)
+
+            # Dash-prefixed query with valid offset renders record cleanly
+            p_dash_valid = subprocess.run(
+                [sys.executable, "-B", script, "--_preview", idx_p, "0", "--_query=-enc", "--no-color"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_dash_valid.returncode, 0, p_dash_valid.stderr)
+            self.assertEqual(p_dash_valid.stderr, "")
+            self.assertIn("hello world", p_dash_valid.stdout)
+
+            # Out-of-range and non-integer offsets exit cleanly without traceback
+            for bad_off in ("999999", "notanint"):
+                p_bad = subprocess.run(
+                    [sys.executable, "-B", script, "--_preview", idx_p, bad_off, "--no-color"],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(p_bad.returncode, 0, p_bad.stderr)
+                self.assertNotIn("Traceback", p_bad.stderr)
+                self.assertNotIn("Traceback", p_bad.stdout)
+                self.assertIn("No matching events.", p_bad.stdout)
+
+            # --_preview-pager and --_export with empty offset exit 0 with no traceback
+            p_pager = subprocess.run(
+                [sys.executable, "-B", script, "--_preview-pager", idx_p, "", "--_query=nonexistent_needle", "--no-color"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_pager.returncode, 0, p_pager.stderr)
+            self.assertEqual(p_pager.stderr, "")
+
+            p_exp = subprocess.run(
+                [sys.executable, "-B", script, "--_export", idx_p, "", "--no-tui"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_exp.returncode, 0, p_exp.stderr)
+            self.assertEqual(p_exp.stderr, "")
+
+        # launch_fzf_browser treats fzf exit code 1 (no match) as 0 and preserves exit code 2 (error)
+        with mock.patch("shutil.which", return_value="/usr/bin/fzf"):
+            with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["fzf"], 1)):
+                self.assertEqual(
+                    lh.launch_fzf_browser([m], source_label="nomatch", case_sensitive=False, use_color=False),
+                    0,
+                )
+            with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["fzf"], 2)):
+                self.assertEqual(
+                    lh.launch_fzf_browser([m], source_label="err", case_sensitive=False, use_color=False),
+                    2,
+                )
 
 
 if __name__ == "__main__":
