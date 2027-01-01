@@ -1402,17 +1402,38 @@ def _load_keyword_files(paths: Sequence[str]) -> List[str]:
     return out
 
 
+def _tui_binary_stale(tui_dir: str, bin_path: str) -> bool:
+    """Return True if any .go file or go.mod in tui_dir is newer than bin_path."""
+    try:
+        bin_mtime = os.path.getmtime(bin_path)
+    except OSError:
+        return True
+    try:
+        for name in os.listdir(tui_dir):
+            if name.endswith(".go") or name == "go.mod":
+                if os.path.getmtime(os.path.join(tui_dir, name)) > bin_mtime:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def _locate_or_build_tui() -> str:
-    """Locate the compiled Go `motlhala-tui` binary or build it from `motlhala/tui/`."""
+    """Locate the compiled Go `motlhala-tui` binary or build/rebuild it from `motlhala/tui/`."""
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     tui_dir = os.path.join(repo_root, "tui")
     local_bin = os.path.join(tui_dir, "motlhala-tui")
+    go_bin = shutil.which("go")
     if os.path.isfile(local_bin) and os.access(local_bin, os.X_OK):
+        if go_bin and _tui_binary_stale(tui_dir, local_bin):
+            print("Rebuilding motlhala-tui (Go source files changed)...", file=sys.stderr)
+            proc = subprocess.run([go_bin, "build", "-o", local_bin, "."], cwd=tui_dir, capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise RuntimeError(f"Failed to rebuild motlhala-tui: {(proc.stderr or proc.stdout).strip()}")
         return local_bin
     on_path = shutil.which("motlhala-tui")
     if on_path:
         return on_path
-    go_bin = shutil.which("go")
     if go_bin and os.path.isfile(os.path.join(tui_dir, "main.go")):
         print("Building motlhala-tui (zero-dependency Go binary)...", file=sys.stderr)
         proc = subprocess.run([go_bin, "build", "-o", local_bin, "."], cwd=tui_dir, capture_output=True, text=True)

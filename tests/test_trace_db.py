@@ -275,6 +275,24 @@ class TestTraceGraphDB(unittest.TestCase):
                 self.assertNotIn("panic:", decoded)
                 self.assertNotIn("Traceback", decoded)
 
+    def test_tui_binary_stale_detection(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mh_tui_stale_") as tmp:
+            go_file = os.path.join(tmp, "main.go")
+            bin_file = os.path.join(tmp, "motlhala-tui")
+            with open(go_file, "w", encoding="utf-8") as fh:
+                fh.write("package main\n")
+            with open(bin_file, "wb") as fh:
+                fh.write(b"fakebin")
+
+            # Binary newer than source -> not stale
+            os.utime(go_file, (1_700_000_000, 1_700_000_000))
+            os.utime(bin_file, (1_700_000_100, 1_700_000_100))
+            self.assertFalse(trace_hunt._tui_binary_stale(tmp, bin_file))
+
+            # Source newer than binary -> stale
+            os.utime(go_file, (1_700_000_200, 1_700_000_200))
+            self.assertTrue(trace_hunt._tui_binary_stale(tmp, bin_file))
+
 
 if __name__ == "__main__":
     unittest.main()
