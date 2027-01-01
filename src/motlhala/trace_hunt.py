@@ -55,6 +55,58 @@ _RE_REMOTE_CMD_HOST = re.compile(
 _RE_HOST_FLAG = re.compile(r"(?:--host[=\s]+|\s-h\s+)([A-Za-z0-9.-]+)", re.IGNORECASE)
 _RE_UNC_HOST = re.compile(r"\\\\([A-Za-z0-9.-]+)\\")
 _RE_DEV_TCP_HOST = re.compile(r"/dev/(?:tcp|udp)/([A-Za-z0-9.-]+)/\d+", re.IGNORECASE)
+_RE_URL = re.compile(r"\b((?:https?|s?ftp|tftp|ldaps?|postgres(?:ql)?|mysql)://[^\s'\"<>)\]]+)", re.IGNORECASE)
+_RE_STANDALONE_FQDN = re.compile(
+    r"(?<![A-Za-z0-9_./\\-])"
+    r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.[A-Za-z]{2,24})"
+    r"(?![A-Za-z0-9_-])"
+)
+
+CANONICAL_IOC_TYPES: Tuple[str, ...] = ("fqdn", "ip", "url", "host", "cred", "artifact")
+IOC_TYPE_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "fqdn": ("fqdn",),
+    "fqdns": ("fqdn",),
+    "domain": ("fqdn",),
+    "domains": ("fqdn",),
+    "ip": ("ip",),
+    "ips": ("ip",),
+    "ipv4": ("ip",),
+    "ipv6": ("ip",),
+    "url": ("url",),
+    "urls": ("url",),
+    "host": ("host",),
+    "hosts": ("host",),
+    "cred": ("cred",),
+    "creds": ("cred",),
+    "credential": ("cred",),
+    "credentials": ("cred",),
+    "artifact": ("artifact",),
+    "artifacts": ("artifact",),
+    "file": ("artifact",),
+    "files": ("artifact",),
+    "network": ("fqdn", "ip", "url"),
+    "all": CANONICAL_IOC_TYPES,
+}
+
+_NON_FQDN_EXTS: Set[str] = {
+    "py", "sh", "ps1", "bat", "cmd", "exe", "dll", "sys", "so", "dylib", "bin", "elf",
+    "js", "ts", "mjs", "cjs", "jsx", "tsx", "php", "rb", "pl", "go", "rs", "c", "h",
+    "cpp", "hpp", "java", "class", "jar", "war", "cs", "vbs", "vbe", "hta", "sct",
+    "wsf", "msi", "inf", "cpl", "log", "txt", "csv", "tsv", "json", "jsonl", "yml",
+    "yaml", "xml", "html", "htm", "css", "md", "typ", "pdf", "sql", "db", "sqlite",
+    "conf", "cfg", "ini", "env", "properties", "toml", "zip", "gz", "tgz", "bz2",
+    "xz", "tar", "rar", "7z", "pem", "key", "pub", "crt", "cer", "pfx", "p12", "ppk",
+    "kdbx", "dmp", "dit", "bak", "tmp", "old", "save", "service", "timer", "socket",
+    "target", "plist", "lock", "pid", "sock", "out", "err", "doc", "docx", "xls",
+    "xlsx", "png", "jpg", "jpeg", "svg", "gif", "ico", "pcap", "pcapng", "evtx",
+    "localdomain", "localhost",
+}
+
+_NON_FQDN_PREFIXES: Tuple[str, ...] = (
+    "system.", "microsoft.", "net.", "io.", "os.", "sys.", "runtime.", "process.",
+    "wscript.", "win32_", "convert.", "console.", "socket.", "child_process.",
+    "subprocess.", "network.", "tcpclient.", "streamreader.", "webclient.",
+)
 
 _RE_DOMAIN_USER_PASS_HOST = re.compile(
     r"\b([A-Za-z0-9_.-]+[\\/][A-Za-z0-9_.-]+:[^\s@/:]{2,}@[A-Za-z0-9.-]+)"
@@ -159,6 +211,300 @@ def extract_hosts_from_text(text: str, *, exclude_host: str = "") -> List[str]:
                 continue
             found.append(cand.strip(".,;:()[]{}'\""))
     return _dedupe_preserve(found)
+
+
+def parse_ioc_types(specs: Sequence[str]) -> Tuple[str, ...]:
+    """Parse repeatable/comma-separated IOC type names into canonical unique types."""
+    out: List[str] = []
+    seen: Set[str] = set()
+    for raw in specs:
+        for tok in str(raw or "").split(","):
+            key = tok.strip().lower()
+            if not key:
+                continue
+            mapped = IOC_TYPE_ALIASES.get(key)
+            if mapped is None:
+                valid = ", ".join((*CANONICAL_IOC_TYPES, "network", "all"))
+                raise ValueError(f"Unknown IOC type {tok.strip()!r}; choose from: {valid}")
+            for canon in mapped:
+                if canon not in seen:
+                    seen.add(canon)
+                    out.append(canon)
+    return tuple(out)
+
+
+def _is_ip_literal(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value.strip())
+        return True
+    except ValueError:
+        return False
+
+
+def _is_plausible_fqdn(cand: str, *, strict: bool = False, exclude_host: str = "") -> bool:
+    raw = cand.strip().strip(".,;:()[]{}'\"")
+    low = raw.lower()
+    if not low or "." not in low or _is_ip_literal(low):
+        return False
+    if exclude_host and low == exclude_host.strip().lower():
+        return False
+    if low in _IGNORED_HOSTS or low.startswith(_NON_FQDN_PREFIXES):
+        return False
+    parts = low.split(".")
+    if len(parts) < 2 or any(not p for p in parts):
+        return False
+    tld = parts[-1]
+    if tld in _NON_FQDN_EXTS or not tld.isalpha() or len(tld) < 2:
+        return False
+    if strict:
+        raw_tld = raw.split(".")[-1]
+        # Reject camelCase / code-member tokens like .TCPClient, .GetStream, .Shell, .Run
+        if any(c.isupper() for c in raw_tld) and not raw.isupper():
+            return False
+        if any(c.isupper() for c in raw[:-len(raw_tld)]) and not raw.isupper():
+            return False
+    return bool(re.match(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$", low))
+
+
+def extract_urls_from_text(text: str) -> List[str]:
+    """Extract outbound HTTP/FTP/DB/LDAP URLs from event text."""
+    hits: List[str] = []
+    for m in _RE_URL.finditer(text or ""):
+        val = m.group(1).strip().rstrip(".,;:'\"")
+        if val:
+            hits.append(val)
+    return _dedupe_preserve(hits)
+
+
+def extract_typed_network_iocs(text: str, *, exclude_host: str = "") -> Dict[str, List[str]]:
+    """Classify network IOCs in text into `ip`, `fqdn`, `host` (short remote names), and `url`."""
+    ips: List[str] = []
+    fqdns: List[str] = []
+    hosts: List[str] = []
+    urls = extract_urls_from_text(text)
+
+    for h in extract_hosts_from_text(text, exclude_host=exclude_host):
+        clean = h.strip().strip(".,;:()[]{}'\"")
+        if _is_ip_literal(clean):
+            ips.append(clean)
+        elif _is_plausible_fqdn(clean, strict=False, exclude_host=exclude_host):
+            fqdns.append(clean)
+        elif "." not in clean:
+            hosts.append(clean)
+
+    for m in _RE_STANDALONE_FQDN.finditer(text or ""):
+        cand = m.group(1)
+        if _is_plausible_fqdn(cand, strict=True, exclude_host=exclude_host):
+            fqdns.append(cand)
+
+    return {
+        "ip": _dedupe_preserve(ips),
+        "fqdn": _dedupe_preserve(fqdns),
+        "host": _dedupe_preserve(hosts),
+        "url": urls,
+    }
+
+
+def extract_ioc_rows(
+    events: Sequence[TraceEvent],
+    findings: Sequence[Finding],
+    ioc_types: Sequence[str],
+    *,
+    unique: bool = False,
+    findings_only: bool = False,
+    redact_creds: bool = False,
+    include_decoded: bool = True,
+) -> List[Dict[str, object]]:
+    """Extract selective IOCs (fqdn, ip, url, host, cred, artifact) enriched with timestamps & MITRE ATT&CK."""
+    wanted = parse_ioc_types(ioc_types)
+    if not wanted:
+        return []
+    wanted_set = set(wanted)
+
+    by_event: Dict[int, List[Finding]] = defaultdict(list)
+    for f in findings:
+        by_event[f.event.event_id].append(f)
+
+    occurrences: List[Dict[str, object]] = []
+    stats: Dict[Tuple[str, str], Dict[str, object]] = {}
+
+    for ev in events:
+        ev_findings = by_event.get(ev.event_id, [])
+        if findings_only and not ev_findings:
+            continue
+
+        top_f = max(ev_findings, key=lambda x: SEVERITY_RANK.get(x.severity, 1)) if ev_findings else None
+        merged_tags: List[str] = []
+        seen_tags: Set[str] = set()
+        chain_ids: List[str] = []
+        ent_hosts: List[str] = []
+        ent_creds: List[str] = []
+        ent_arts: List[str] = []
+        for ef in sorted(ev_findings, key=lambda x: SEVERITY_RANK.get(x.severity, 1), reverse=True):
+            for t in ef.tags:
+                if t not in seen_tags:
+                    seen_tags.add(t)
+                    merged_tags.append(t)
+            for cid in ef.chain_ids:
+                if cid and cid not in chain_ids:
+                    chain_ids.append(cid)
+            ent_hosts.extend(ef.entities.get("hosts", []))
+            ent_creds.extend(ef.entities.get("creds", []))
+            ent_arts.extend(ef.entities.get("artifacts", []))
+
+        scan_text = ev.searchable_text if include_decoded else ev.text
+        net_iocs = extract_typed_network_iocs(scan_text, exclude_host=ev.host) if (wanted_set & {"fqdn", "ip", "url", "host"}) else {}
+        if net_iocs and ent_hosts:
+            for h in ent_hosts:
+                clean_h = h.strip().strip(".,;:()[]{}'\"")
+                if not _is_valid_remote_host(clean_h, exclude_host=ev.host):
+                    continue
+                if _is_ip_literal(clean_h):
+                    net_iocs["ip"].append(clean_h)
+                elif _is_plausible_fqdn(clean_h, strict=False, exclude_host=ev.host):
+                    net_iocs["fqdn"].append(clean_h)
+                elif "." not in clean_h:
+                    net_iocs["host"].append(clean_h)
+
+        found_pairs: List[Tuple[str, str]] = []
+        seen_pairs: Set[Tuple[str, str]] = set()
+
+        def _add_pair(itype: str, ival: str) -> None:
+            clean = ival.strip()
+            if not clean:
+                return
+            norm_k = (itype, clean.lower())
+            if norm_k not in seen_pairs:
+                seen_pairs.add(norm_k)
+                found_pairs.append((itype, clean))
+
+        for itype in wanted:
+            if itype in ("fqdn", "ip", "url", "host"):
+                for v in _dedupe_preserve(net_iocs.get(itype, [])):
+                    _add_pair(itype, v)
+            elif itype == "cred":
+                creds = _dedupe_preserve(ent_creds + extract_creds_from_text(scan_text, redact=redact_creds))
+                for v in creds:
+                    _add_pair("cred", v)
+            elif itype == "artifact":
+                arts = _dedupe_preserve(ent_arts + extract_artifacts_from_text(scan_text))
+                for v in arts:
+                    _add_pair("artifact", v)
+
+        if not found_pairs:
+            continue
+
+        cat = top_f.category if top_f else ""
+        sev = top_f.severity if top_f else "info"
+        sev_rank = SEVERITY_RANK.get(sev, 0)
+        rid = top_f.rule_id if top_f else ""
+        rname = top_f.rule_name if top_f else ""
+        att_tactics = mitre_attack.format_attack_tactics(merged_tags, category=cat) if merged_tags else ""
+        att_labeled = mitre_attack.format_attack_labeled(merged_tags, category=cat) if merged_tags else ""
+        att_urls = mitre_attack.format_attack_urls(merged_tags) if merged_tags else ""
+        chains_str = "; ".join(chain_ids)
+
+        for itype, ival in found_pairs:
+            s_key = (itype, ival.lower())
+            st = stats.get(s_key)
+            if st is None:
+                st = {
+                    "ioc_type": itype,
+                    "ioc_value": ival,
+                    "first_seen": ev.ts,
+                    "last_seen": ev.ts,
+                    "hit_count": 0,
+                    "max_severity": sev,
+                    "max_rank": sev_rank,
+                    "source_hosts": [],
+                    "rules": [],
+                    "tags": [],
+                    "primary_cat": cat,
+                    "chain_ids": [],
+                    "sample_event": ev.text,
+                    "sample_decoded": ev.decoded_text if include_decoded else "",
+                    "sample_file": ev.file,
+                    "sample_line_no": ev.line_no,
+                }
+                stats[s_key] = st
+            st["hit_count"] = int(st["hit_count"]) + 1
+            if ev.ts:
+                if not st["first_seen"] or ev.ts < str(st["first_seen"]):
+                    st["first_seen"] = ev.ts
+                if not st["last_seen"] or ev.ts > str(st["last_seen"]):
+                    st["last_seen"] = ev.ts
+            if sev_rank > int(st["max_rank"]):
+                st["max_rank"] = sev_rank
+                st["max_severity"] = sev
+                if cat:
+                    st["primary_cat"] = cat
+            if ev.host and ev.host not in st["source_hosts"]:  # type: ignore[operator]
+                st["source_hosts"].append(ev.host)  # type: ignore[union-attr]
+            if rid and rid not in st["rules"]:  # type: ignore[operator]
+                st["rules"].append(rid)  # type: ignore[union-attr]
+            for t in merged_tags:
+                if t not in st["tags"]:  # type: ignore[operator]
+                    st["tags"].append(t)  # type: ignore[union-attr]
+            for cid in chain_ids:
+                if cid not in st["chain_ids"]:  # type: ignore[operator]
+                    st["chain_ids"].append(cid)  # type: ignore[union-attr]
+
+            occurrences.append(
+                {
+                    "ts": ev.ts,
+                    "ioc_type": itype,
+                    "ioc_value": ival,
+                    "_key": s_key,
+                    "source_host": ev.host,
+                    "source": ev.source,
+                    "severity": sev,
+                    "rule_id": rid,
+                    "rule_name": rname,
+                    "mitre_tactics": att_tactics,
+                    "mitre_techniques": att_labeled,
+                    "mitre_urls": att_urls,
+                    "chain_ids": chains_str,
+                    "event_text": ev.text,
+                    "decoded_text": ev.decoded_text if include_decoded else "",
+                    "file": ev.file,
+                    "line_no": ev.line_no,
+                }
+            )
+
+    if unique:
+        out_u: List[Dict[str, object]] = []
+        for st in stats.values():
+            tags_u = list(st["tags"])  # type: ignore[arg-type]
+            cat_u = str(st["primary_cat"])
+            out_u.append(
+                {
+                    "ioc_type": str(st["ioc_type"]),
+                    "ioc_value": str(st["ioc_value"]),
+                    "first_seen": str(st["first_seen"] or ""),
+                    "last_seen": str(st["last_seen"] or ""),
+                    "hit_count": int(st["hit_count"]),
+                    "max_severity": str(st["max_severity"]),
+                    "source_hosts": "; ".join(st["source_hosts"]),  # type: ignore[arg-type]
+                    "rules": "; ".join(st["rules"]),  # type: ignore[arg-type]
+                    "mitre_tactics": mitre_attack.format_attack_tactics(tags_u, category=cat_u) if tags_u else "",
+                    "mitre_techniques": mitre_attack.format_attack_labeled(tags_u, category=cat_u) if tags_u else "",
+                    "mitre_urls": mitre_attack.format_attack_urls(tags_u) if tags_u else "",
+                    "chain_ids": "; ".join(st["chain_ids"]),  # type: ignore[arg-type]
+                    "sample_event": str(st["sample_event"]),
+                    "sample_decoded": str(st["sample_decoded"]),
+                    "sample_file": str(st["sample_file"]),
+                    "sample_line_no": st["sample_line_no"],
+                }
+            )
+        out_u.sort(key=lambda r: (str(r["first_seen"]) or "9999", str(r["ioc_type"]), str(r["ioc_value"]).lower()))
+        return out_u
+
+    for row in occurrences:
+        st = stats[row.pop("_key")]  # type: ignore[index]
+        row["first_seen"] = str(st["first_seen"] or "")
+        row["last_seen"] = str(st["last_seen"] or "")
+        row["hit_count"] = int(st["hit_count"])
+    return occurrences
 
 
 def _redact_cred_indicator(raw: str) -> str:
@@ -1224,6 +1570,7 @@ def run_trace_with_events(
     event_cols: Sequence[str] = (),
     host_col: Optional[str] = None,
     source_col: Optional[str] = None,
+    only_hosts: Sequence[str] = (),
     title: str = "Motlhala Trace Report",
     progress: Optional[ProgressReporter] = None,
 ) -> Tuple[TraceReport, List[TraceEvent]]:
@@ -1253,6 +1600,9 @@ def run_trace_with_events(
     all_targets = list(trace_targets)
     if not all_targets and keywords:
         all_targets.extend(keywords)
+    host_allow = {h.strip().lower() for raw in only_hosts for h in str(raw).split(",") if h.strip()}
+    if host_allow:
+        events = [ev for ev in events if ev.host.strip().lower() in host_allow]
     report = _run_analysis_on_events(
         events,
         input_specs=input_specs,
@@ -1374,6 +1724,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--include", action="append", default=[], metavar="GLOB", help="Only scan files matching GLOB.")
     parser.add_argument("--exclude", action="append", default=[], metavar="GLOB", help="Skip files matching GLOB.")
     parser.add_argument("--host", "--hostname", dest="hostname", default="", metavar="HOST", help="Default hostname tag.")
+    parser.add_argument(
+        "--only-host",
+        "--filter-host",
+        dest="only_hosts",
+        action="append",
+        default=[],
+        metavar="HOST[,HOST2...]",
+        help="Focus analysis, reports, and --extract CSVs on specific host(s) (repeatable or comma-separated).",
+    )
     parser.add_argument("--input-tz", default="local", metavar="TZ", help="Assumed timezone for naive timestamps.")
     parser.add_argument("--output-tz", default=None, metavar="TZ", help="Convert output timestamps to TZ.")
     parser.add_argument("--utc", action="store_true", help="Format output timestamps in UTC.")
@@ -1477,6 +1836,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--b64-depth", type=int, default=payloads.DEFAULT_MAX_B64_DEPTH, metavar="N", help="Maximum recursive Base64 decode depth.")
 
     parser.add_argument("-o", "--csv", dest="csv_out", default=None, metavar="PATH", help="Output CSV path (default: ./motlhala_trace.csv if no output flag given).")
+    parser.add_argument(
+        "--extract",
+        action="append",
+        default=[],
+        metavar="TYPES",
+        help="Extract specific IOC types to a dedicated CSV (comma-separated or repeatable: fqdn, ip, url, host, cred, artifact, network, all).",
+    )
+    parser.add_argument(
+        "--extract-out",
+        default=None,
+        metavar="PATH",
+        help="Output CSV path for --extract (default: motlhala_iocs.csv).",
+    )
+    parser.add_argument(
+        "--extract-unique",
+        action="store_true",
+        help="Collapse --extract CSV to one deduplicated row per unique IOC with first_seen/last_seen/hit_count.",
+    )
+    parser.add_argument(
+        "--extract-findings-only",
+        action="store_true",
+        help="Only extract IOCs from events that matched a detection rule.",
+    )
     parser.add_argument("--typst", dest="typst_out", default=None, metavar="PATH", help="Write pure-native Typst (.typ) event-chain diagram.")
     parser.add_argument("--typst-style", dest="typst_style", default=None, metavar="PATH", help="Custom Typst style override file imported by the generated diagram.")
     parser.add_argument("--compile", dest="compile_fmt", nargs="?", const="pdf", default=None, metavar="FMT", help="Compile the generated Typst diagram (pdf, svg, png) if `typst` is installed.")
@@ -1675,6 +2057,7 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
     cats: Optional[Set[str]] = None
     if args.category:
         cats = {item.strip().lower() for raw_c in args.category for item in raw_c.split(",") if item.strip()}
+    only_hosts = _parse_col_list(args.only_hosts)
     event_cols = _parse_col_list(args.event_cols)
     prog = ProgressReporter(enabled=not args.quiet, plain=args.no_progress)
 
@@ -1779,9 +2162,9 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                 )
                 did_action = True
 
-            if args.graph_summary or (not did_action and not args.pivot and not args.path_from and not args.tui and not any((args.csv_out, args.typst_out, args.md_out, args.json_out))):
+            if args.graph_summary or (not did_action and not args.pivot and not args.path_from and not args.tui and not args.extract and not any((args.csv_out, args.typst_out, args.md_out, args.json_out))):
                 prog.clear()
-                s = db.get_graph_summary()
+                s = db.get_graph_summary(hosts=only_hosts)
                 print(f"Case Graph: {s['db_path']}")
                 print(f"  Events: {s['events']} | Findings: {s['findings']} | Traces: {s['traces']}")
                 print(f"  Nodes:  {s['nodes']} (manual: {s['manual_nodes']}) | Edges: {s['edges']} (manual: {s['manual_edges']})")
@@ -1824,7 +2207,7 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                 did_action = True
 
             if any((args.csv_out, args.typst_out, args.md_out, args.json_out, args.compile_fmt)):
-                rep_exp = db.export_report(title=args.title)
+                rep_exp = db.export_report(title=args.title, hosts=only_hosts)
                 written = _write_trace_outputs(
                     rep_exp,
                     csv_out=args.csv_out,
@@ -1838,6 +2221,27 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                 )
                 if written and args.quiet:
                     pass
+                did_action = True
+
+            if args.extract:
+                ioc_types = parse_ioc_types(args.extract)
+                ioc_out = args.extract_out or "motlhala_iocs.csv"
+                res_ioc = db.export_iocs_csv(
+                    ioc_types,
+                    ioc_out,
+                    unique=args.extract_unique,
+                    findings_only=args.extract_findings_only,
+                    host="",
+                    hosts=only_hosts,
+                    redact_creds=args.redact_creds,
+                    include_decoded=not args.no_decode_b64,
+                )
+                prog.clear()
+                if not args.quiet:
+                    print(
+                        f"Extracted {res_ioc['count']:,} IOC row(s) [{','.join(res_ioc['ioc_types'])}] -> {res_ioc['path']}",
+                        file=sys.stderr,
+                    )
                 did_action = True
     except (ValueError, OSError) as exc:
         prog.clear()
@@ -1946,9 +2350,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if item.strip():
                     cats.add(item.strip().lower())
 
+    try:
+        extract_types = parse_ioc_types(args.extract) if args.extract else ()
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    only_hosts = _parse_col_list(args.only_hosts)
     event_cols = _parse_col_list(args.event_cols)
     csv_out = args.csv_out
-    if not any((csv_out, args.typst_out, args.md_out, args.json_out)):
+    if not any((csv_out, args.typst_out, args.md_out, args.json_out)) and not extract_types:
         csv_out = "motlhala_trace.csv"
 
     prog = ProgressReporter(enabled=not args.quiet, plain=args.no_progress)
@@ -1960,7 +2371,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 interactive=not args.no_clean_prompt,
                 progress=prog,
             )
-            report = run_trace(
+            report, events = run_trace_with_events(
                 inputs,
                 registry=reg,
                 keywords=(),  # already registered above
@@ -1986,6 +2397,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 event_cols=event_cols,
                 host_col=args.host_col,
                 source_col=args.source_col,
+                only_hosts=only_hosts,
                 title=args.title,
                 progress=prog,
             )
@@ -2001,6 +2413,24 @@ def main(argv: Optional[List[str]] = None) -> int:
                 title=args.title,
                 progress=prog,
             )
+            if extract_types:
+                ioc_out = args.extract_out or "motlhala_iocs.csv"
+                ioc_rows = extract_ioc_rows(
+                    events,
+                    report.findings,
+                    extract_types,
+                    unique=args.extract_unique,
+                    findings_only=args.extract_findings_only,
+                    redact_creds=args.redact_creds,
+                    include_decoded=not args.no_decode_b64,
+                )
+                cnt_ioc = trace_report.write_iocs_csv(
+                    ioc_rows,
+                    ioc_out,
+                    unique=args.extract_unique,
+                    include_decoded=not args.no_decode_b64,
+                )
+                written.append(f"IOCs({cnt_ioc})={os.path.abspath(ioc_out)}")
             prog.clear()
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)

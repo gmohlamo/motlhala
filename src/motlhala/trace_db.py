@@ -110,6 +110,28 @@ def _higher_severity(a: str, b: str) -> str:
     return a.lower() if ra >= rb else b.lower()
 
 
+def _normalize_hosts(host: str = "", hosts: Sequence[str] = ()) -> List[str]:
+    """Normalize a single/comma-separated host string and/or host list to unique lowercase names."""
+    seen: Set[str] = set()
+    out: List[str] = []
+    sources: List[str] = []
+    if host:
+        sources.append(host)
+    if isinstance(hosts, str):
+        sources.append(hosts)
+    else:
+        for h in hosts or ():
+            if h is not None:
+                sources.append(str(h))
+    for raw in sources:
+        for tok in raw.split(","):
+            clean = tok.strip().lower()
+            if clean and clean not in seen:
+                seen.add(clean)
+                out.append(clean)
+    return out
+
+
 def _parse_tags_json(raw: object) -> List[str]:
     try:
         parsed = json.loads(str(raw or "[]"))
@@ -1060,7 +1082,42 @@ class TraceGraphDB:
     # BloodHound-Style Queries
     # ------------------------------------------------------------------
 
-    def get_graph_summary(self) -> Dict[str, object]:
+    def list_hosts(self) -> List[Dict[str, object]]:
+        """Return all observed hostnames in the DB with event/finding/severity counts."""
+        rows = self.conn.execute(
+            """
+            SELECT e.host AS host,
+                   COUNT(DISTINCT e.id) AS events,
+                   COUNT(f.id) AS findings,
+                   SUM(CASE WHEN LOWER(f.severity) = 'critical' THEN 1 ELSE 0 END) AS critical,
+                   SUM(CASE WHEN LOWER(f.severity) = 'high' THEN 1 ELSE 0 END) AS high,
+                   MIN(CASE WHEN e.ts != '' THEN e.ts ELSE NULL END) AS first_seen,
+                   MAX(CASE WHEN e.ts != '' THEN e.ts ELSE NULL END) AS last_seen
+            FROM events e
+            LEFT JOIN findings f ON f.event_id = e.id
+            WHERE e.host != ''
+            GROUP BY e.host
+            ORDER BY findings DESC, events DESC, LOWER(e.host) ASC
+            """
+        ).fetchall()
+        return [
+            {
+                "host": str(r["host"]),
+                "events": int(r["events"] or 0),
+                "findings": int(r["findings"] or 0),
+                "critical": int(r["critical"] or 0),
+                "high": int(r["high"] or 0),
+                "first_seen": str(r["first_seen"] or ""),
+                "last_seen": str(r["last_seen"] or ""),
+            }
+            for r in rows
+        ]
+
+    def get_graph_summary(self, *, hosts: Sequence[str] = ()) -> Dict[str, object]:
+        host_filter = _normalize_hosts(hosts=hosts)
+        total_hosts = int(
+            self.conn.execute("SELECT COUNT(DISTINCT host) FROM events WHERE host != ''").fetchone()[0]
+        )
         counts_by_type = {
             str(r["node_type"]): int(r["cnt"])
             for r in self.conn.execute(
@@ -1068,18 +1125,49 @@ class TraceGraphDB:
             ).fetchall()
         }
         sev_counts: Dict[str, int] = {"critical": 0, "high": 0, "medium": 0, "low": 0}
-        for r in self.conn.execute(
-            "SELECT LOWER(severity) AS sev, COUNT(*) AS cnt FROM findings GROUP BY LOWER(severity)"
-        ).fetchall():
-            k = str(r["sev"])
-            if k in sev_counts:
-                sev_counts[k] = int(r["cnt"])
-        hosts_count = int(
-            self.conn.execute("SELECT COUNT(DISTINCT host) FROM events WHERE host != ''").fetchone()[0]
-        )
-        t_row = self.conn.execute(
-            "SELECT MIN(ts_epoch) AS min_ep, MAX(ts_epoch) AS max_ep FROM events WHERE ts_epoch IS NOT NULL"
-        ).fetchone()
+        if host_filter:
+            hph = ",".join("?" for _ in host_filter)
+            for r in self.conn.execute(
+                f"""
+                SELECT LOWER(f.severity) AS sev, COUNT(*) AS cnt
+                FROM findings f
+                JOIN events e ON e.id = f.event_id
+                WHERE LOWER(e.host) IN ({hph})
+                GROUP BY LOWER(f.severity)
+                """,
+                host_filter,
+            ).fetchall():
+                k = str(r["sev"])
+                if k in sev_counts:
+                    sev_counts[k] = int(r["cnt"])
+            ev_count = int(
+                self.conn.execute(f"SELECT COUNT(*) FROM events WHERE LOWER(host) IN ({hph})", host_filter).fetchone()[0]
+            )
+            f_count = sum(sev_counts.values())
+            hosts_count = int(
+                self.conn.execute(f"SELECT COUNT(DISTINCT host) FROM events WHERE host != '' AND LOWER(host) IN ({hph})", host_filter).fetchone()[0]
+            )
+            t_row = self.conn.execute(
+                f"SELECT MIN(ts_epoch) AS min_ep, MAX(ts_epoch) AS max_ep FROM events WHERE ts_epoch IS NOT NULL AND LOWER(host) IN ({hph})",
+                host_filter,
+            ).fetchone()
+            ev_where = f"AND LOWER(host) IN ({hph})"
+            ev_params: List[object] = list(host_filter)
+        else:
+            for r in self.conn.execute(
+                "SELECT LOWER(severity) AS sev, COUNT(*) AS cnt FROM findings GROUP BY LOWER(severity)"
+            ).fetchall():
+                k = str(r["sev"])
+                if k in sev_counts:
+                    sev_counts[k] = int(r["cnt"])
+            ev_count = int(self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+            f_count = int(self.conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0])
+            hosts_count = total_hosts
+            t_row = self.conn.execute(
+                "SELECT MIN(ts_epoch) AS min_ep, MAX(ts_epoch) AS max_ep FROM events WHERE ts_epoch IS NOT NULL"
+            ).fetchone()
+            ev_where = ""
+            ev_params = []
         sparkline: List[int] = [0] * 24
         time_start = ""
         time_end = ""
@@ -1087,35 +1175,39 @@ class TraceGraphDB:
             min_ep = float(t_row["min_ep"])
             max_ep = float(t_row["max_ep"])
             s_row = self.conn.execute(
-                "SELECT ts FROM events WHERE ts_epoch IS NOT NULL ORDER BY ts_epoch ASC, id ASC LIMIT 1"
+                f"SELECT ts FROM events WHERE ts_epoch IS NOT NULL {ev_where} ORDER BY ts_epoch ASC, id ASC LIMIT 1",
+                ev_params,
             ).fetchone()
             e_row = self.conn.execute(
-                "SELECT ts FROM events WHERE ts_epoch IS NOT NULL ORDER BY ts_epoch DESC, id DESC LIMIT 1"
+                f"SELECT ts FROM events WHERE ts_epoch IS NOT NULL {ev_where} ORDER BY ts_epoch DESC, id DESC LIMIT 1",
+                ev_params,
             ).fetchone()
             time_start = str(s_row["ts"]) if s_row else ""
             time_end = str(e_row["ts"]) if e_row else ""
             span = max_ep - min_ep
             if span <= 0:
                 cnt_dated = int(
-                    self.conn.execute("SELECT COUNT(*) FROM events WHERE ts_epoch IS NOT NULL").fetchone()[0]
+                    self.conn.execute(
+                        f"SELECT COUNT(*) FROM events WHERE ts_epoch IS NOT NULL {ev_where}", ev_params
+                    ).fetchone()[0]
                 )
                 sparkline[12] = cnt_dated
             else:
                 for r in self.conn.execute(
-                    """
+                    f"""
                     SELECT MIN(23, CAST(((ts_epoch - ?) / ?) * 24 AS INT)) AS bin, COUNT(*) AS cnt
                     FROM events
-                    WHERE ts_epoch IS NOT NULL
+                    WHERE ts_epoch IS NOT NULL {ev_where}
                     GROUP BY bin
                     """,
-                    (min_ep, span),
+                    [min_ep, span, *ev_params],
                 ).fetchall():
                     b_idx = max(0, min(23, int(r["bin"])))
                     sparkline[b_idx] = int(r["cnt"])
         return {
             "db_path": self.db_path,
-            "events": int(self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]),
-            "findings": int(self.conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0]),
+            "events": ev_count,
+            "findings": f_count,
             "nodes": int(self.conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]),
             "edges": int(self.conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0]),
             "traces": int(self.conn.execute("SELECT COUNT(*) FROM traces").fetchone()[0]),
@@ -1123,6 +1215,7 @@ class TraceGraphDB:
             "manual_edges": int(self.conn.execute("SELECT COUNT(*) FROM edges WHERE manual = 1").fetchone()[0]),
             "node_types": counts_by_type,
             "hosts_count": hosts_count,
+            "total_hosts": total_hosts,
             "sev_counts": sev_counts,
             "sparkline": sparkline,
             "time_start": time_start,
@@ -1134,6 +1227,7 @@ class TraceGraphDB:
         *,
         query: str = "",
         host: str = "",
+        hosts: Sequence[str] = (),
         mitre_filter: str = "",
         findings_only: bool = False,
         limit: int = 500,
@@ -1141,7 +1235,7 @@ class TraceGraphDB:
     ) -> Dict[str, object]:
         """List chronological events with finding severity/rule enrichment for the TUI."""
         q_clean = (query or "").strip().lower()
-        h_clean = (host or "").strip().lower()
+        host_filter = _normalize_hosts(host=host, hosts=hosts)
         mf_clean = (mitre_filter or "").strip()
         lim = max(1, min(5000, int(limit)))
         off = max(0, int(offset))
@@ -1150,9 +1244,10 @@ class TraceGraphDB:
         params: List[object] = []
         if findings_only:
             clauses.append("EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id)")
-        if h_clean:
-            clauses.append("LOWER(e.host) = ?")
-            params.append(h_clean)
+        if host_filter:
+            hph = ",".join("?" for _ in host_filter)
+            clauses.append(f"LOWER(e.host) IN ({hph})")
+            params.extend(host_filter)
         if mf_clean:
             if mitre_attack.is_attack_id(mf_clean):
                 clauses.append(
@@ -1334,16 +1429,30 @@ class TraceGraphDB:
             )
         return {"events": out, "total": total}
 
-    def get_mitre_breakdown(self) -> Dict[str, object]:
+    def get_mitre_breakdown(self, *, hosts: Sequence[str] = ()) -> Dict[str, object]:
         """Aggregate findings into kill-chain-ordered MITRE ATT&CK tactic & technique stats."""
-        rows = self.conn.execute(
-            """
-            SELECT f.event_id, f.category, LOWER(f.severity) AS severity, f.tags_json,
-                   COALESCE(e.host, '') AS host
-            FROM findings f
-            LEFT JOIN events e ON e.id = f.event_id
-            """
-        ).fetchall()
+        host_filter = _normalize_hosts(hosts=hosts)
+        if host_filter:
+            hph = ",".join("?" for _ in host_filter)
+            rows = self.conn.execute(
+                f"""
+                SELECT f.event_id, f.category, LOWER(f.severity) AS severity, f.tags_json,
+                       COALESCE(e.host, '') AS host
+                FROM findings f
+                JOIN events e ON e.id = f.event_id
+                WHERE LOWER(e.host) IN ({hph})
+                """,
+                host_filter,
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT f.event_id, f.category, LOWER(f.severity) AS severity, f.tags_json,
+                       COALESCE(e.host, '') AS host
+                FROM findings f
+                LEFT JOIN events e ON e.id = f.event_id
+                """
+            ).fetchall()
 
         tech_acc: Dict[str, Dict[str, object]] = {}
         tactic_acc: Dict[str, Dict[str, object]] = {}
@@ -1712,6 +1821,7 @@ class TraceGraphDB:
         event_ids: Sequence[int] = (),
         node_id: Optional[int] = None,
         include_decoded: bool = True,
+        hosts: Sequence[str] = (),
         title: str = "",
     ) -> Dict[str, object]:
         """Export a lead-up trace, pinned events, node traces, or full case into a clean copy-friendly report."""
@@ -1726,7 +1836,7 @@ class TraceGraphDB:
         abs_out = os.path.abspath(out_path)
 
         if norm_scope == "case":
-            rep = self.export_report(title=title or "Motlhala Case Graph")
+            rep = self.export_report(title=title or "Motlhala Case Graph", hosts=hosts)
             if ext == "csv":
                 cnt = trace_report.write_trace_csv(rep, abs_out)
             elif ext == "typ":
@@ -1944,15 +2054,177 @@ class TraceGraphDB:
             )
         return {"path": abs_out, "format": norm_fmt, "scope": norm_scope, "count": len(steps)}
 
+    def export_iocs_csv(
+        self,
+        ioc_types: Sequence[str],
+        out_path: str = "",
+        *,
+        unique: bool = False,
+        findings_only: bool = False,
+        mitre_filter: str = "",
+        query: str = "",
+        host: str = "",
+        hosts: Sequence[str] = (),
+        redact_creds: bool = False,
+        include_decoded: bool = True,
+    ) -> Dict[str, object]:
+        """Extract specific IOC types (fqdn, ip, url, host, cred, artifact) into a CSV."""
+        from . import trace_hunt
+
+        parsed_types = trace_hunt.parse_ioc_types(ioc_types)
+        if not parsed_types:
+            raise ValueError("Specify at least one IOC type (e.g. fqdn,ip)")
+
+        q_clean = (query or "").strip().lower()
+        host_filter = _normalize_hosts(host=host, hosts=hosts)
+        mf_clean = (mitre_filter or "").strip()
+
+        clauses: List[str] = []
+        params: List[object] = []
+        if findings_only:
+            clauses.append("EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id)")
+        if host_filter:
+            hph = ",".join("?" for _ in host_filter)
+            clauses.append(f"LOWER(e.host) IN ({hph})")
+            params.extend(host_filter)
+        if mf_clean:
+            if mitre_attack.is_attack_id(mf_clean):
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id AND LOWER(f.tags_json) LIKE ?)"
+                )
+                params.append(f'%"{mf_clean.lower()}"%')
+            else:
+                tech_ids = mitre_attack.technique_ids_for_tactic(mf_clean)
+                cats = mitre_attack.categories_for_tactic(mf_clean)
+                sub_parts: List[str] = []
+                sub_params: List[object] = []
+                for tid in tech_ids:
+                    sub_parts.append("LOWER(f.tags_json) LIKE ?")
+                    sub_params.append(f'%"{tid.lower()}"%')
+                if cats:
+                    cph = ",".join("?" for _ in cats)
+                    sub_parts.append(f"LOWER(f.category) IN ({cph})")
+                    sub_params.extend(c.lower() for c in cats)
+                if sub_parts:
+                    clauses.append(
+                        f"EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id AND ({' OR '.join(sub_parts)}))"
+                    )
+                    params.extend(sub_params)
+                else:
+                    clauses.append(
+                        "EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id AND LOWER(f.tags_json) LIKE ?)"
+                    )
+                    params.append(f"%{mf_clean.lower()}%")
+        if q_clean:
+            like = f"%{q_clean}%"
+            clauses.append(
+                "(LOWER(e.text) LIKE ? OR LOWER(e.decoded_text) LIKE ? OR LOWER(e.host) LIKE ? OR LOWER(e.source) LIKE ? "
+                "OR LOWER(e.notes) LIKE ? OR EXISTS ("
+                "SELECT 1 FROM findings f WHERE f.event_id = e.id AND (LOWER(f.rule_name) LIKE ? OR LOWER(f.tags_json) LIKE ?)))"
+            )
+            params.extend([like, like, like, like, like, like, like])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        ev_rows = self.conn.execute(
+            f"""
+            SELECT e.id, e.ts, e.ts_epoch, e.host, e.source, e.file, e.line_no,
+                   e.text, e.decoded_text, e.notes
+            FROM events e
+            {where_sql}
+            ORDER BY (e.ts_epoch IS NULL) ASC, e.ts_epoch ASC, e.id ASC
+            """,
+            params,
+        ).fetchall()
+
+        events: List[TraceEvent] = []
+        ev_map: Dict[int, TraceEvent] = {}
+        for r in ev_rows:
+            ev = TraceEvent(
+                event_id=int(r["id"]),
+                ts=str(r["ts"] or ""),
+                ts_epoch=float(r["ts_epoch"]) if r["ts_epoch"] is not None else None,
+                host=str(r["host"] or ""),
+                source=str(r["source"] or ""),
+                file=str(r["file"] or ""),
+                line_no=int(r["line_no"] or 0),
+                text=str(r["text"] or ""),
+                decoded_text=str(r["decoded_text"] or ""),
+                notes=str(r["notes"] or ""),
+            )
+            events.append(ev)
+            ev_map[ev.event_id] = ev
+
+        findings: List[Finding] = []
+        if ev_map:
+            ev_ids = list(ev_map.keys())
+            for start in range(0, len(ev_ids), 900):
+                chunk = ev_ids[start : start + 900]
+                ph = ",".join("?" for _ in chunk)
+                for fr in self.conn.execute(
+                    f"""
+                    SELECT finding_code, event_id, rule_id, rule_name, category, severity,
+                           matched_text, tags_json, entities_json, chain_ids_json, chain_roles_json
+                    FROM findings
+                    WHERE event_id IN ({ph})
+                    """,
+                    chunk,
+                ).fetchall():
+                    ev_obj = ev_map.get(int(fr["event_id"]))
+                    if ev_obj is None:
+                        continue
+                    findings.append(
+                        Finding(
+                            finding_id=str(fr["finding_code"]),
+                            event=ev_obj,
+                            rule_id=str(fr["rule_id"]),
+                            rule_name=str(fr["rule_name"]),
+                            category=str(fr["category"]),
+                            severity=str(fr["severity"]),
+                            matched_text=str(fr["matched_text"]),
+                            tags=tuple(_parse_tags_json(fr["tags_json"])),
+                            entities=json.loads(str(fr["entities_json"] or "{}")),
+                            chain_ids=json.loads(str(fr["chain_ids_json"] or "[]")),
+                            chain_roles=json.loads(str(fr["chain_roles_json"] or "[]")),
+                        )
+                    )
+
+        rows = trace_hunt.extract_ioc_rows(
+            events,
+            findings,
+            parsed_types,
+            unique=unique,
+            findings_only=findings_only,
+            redact_creds=redact_creds,
+            include_decoded=include_decoded,
+        )
+        abs_out = os.path.abspath(out_path or "motlhala_iocs.csv")
+        trace_report.write_iocs_csv(rows, abs_out, unique=unique, include_decoded=include_decoded)
+        return {
+            "path": abs_out,
+            "count": len(rows),
+            "ioc_types": list(parsed_types),
+            "unique": bool(unique),
+        }
+
     def list_nodes(
         self,
         *,
         node_type: str = "",
         query: str = "",
+        hosts: Sequence[str] = (),
         limit: Optional[int] = None,
     ) -> List[Dict[str, object]]:
         clauses: List[str] = []
         params: List[object] = []
+        host_filter = _normalize_hosts(hosts=hosts)
+        if host_filter:
+            hph = ",".join("?" for _ in host_filter)
+            clauses.append(
+                f"((LOWER(n.node_type) = 'host' AND LOWER(n.label) IN ({hph})) "
+                f"OR EXISTS (SELECT 1 FROM node_events ne JOIN events e ON e.id = ne.event_id "
+                f"WHERE ne.node_id = n.id AND LOWER(e.host) IN ({hph})))"
+            )
+            params.extend([*host_filter, *host_filter])
         if node_type and node_type.lower() != "all":
             nt = node_type.strip().lower()
             if nt == "other":
@@ -2420,9 +2692,22 @@ class TraceGraphDB:
             for eids in raw_paths
         ]
 
-    def export_report(self, *, title: str = "Motlhala Case Graph") -> TraceReport:
+    def export_report(
+        self,
+        *,
+        title: str = "Motlhala Case Graph",
+        hosts: Sequence[str] = (),
+    ) -> TraceReport:
         """Reconstruct a TraceReport from stored DB tables for CSV/Typst/Markdown/JSON export."""
-        ev_rows = self.conn.execute("SELECT * FROM events").fetchall()
+        host_filter = _normalize_hosts(hosts=hosts)
+        host_set = set(host_filter)
+        if host_filter:
+            hph = ",".join("?" for _ in host_filter)
+            ev_rows = self.conn.execute(
+                f"SELECT * FROM events WHERE LOWER(host) IN ({hph})", host_filter
+            ).fetchall()
+        else:
+            ev_rows = self.conn.execute("SELECT * FROM events").fetchall()
         ev_map: Dict[int, TraceEvent] = {
             int(r["id"]): TraceEvent(
                 event_id=int(r["id"]),
@@ -2482,6 +2767,13 @@ class TraceGraphDB:
                 "SELECT * FROM trace_steps WHERE trace_db_id = ? ORDER BY step_index ASC",
                 (int(tr["id"]),),
             ).fetchall()
+            if host_set:
+                tr_host_match = str(tr["host"] or "").strip().lower() in host_set
+                step_match = any(
+                    st["event_id"] is not None and int(st["event_id"]) in ev_map for st in steps
+                )
+                if not tr_host_match and not step_match:
+                    continue
             cnodes: List[ChainNode] = []
             for st in steps:
                 ev_id = st["event_id"]
@@ -2579,13 +2871,16 @@ def serve_rpc(db_path: str) -> int:
 
                 if method == "ping":
                     result: object = {"ok": True}
+                elif method == "list_hosts":
+                    result = db.list_hosts()
                 elif method == "summary":
-                    result = db.get_graph_summary()
+                    result = db.get_graph_summary(hosts=params.get("hosts") or ())
                 elif method == "list_nodes":
                     lim_raw = params.get("limit")
                     result = db.list_nodes(
                         node_type=str(params.get("node_type") or ""),
                         query=str(params.get("query") or ""),
+                        hosts=params.get("hosts") or (),
                         limit=int(lim_raw) if lim_raw else None,
                     )
                 elif method == "node_detail":
@@ -2661,13 +2956,14 @@ def serve_rpc(db_path: str) -> int:
                     result = db.list_events(
                         query=str(params.get("query") or ""),
                         host=str(params.get("host") or ""),
+                        hosts=params.get("hosts") or (),
                         mitre_filter=str(params.get("mitre_filter") or ""),
                         findings_only=bool(params.get("findings_only", False)),
                         limit=int(params.get("limit", 500)),
                         offset=int(params.get("offset", 0)),
                     )
                 elif method == "mitre_breakdown":
-                    result = db.get_mitre_breakdown()
+                    result = db.get_mitre_breakdown(hosts=params.get("hosts") or ())
                 elif method == "event_leadup":
                     result = db.get_event_leadup(
                         int(params["event_id"]),
@@ -2687,12 +2983,34 @@ def serve_rpc(db_path: str) -> int:
                         event_ids=eids_list,
                         node_id=int(node_id_raw) if node_id_raw is not None else None,
                         include_decoded=bool(params.get("include_decoded", True)),
+                        hosts=params.get("hosts") or (),
                         title=str(params.get("title") or ""),
+                    )
+                elif method == "export_iocs":
+                    raw_types = params.get("ioc_types") or []
+                    if isinstance(raw_types, str):
+                        type_list = [raw_types]
+                    else:
+                        type_list = [str(x) for x in raw_types if x is not None]
+                    result = db.export_iocs_csv(
+                        type_list,
+                        str(params.get("path") or ""),
+                        unique=bool(params.get("unique", False)),
+                        findings_only=bool(params.get("findings_only", False)),
+                        mitre_filter=str(params.get("mitre_filter") or ""),
+                        query=str(params.get("query") or ""),
+                        host=str(params.get("host") or ""),
+                        hosts=params.get("hosts") or (),
+                        redact_creds=bool(params.get("redact_creds", False)),
+                        include_decoded=bool(params.get("include_decoded", True)),
                     )
                 elif method == "export_outputs":
                     fmt = str(params.get("format") or "csv").lower()
                     out_p = str(params.get("path") or f"motlhala_case.{fmt}")
-                    rep = db.export_report(title=str(params.get("title") or "Motlhala Case Graph"))
+                    rep = db.export_report(
+                        title=str(params.get("title") or "Motlhala Case Graph"),
+                        hosts=params.get("hosts") or (),
+                    )
                     if fmt == "csv":
                         trace_report.write_trace_csv(rep, out_p)
                     elif fmt == "typst":

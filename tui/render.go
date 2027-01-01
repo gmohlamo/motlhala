@@ -77,6 +77,8 @@ const (
 	ModalNote
 	ModalExport
 	ModalExtract
+	ModalIOCExtract
+	ModalHostPicker
 	ModalConfirmDelete
 	ModalHelp
 )
@@ -133,6 +135,13 @@ type AppState struct {
 	TacticScroll      int
 	SelectedTechIdx   int
 	TechScroll        int
+
+	// Multi-host focus filter state (empty = all hosts)
+	AvailableHosts   []HostStat
+	FocusHosts       []string
+	HostPickerIdx    int
+	HostPickerScroll int
+	HostPickerDraft  map[string]bool
 
 	// Graph explorer view state
 	Nodes           []Node
@@ -857,12 +866,33 @@ func renderTopHeader(a *AppState, w int) string {
 	return left + strings.Repeat(" ", space) + right + ansiReset
 }
 
+func hostFocusBadge(a *AppState) string {
+	if len(a.FocusHosts) == 0 {
+		return ""
+	}
+	if len(a.FocusHosts) == 1 {
+		return "HOST:" + a.FocusHosts[0]
+	}
+	joined := strings.Join(a.FocusHosts, ",")
+	if len(joined) <= 22 {
+		return "HOSTS:" + joined
+	}
+	if a.Summary.TotalHosts > 0 {
+		return fmt.Sprintf("HOSTS:%d/%d", len(a.FocusHosts), a.Summary.TotalHosts)
+	}
+	return fmt.Sprintf("HOSTS:%d", len(a.FocusHosts))
+}
+
 func renderKPIRow(a *AppState, w int) []string {
+	hostsLbl := fmt.Sprintf("%d hosts", a.Summary.HostsCount)
+	if len(a.FocusHosts) > 0 && a.Summary.TotalHosts > 0 {
+		hostsLbl = fmt.Sprintf("%d/%d hosts", a.Summary.HostsCount, a.Summary.TotalHosts)
+	}
 	if w < 84 {
 		cW := w / 2
 		rW := w - cW
 		c1 := renderBox("Events", "", []string{
-			fmt.Sprintf(" %s%s%s total  %s|%s  %d hosts", ansiBold+ansiCyan, formatCount(a.Summary.Events), ansiReset, ansiBorder, ansiReset, a.Summary.HostsCount),
+			fmt.Sprintf(" %s%s%s total  %s|%s  %s", ansiBold+ansiCyan, formatCount(a.Summary.Events), ansiReset, ansiBorder, ansiReset, hostsLbl),
 		}, cW, 3, false, ansiCyan)
 		crit := a.Summary.SevCounts["critical"]
 		high := a.Summary.SevCounts["high"]
@@ -878,7 +908,7 @@ func renderKPIRow(a *AppState, w int) []string {
 	c4W := w - c1W - c2W - c3W
 
 	c1 := renderBox("Events", "", []string{
-		fmt.Sprintf(" %s%s%s  %s|%s  %s%d hosts%s", ansiBold+ansiCyan, formatCount(a.Summary.Events), ansiReset, ansiBorder, ansiReset, ansiMuted, a.Summary.HostsCount, ansiReset),
+		fmt.Sprintf(" %s%s%s  %s|%s  %s%s%s", ansiBold+ansiCyan, formatCount(a.Summary.Events), ansiReset, ansiBorder, ansiReset, ansiMuted, hostsLbl, ansiReset),
 	}, c1W, 3, false, ansiCyan)
 
 	crit := a.Summary.SevCounts["critical"]
@@ -921,6 +951,9 @@ func renderEventsView(a *AppState, w, bodyH int) []string {
 		evTitle = "Loading events..."
 	}
 	var tags []string
+	if hb := hostFocusBadge(a); hb != "" {
+		tags = append(tags, hb)
+	}
 	if a.FindingsOnly {
 		tags = append(tags, "FINDINGS")
 	}
@@ -1185,6 +1218,9 @@ func renderMitreView(a *AppState, w, bodyH int) []string {
 	// --- Left Pane: Tactics in kill-chain order ---
 	tTitle := fmt.Sprintf("MITRE ATT&CK Tactics (%d)", a.Mitre.TotalTactics)
 	tRight := fmt.Sprintf("%d tech · %d hits", a.Mitre.TotalTechniques, a.Mitre.TotalFindings)
+	if hb := hostFocusBadge(a); hb != "" {
+		tRight = hb
+	}
 	if a.LoadingMitre && len(a.Mitre.Tactics) == 0 {
 		tTitle = "Loading ATT&CK..."
 		tRight = ""
@@ -1375,6 +1411,9 @@ func renderGraphView(a *AppState, w, bodyH int) []string {
 		if a.TypeFilter != "" {
 			leftRight += " · " + strings.ToUpper(a.TypeFilter)
 		}
+	}
+	if hb := hostFocusBadge(a); hb != "" {
+		leftRight = hb
 	}
 
 	leftInnerW := maxInt(16, leftW-2)
@@ -1636,21 +1675,25 @@ func RenderScreen(a *AppState, w, h int) string {
 	if foot == "" {
 		if a.ActiveView == ViewEvents {
 			if a.MitreFilter != "" {
-				foot = " [1]Events [2]Graph [3]ATT&CK │ M:clear ATT&CK  Enter:trace  Space:pin  B:b64  /:search  x:extract  ?:help  q:quit "
+				foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  M:clear ATT&CK  Enter:trace  Space:pin  B:b64  x:extract  i:IOCs  ?:help  q:quit "
 			} else {
-				foot = " [1]Events [2]Graph [3]ATT&CK │ Tab:pane  Enter:trace/jump  b:back  Space:pin  B:b64  f:findings  /:search  x:extract  ?:help  q:quit "
+				foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  Enter:trace/jump  Space:pin  B:b64  /:search  x:extract  i:IOCs  ?:help  q:quit "
 			}
 		} else if a.ActiveView == ViewMitre {
-			foot = " [1]Events [2]Graph [3]ATT&CK │ Tab:pane  Up/Down:select  Enter:filter Events  F:filter Tactic  r:reload  ?:help  q:quit "
+			foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  Tab:pane  Enter:filter Events  F:filter Tactic  i:IOCs  r:reload  ?:help  q:quit "
 		} else {
-			foot = " [1]Events [2]Graph [3]ATT&CK │ Tab:pane  Enter:pivot  b:back  c:type  B:b64  a/e/v/t/p/n/d  x:extract  /:find  ?:help  q:quit "
+			foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  Tab:pane  Enter:pivot  c:type  B:b64  a/e/v/t/p/n/d  x:extract  i:IOCs  q:quit "
 		}
 	}
 	sb.WriteString(fmt.Sprintf("\x1b[%d;1H", h))
 	sb.WriteString(ansiBgFoot + padRunes(foot, w) + ansiReset + "\x1b[K")
 
 	if a.Modal != nil {
-		renderModal(&sb, a.Modal, w, h)
+		if a.Modal.Kind == ModalHostPicker {
+			renderHostPickerModal(&sb, a, w, h)
+		} else {
+			renderModal(&sb, a.Modal, w, h)
+		}
 	}
 	sb.WriteString("\x1b[?2026l")
 	return sb.String()
@@ -1666,6 +1709,7 @@ func renderModal(sb *strings.Builder, m *ModalState, w, h int) {
 		content = []string{
 			ansiBold + ansiAccent + "Views & Navigation:" + ansiReset,
 			"  1 / 2 / 3      Switch view ([1] Events / [2] Graph / [3] MITRE ATT&CK)",
+			"  H              Choose host(s) to focus on across all views & extracts",
 			"  M              Open MITRE ATT&CK view (or clear active filter in [1])",
 			"  Tab/Shift+Tab  Cycle panes in current view (also h/l, Left/Right)",
 			"  Up/Down, j/k   Move selection or scroll",
@@ -1682,6 +1726,7 @@ func renderModal(sb *strings.Builder, m *ModalState, w, h int) {
 			"  B              Toggle decoded Base64 payload display (Traces/Events/Lead-Up)",
 			"  /              Search full DB (events in [1], nodes in [2])",
 			"  x              Extract (leadup / pinned / node_traces / case) to Typst/CSV",
+			"  i              Extract specific IOCs (fqdn, ip, url, host, cred, artifact) to CSV",
 			"",
 			ansiBold + ansiAccent + "Graph Authoring ([2] Graph Explorer):" + ansiReset,
 			"  a node  e edge  v event  t trace  p path  n note  d delete  r reload  q quit",
@@ -1709,6 +1754,80 @@ func renderModal(sb *strings.Builder, m *ModalState, w, h int) {
 	left := maxInt(2, (w-boxW)/2)
 	inner := boxW - 2
 	title := " " + clipRunes(m.Title, boxW-6) + " "
+	dash := maxInt(0, inner-1-len([]rune(title)))
+
+	writeAt := func(row, col int, s string) {
+		sb.WriteString(fmt.Sprintf("\x1b[%d;%dH%s", row, col, s))
+	}
+	writeAt(top, left, ansiBgBox+ansiAccent+"╭─"+ansiBold+title+ansiReset+ansiBgBox+ansiAccent+strings.Repeat("─", dash)+"╮"+ansiReset)
+	writeAt(top+1, left, ansiBgBox+ansiAccent+"│"+ansiReset+ansiBgBox+strings.Repeat(" ", inner)+ansiAccent+"│"+ansiReset)
+	for i, ln := range content {
+		writeAt(top+2+i, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ln, boxW-4)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	}
+	writeAt(top+2+len(content), left, ansiBgBox+ansiAccent+"│"+ansiReset+ansiBgBox+strings.Repeat(" ", inner)+ansiAccent+"│"+ansiReset)
+	writeAt(top+3+len(content), left, ansiBgBox+ansiAccent+"╰"+strings.Repeat("─", inner)+"╯"+ansiReset)
+}
+
+func renderHostPickerModal(sb *strings.Builder, a *AppState, w, h int) {
+	boxW := minInt(w-6, 70)
+	if boxW < 42 {
+		boxW = 42
+	}
+	vis := minInt(14, maxInt(4, h-10))
+	if a.HostPickerIdx < a.HostPickerScroll {
+		a.HostPickerScroll = a.HostPickerIdx
+	}
+	if a.HostPickerIdx >= a.HostPickerScroll+vis {
+		a.HostPickerScroll = a.HostPickerIdx - vis + 1
+	}
+	if a.HostPickerScroll < 0 {
+		a.HostPickerScroll = 0
+	}
+
+	selectedCount := 0
+	for _, hs := range a.AvailableHosts {
+		if a.HostPickerDraft[strings.ToLower(hs.Host)] {
+			selectedCount++
+		}
+	}
+
+	var content []string
+	selSummary := fmt.Sprintf("Selected: %d/%d host(s)  (0 or all = ALL HOSTS)", selectedCount, len(a.AvailableHosts))
+	content = append(content, ansiCyan+clipRunes(selSummary, boxW-4)+ansiReset)
+	content = append(content, ansiBorder+strings.Repeat("─", boxW-4)+ansiReset)
+	if len(a.AvailableHosts) == 0 {
+		content = append(content, ansiMuted+"No named hosts found in DB."+ansiReset)
+	} else {
+		hostW := maxInt(10, boxW-35)
+		for r := 0; r < vis; r++ {
+			idx := a.HostPickerScroll + r
+			if idx >= len(a.AvailableHosts) {
+				break
+			}
+			hs := a.AvailableHosts[idx]
+			checked := a.HostPickerDraft[strings.ToLower(hs.Host)]
+			chk := "[ ]"
+			if checked {
+				chk = "[✓]"
+			}
+			meta := fmt.Sprintf("%4d ev · %3d find · %dC %dH", hs.Events, hs.Findings, hs.Critical, hs.High)
+			raw := fmt.Sprintf(" %s %s %s", chk, padRunes(hs.Host, hostW), meta)
+			if idx == a.HostPickerIdx {
+				content = append(content, ansiBgSel+padRunes("▸"+raw[1:], boxW-4)+ansiReset)
+			} else if checked {
+				content = append(content, ansiGreen+padRunes(raw, boxW-4)+ansiReset)
+			} else {
+				content = append(content, padRunes(raw, boxW-4))
+			}
+		}
+	}
+	content = append(content, "", ansiMuted+"Space:toggle  a:all/clear  Enter:apply  Esc:cancel"+ansiReset)
+
+	boxH := len(content) + 4
+	top := maxInt(2, (h-boxH)/2)
+	left := maxInt(2, (w-boxW)/2)
+	inner := boxW - 2
+	title := " Focus Hosts "
 	dash := maxInt(0, inner-1-len([]rune(title)))
 
 	writeAt := func(row, col int, s string) {

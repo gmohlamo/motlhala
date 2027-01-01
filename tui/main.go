@@ -33,6 +33,7 @@ type rpcCmd struct {
 	// cmdRefresh
 	nodeType   string
 	query      string
+	hosts      []string
 	keepNodeID int
 	limit      int
 
@@ -71,6 +72,7 @@ type rpcResult struct {
 	seq        int
 	summary    GraphSummary
 	nodes      []Node
+	hosts      []HostStat
 	keepNodeID int
 
 	// resEvents
@@ -225,6 +227,7 @@ func (a *AppState) requestRefresh(q *rpcQueues, keepNodeID int) {
 			seq:        a.refreshSeq,
 			nodeType:   a.TypeFilter,
 			query:      a.QueryFilter,
+			hosts:      append([]string(nil), a.FocusHosts...),
 			keepNodeID: keepNodeID,
 			limit:      defaultNodeLimit,
 		})
@@ -240,6 +243,7 @@ func (a *AppState) requestEventsRefresh(q *rpcQueues, keepEventID int) {
 			kind:         cmdListEvents,
 			seq:          a.eventRefreshSeq,
 			evQuery:      a.EventQuery,
+			hosts:        append([]string(nil), a.FocusHosts...),
 			mitreFilter:  a.MitreFilter,
 			findingsOnly: a.FindingsOnly,
 			keepEventID:  keepEventID,
@@ -253,8 +257,9 @@ func (a *AppState) requestMitreRefresh(q *rpcQueues) {
 	a.LoadingMitre = true
 	if q != nil {
 		enqueueCmd(q.cmdReqCh, rpcCmd{
-			kind: cmdMitreBreakdown,
-			seq:  a.mitreSeq,
+			kind:  cmdMitreBreakdown,
+			seq:   a.mitreSeq,
+			hosts: append([]string(nil), a.FocusHosts...),
 		})
 	}
 }
@@ -329,6 +334,56 @@ func (a *AppState) openExtractModal() {
 	}
 }
 
+func (a *AppState) openIOCExtractModal() {
+	outPath := "motlhala_iocs.csv"
+	if a.MitreFilter != "" {
+		safe := strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(a.MitreFilter), " ", "_"), ".", "_")
+		outPath = fmt.Sprintf("motlhala_iocs_%s.csv", safe)
+	}
+	uniqueVal := "n"
+	findingsVal := "n"
+	if a.FindingsOnly {
+		findingsVal = "y"
+	}
+	b64Val := "n"
+	if a.ShowDecoded {
+		b64Val = "y"
+	}
+	a.Modal = &ModalState{
+		Kind:  ModalIOCExtract,
+		Title: "Extract Specific IOCs to CSV",
+		Fields: []FormField{
+			{Label: "IOC Types", Value: "fqdn,ip"},
+			{Label: "Output CSV", Value: outPath},
+			{Label: "Unique Only", Value: uniqueVal},
+			{Label: "Findings Only", Value: findingsVal},
+			{Label: "MITRE Filter", Value: a.MitreFilter},
+			{Label: "Decode B64", Value: b64Val},
+			{Label: "Hosts", Value: strings.Join(a.FocusHosts, ",")},
+		},
+		ActiveIdx: 0,
+		Hint:      "Types: fqdn,ip,url,host,cred,artifact,network,all  Flags: y/n  Hosts: csv",
+	}
+}
+
+func (a *AppState) openHostPickerModal() {
+	if len(a.AvailableHosts) == 0 {
+		a.StatusMsg = "No named hosts found in DB"
+		return
+	}
+	draft := make(map[string]bool, len(a.FocusHosts))
+	for _, h := range a.FocusHosts {
+		draft[strings.ToLower(h)] = true
+	}
+	a.HostPickerDraft = draft
+	a.HostPickerIdx = 0
+	a.HostPickerScroll = 0
+	a.Modal = &ModalState{
+		Kind:  ModalHostPicker,
+		Title: "Focus Hosts",
+	}
+}
+
 func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 	m := a.Modal
 	if m == nil {
@@ -337,6 +392,62 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 	if m.Kind == ModalHelp {
 		if ke.Kind == KeyEsc || ke.Kind == KeyEnter || ke.Rune == 'q' || ke.Rune == '?' {
 			a.Modal = nil
+		}
+		return
+	}
+	if m.Kind == ModalHostPicker {
+		switch ke.Kind {
+		case KeyEsc:
+			a.Modal = nil
+		case KeyUp:
+			a.HostPickerIdx = maxInt(0, a.HostPickerIdx-1)
+		case KeyDown:
+			if len(a.AvailableHosts) > 0 {
+				a.HostPickerIdx = minInt(len(a.AvailableHosts)-1, a.HostPickerIdx+1)
+			}
+		case KeyRune:
+			switch ke.Rune {
+			case 'k':
+				a.HostPickerIdx = maxInt(0, a.HostPickerIdx-1)
+			case 'j':
+				if len(a.AvailableHosts) > 0 {
+					a.HostPickerIdx = minInt(len(a.AvailableHosts)-1, a.HostPickerIdx+1)
+				}
+			case ' ':
+				if a.HostPickerIdx >= 0 && a.HostPickerIdx < len(a.AvailableHosts) {
+					key := strings.ToLower(a.AvailableHosts[a.HostPickerIdx].Host)
+					if a.HostPickerDraft == nil {
+						a.HostPickerDraft = make(map[string]bool)
+					}
+					if a.HostPickerDraft[key] {
+						delete(a.HostPickerDraft, key)
+					} else {
+						a.HostPickerDraft[key] = true
+					}
+				}
+			case 'a':
+				a.HostPickerDraft = make(map[string]bool)
+			}
+		case KeyEnter:
+			var picked []string
+			for _, hs := range a.AvailableHosts {
+				if a.HostPickerDraft[strings.ToLower(hs.Host)] {
+					picked = append(picked, hs.Host)
+				}
+			}
+			if len(picked) == 0 || len(picked) == len(a.AvailableHosts) {
+				a.FocusHosts = nil
+				a.StatusMsg = "Host focus: ALL HOSTS"
+			} else {
+				a.FocusHosts = picked
+				a.StatusMsg = "Focused hosts: " + strings.Join(picked, ", ")
+			}
+			a.Modal = nil
+			a.SelectedEventIdx = 0
+			a.EventScroll = 0
+			a.requestEventsRefresh(q, 0)
+			a.requestRefresh(q, 0)
+			a.requestMitreRefresh(q)
 		}
 		return
 	}
@@ -588,13 +699,39 @@ func (a *AppState) submitModal(rpc *RPCClient, q *rpcQueues) {
 			}
 			sort.Ints(pinned)
 		}
-		res, err := rpc.ExportExtract(scope, format, outPath, title, evID, pinned, nodeID, includeDecoded)
+		res, err := rpc.ExportExtract(scope, format, outPath, title, evID, pinned, nodeID, a.FocusHosts, includeDecoded)
 		a.Modal = nil
 		if err != nil {
 			a.StatusMsg = "Extract error: " + err.Error()
 			return
 		}
 		a.StatusMsg = fmt.Sprintf("Extracted %d item(s) -> %s", res.Count, res.Path)
+	case ModalIOCExtract:
+		iocTypes := field(0)
+		outPath := field(1)
+		unique := strings.HasPrefix(strings.ToLower(field(2)), "y")
+		findingsOnly := strings.HasPrefix(strings.ToLower(field(3)), "y")
+		mitreFilter := field(4)
+		includeDecoded := !strings.HasPrefix(strings.ToLower(field(5)), "n")
+		var hostsFilter []string
+		for _, tok := range strings.Split(field(6), ",") {
+			if c := strings.TrimSpace(tok); c != "" {
+				hostsFilter = append(hostsFilter, c)
+			}
+		}
+		if iocTypes == "" {
+			iocTypes = "fqdn,ip"
+		}
+		if outPath == "" {
+			outPath = "motlhala_iocs.csv"
+		}
+		res, err := rpc.ExportIOCs(iocTypes, outPath, unique, findingsOnly, mitreFilter, a.EventQuery, hostsFilter, includeDecoded)
+		a.Modal = nil
+		if err != nil {
+			a.StatusMsg = "IOC extract error: " + err.Error()
+			return
+		}
+		a.StatusMsg = fmt.Sprintf("Extracted %d IOC row(s) [%s] -> %s", res.Count, strings.Join(res.IOCTypes, ","), res.Path)
 	case ModalExport:
 		format, outPath := strings.ToLower(field(0)), field(1)
 		if format == "" {
@@ -864,6 +1001,10 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			a.requestMitreRefresh(q)
 		case 'x':
 			a.openExtractModal()
+		case 'i':
+			a.openIOCExtractModal()
+		case 'H':
+			a.openHostPickerModal()
 		case 'B':
 			a.ShowDecoded = !a.ShowDecoded
 			a.cachedInspLines = nil
@@ -1183,23 +1324,24 @@ func main() {
 	runCmd := func(cmd rpcCmd) rpcResult {
 		switch cmd.kind {
 		case cmdRefresh:
-			sum, err := rpc.Summary()
+			sum, err := rpc.Summary(cmd.hosts)
 			if err != nil {
 				return rpcResult{kind: resRefresh, seq: cmd.seq, err: err}
 			}
-			nodes, err := rpc.ListNodes(cmd.nodeType, cmd.query, cmd.limit)
+			nodes, err := rpc.ListNodes(cmd.nodeType, cmd.query, cmd.hosts, cmd.limit)
 			if err != nil {
 				return rpcResult{kind: resRefresh, seq: cmd.seq, err: err}
 			}
-			return rpcResult{kind: resRefresh, seq: cmd.seq, summary: sum, nodes: nodes, keepNodeID: cmd.keepNodeID}
+			hostsList, _ := rpc.ListHosts()
+			return rpcResult{kind: resRefresh, seq: cmd.seq, summary: sum, nodes: nodes, hosts: hostsList, keepNodeID: cmd.keepNodeID}
 		case cmdListEvents:
-			evRes, err := rpc.ListEvents(cmd.evQuery, "", cmd.mitreFilter, cmd.findingsOnly, cmd.limit, 0)
+			evRes, err := rpc.ListEvents(cmd.evQuery, "", cmd.hosts, cmd.mitreFilter, cmd.findingsOnly, cmd.limit, 0)
 			if err != nil {
 				return rpcResult{kind: resEvents, seq: cmd.seq, err: err}
 			}
 			return rpcResult{kind: resEvents, seq: cmd.seq, evList: evRes, keepEventID: cmd.keepEventID}
 		case cmdMitreBreakdown:
-			mb, err := rpc.MitreBreakdown()
+			mb, err := rpc.MitreBreakdown(cmd.hosts)
 			return rpcResult{kind: resMitreBreakdown, seq: cmd.seq, mitre: mb, err: err}
 		case cmdFindPaths:
 			paths, err := rpc.FindPaths(cmd.src, cmd.dst, cmd.maxDepth, cmd.chrono)
@@ -1396,6 +1538,9 @@ func main() {
 				}
 				app.Summary = res.summary
 				app.Nodes = res.nodes
+				if res.hosts != nil {
+					app.AvailableHosts = res.hosts
+				}
 				if len(res.nodes) == 0 {
 					app.SelectedNodeIdx = 0
 					app.Detail = nil

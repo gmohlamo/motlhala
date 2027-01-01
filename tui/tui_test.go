@@ -436,3 +436,76 @@ func TestMitreBreakdownViewAndFilterNavigation(t *testing.T) {
 		t.Fatalf("expected M to clear MitreFilter, got %q", app.MitreFilter)
 	}
 }
+
+func TestIOCExtractModalShortcutAndPrefill(t *testing.T) {
+	app := &AppState{
+		DBPath:       "case.db",
+		ActiveView:   ViewEvents,
+		FocusPane:    PaneEventList,
+		MitreFilter:  "T1105",
+		FindingsOnly: true,
+		ShowDecoded:  true,
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'i'}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalIOCExtract {
+		t.Fatalf("expected ModalIOCExtract on 'i', got %+v", app.Modal)
+	}
+	if app.Modal.Fields[0].Value != "fqdn,ip" || app.Modal.Fields[4].Value != "T1105" || app.Modal.Fields[3].Value != "y" {
+		t.Fatalf("unexpected modal prefills: %+v", app.Modal.Fields)
+	}
+	out := RenderScreen(app, 120, 28)
+	for _, needle := range []string{"Extract Specific IOCs to CSV", "fqdn,ip", "T1105", "i:IOCs"} {
+		if !strings.Contains(out, needle) {
+			t.Fatalf("expected IOC extract modal render to contain %q", needle)
+		}
+	}
+}
+
+func TestHostPickerModalAndFilteredIOCPrefill(t *testing.T) {
+	app := &AppState{
+		DBPath:     "case.db",
+		ActiveView: ViewEvents,
+		FocusPane:  PaneEventList,
+		Summary:    GraphSummary{Events: 30, HostsCount: 3, TotalHosts: 3},
+		AvailableHosts: []HostStat{
+			{Host: "web01", Events: 10, Findings: 5, Critical: 1, High: 2},
+			{Host: "app02", Events: 12, Findings: 3, Critical: 0, High: 1},
+			{Host: "db03", Events: 8, Findings: 2, Critical: 1, High: 0},
+		},
+	}
+
+	// Open Host Picker with 'H', select web01 and db03, press Enter to apply
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'H'}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalHostPicker {
+		t.Fatalf("expected ModalHostPicker on 'H', got %+v", app.Modal)
+	}
+	pickerOut := RenderScreen(app, 120, 28)
+	for _, needle := range []string{"Focus Hosts", "web01", "app02", "db03"} {
+		if !strings.Contains(pickerOut, needle) {
+			t.Fatalf("expected Host Picker render to contain %q", needle)
+		}
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: ' '}, nil) // toggle web01
+	handleKey(app, nil, KeyEvent{Kind: KeyDown}, nil)            // app02
+	handleKey(app, nil, KeyEvent{Kind: KeyDown}, nil)            // db03
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: ' '}, nil) // toggle db03
+	handleKey(app, nil, KeyEvent{Kind: KeyEnter}, nil)
+
+	if len(app.FocusHosts) != 2 || app.FocusHosts[0] != "web01" || app.FocusHosts[1] != "db03" {
+		t.Fatalf("expected FocusHosts=[web01 db03], got %v", app.FocusHosts)
+	}
+
+	evOut := RenderScreen(app, 120, 28)
+	if !strings.Contains(evOut, "HOSTS:web01,db03") {
+		t.Fatalf("expected HOSTS:web01,db03 badge in Events view")
+	}
+
+	// Press 'i' -> IOC Extract modal prefills Hosts field with "web01,db03"
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'i'}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalIOCExtract {
+		t.Fatalf("expected ModalIOCExtract on 'i'")
+	}
+	if got := app.Modal.Fields[6].Value; got != "web01,db03" {
+		t.Fatalf("expected Hosts field to prefill 'web01,db03', got %q", got)
+	}
+}

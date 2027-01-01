@@ -22,10 +22,21 @@ type GraphSummary struct {
 	ManualEdges int            `json:"manual_edges"`
 	NodeTypes   map[string]int `json:"node_types"`
 	HostsCount  int            `json:"hosts_count"`
+	TotalHosts  int            `json:"total_hosts"`
 	SevCounts   map[string]int `json:"sev_counts"`
 	Sparkline   []int          `json:"sparkline"`
 	TimeStart   string         `json:"time_start"`
 	TimeEnd     string         `json:"time_end"`
+}
+
+type HostStat struct {
+	Host      string `json:"host"`
+	Events    int    `json:"events"`
+	Findings  int    `json:"findings"`
+	Critical  int    `json:"critical"`
+	High      int    `json:"high"`
+	FirstSeen string `json:"first_seen"`
+	LastSeen  string `json:"last_seen"`
 }
 
 type MitreRef struct {
@@ -125,6 +136,13 @@ type ExtractResult struct {
 	Format string `json:"format"`
 	Scope  string `json:"scope"`
 	Count  int    `json:"count"`
+}
+
+type IOCExtractResult struct {
+	Path     string   `json:"path"`
+	Count    int      `json:"count"`
+	IOCTypes []string `json:"ioc_types"`
+	Unique   bool     `json:"unique"`
 }
 
 type Node struct {
@@ -325,14 +343,27 @@ func (c *RPCClient) callInto(method string, params map[string]any, out any) erro
 	return nil
 }
 
-func (c *RPCClient) Summary() (GraphSummary, error) {
+func (c *RPCClient) ListHosts() ([]HostStat, error) {
+	var hs []HostStat
+	err := c.callInto("list_hosts", nil, &hs)
+	return hs, err
+}
+
+func (c *RPCClient) Summary(hosts []string) (GraphSummary, error) {
+	var params map[string]any
+	if len(hosts) > 0 {
+		params = map[string]any{"hosts": hosts}
+	}
 	var s GraphSummary
-	err := c.callInto("summary", nil, &s)
+	err := c.callInto("summary", params, &s)
 	return s, err
 }
 
-func (c *RPCClient) ListNodes(nodeType, query string, limit int) ([]Node, error) {
+func (c *RPCClient) ListNodes(nodeType, query string, hosts []string, limit int) ([]Node, error) {
 	params := map[string]any{"node_type": nodeType, "query": query}
+	if len(hosts) > 0 {
+		params["hosts"] = hosts
+	}
 	if limit > 0 {
 		params["limit"] = limit
 	}
@@ -423,7 +454,7 @@ func (c *RPCClient) DeleteNode(nodeID int) error {
 	return c.callInto("delete_node", map[string]any{"node_id": nodeID}, nil)
 }
 
-func (c *RPCClient) ListEvents(query, host, mitreFilter string, findingsOnly bool, limit, offset int) (EventListResult, error) {
+func (c *RPCClient) ListEvents(query, host string, hosts []string, mitreFilter string, findingsOnly bool, limit, offset int) (EventListResult, error) {
 	var res EventListResult
 	params := map[string]any{
 		"query":         query,
@@ -432,6 +463,9 @@ func (c *RPCClient) ListEvents(query, host, mitreFilter string, findingsOnly boo
 		"limit":         limit,
 		"offset":        offset,
 	}
+	if len(hosts) > 0 {
+		params["hosts"] = hosts
+	}
 	if mitreFilter != "" {
 		params["mitre_filter"] = mitreFilter
 	}
@@ -439,9 +473,13 @@ func (c *RPCClient) ListEvents(query, host, mitreFilter string, findingsOnly boo
 	return res, err
 }
 
-func (c *RPCClient) MitreBreakdown() (MitreBreakdown, error) {
+func (c *RPCClient) MitreBreakdown(hosts []string) (MitreBreakdown, error) {
+	var params map[string]any
+	if len(hosts) > 0 {
+		params = map[string]any{"hosts": hosts}
+	}
 	var mb MitreBreakdown
-	err := c.callInto("mitre_breakdown", nil, &mb)
+	err := c.callInto("mitre_breakdown", params, &mb)
 	return mb, err
 }
 
@@ -457,7 +495,7 @@ func (c *RPCClient) EventLeadup(eventID int) (*EventLeadup, error) {
 	return &lu, nil
 }
 
-func (c *RPCClient) ExportExtract(scope, format, path, title string, eventID int, eventIDs []int, nodeID int, includeDecoded bool) (ExtractResult, error) {
+func (c *RPCClient) ExportExtract(scope, format, path, title string, eventID int, eventIDs []int, nodeID int, hosts []string, includeDecoded bool) (ExtractResult, error) {
 	params := map[string]any{
 		"scope":           scope,
 		"format":          format,
@@ -474,8 +512,33 @@ func (c *RPCClient) ExportExtract(scope, format, path, title string, eventID int
 	if len(eventIDs) > 0 {
 		params["event_ids"] = eventIDs
 	}
+	if len(hosts) > 0 {
+		params["hosts"] = hosts
+	}
 	var res ExtractResult
 	err := c.callInto("export_extract", params, &res)
+	return res, err
+}
+
+func (c *RPCClient) ExportIOCs(iocTypes, path string, unique, findingsOnly bool, mitreFilter, query string, hosts []string, includeDecoded bool) (IOCExtractResult, error) {
+	params := map[string]any{
+		"ioc_types":       iocTypes,
+		"path":            path,
+		"unique":          unique,
+		"findings_only":   findingsOnly,
+		"include_decoded": includeDecoded,
+	}
+	if mitreFilter != "" {
+		params["mitre_filter"] = mitreFilter
+	}
+	if query != "" {
+		params["query"] = query
+	}
+	if len(hosts) > 0 {
+		params["hosts"] = hosts
+	}
+	var res IOCExtractResult
+	err := c.callInto("export_iocs", params, &res)
 	return res, err
 }
 
