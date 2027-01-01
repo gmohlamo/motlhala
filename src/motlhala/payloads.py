@@ -513,10 +513,22 @@ def _try_decode_b64_token(tok: str, *, min_bytes: int = 12) -> Optional[bytes]:
 def _meaningful_decoded_text(text: str) -> bool:
     """Reject accidental random ASCII collisions from normal words/identifiers."""
     s = text.strip()
+    if not s:
+        return False
+    # Valid UTF-8 CJK / non-ASCII text (e.g. Chinese Markdown without ASCII spaces)
+    non_ascii_printable = sum(1 for ch in s if ord(ch) > 127 and ch != "\ufffd" and ch.isprintable())
+    if non_ascii_printable >= 2 and len(s.encode("utf-8")) >= 6:
+        return True
     if len(s) < 8:
         return False
     # Structured/code/natural text usually contains whitespace or punctuation delimiters.
-    if any(ch in s for ch in (" ", "\t", "\n", "\r", ":", "=", "{", "}", "<", ">", "/", ".", ";", "(", ")")):
+    if any(
+        ch in s
+        for ch in (
+            " ", "\t", "\n", "\r", ":", "=", "{", "}", "<", ">", "/", ".", ";", "(", ")",
+            "#", "-", "*", "`", "_", "[", "]", "|", "，", "。", "：", "；", "（", "）",
+        )
+    ):
         return True
     # Pure alphanumeric single token decoded from random base64 needs at least mixed case + digits
     has_digit = any(ch.isdigit() for ch in s)

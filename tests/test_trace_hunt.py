@@ -1349,6 +1349,86 @@ class TestTraceHunt(unittest.TestCase):
             with open(os.path.join(out_dir2, m2["/tmp/collide/child.txt"]["exported_path"]), "rb") as fh:
                 self.assertEqual(fh.read(), b"child_node\n")
 
+    def test_nested_base64_chinese_markdown_and_higher_layer_redirects(self) -> None:
+        from motlhala import trace_rebuild
+
+        def _b64(s: str) -> str:
+            return base64.b64encode(s.encode("utf-8")).decode("ascii")
+
+        # 1. 3-layer nested Base64 whose innermost command writes Chinese Markdown via printf -> base64 -d > /test.md
+        part1 = "# 测试报告\n"
+        c1_l3 = f"printf '%s' '{_b64(part1)}' | base64 -d > /test.md"
+        c1_l2 = f"echo '{_b64(c1_l3)}' | base64 -d | sh"
+        c1_line = f"2026-12-13 10:00:00 echo '{_b64(c1_l2)}' | base64 -d | sh"
+
+        # 2. 3-layer deep decoded stdout redirected in a HIGHER (outer) layer!
+        part2 = "## 章节二：外层重定向\n"
+        c2_l2 = f"printf '%s' '{_b64(part2)}' | base64 -d"
+        c2_l1 = f"echo '{_b64(c2_l2)}' | base64 -d | sh"
+        c2_line = f"2026-12-13 10:01:00 echo '{_b64(c2_l1)}' | base64 -d | sh >> /test.md"
+
+        # 3. Chained 3x base64 -d pipe
+        part3 = "## 章节三：三层管道\n"
+        c3_b64 = _b64(_b64(_b64(part3)))
+        c3_line = f"2026-12-13 10:02:00 printf '%s' '{c3_b64}' | base64 -d | base64 -d | base64 -d >> /test.md"
+
+        # 4. printf '%s\n' | sudo tee -a + printf '\xE4\xB8\xAD\xE6\x96\x87\n' (UTF-8 hex escapes for "中文")
+        part4a = "## 章节四\n"
+        c4a_line = "2026-12-13 10:03:00 printf '%s\\n' '## 章节四' | sudo tee -a /test.md"
+        part4b = "中文\n"
+        c4b_line = r"2026-12-13 10:04:00 printf '\xE4\xB8\xAD\xE6\x96\x87\n' >> /test.md"
+
+        # 5. Command substitution writing decoded stdout
+        part5 = "结语完成\n"
+        c5_line = f"2026-12-13 10:05:00 echo \"$(printf '%s' '{_b64(part5)}' | base64 -d)\" >> /test.md"
+
+        # 6. MySQL INTO DUMPFILE & PowerShell 3-arg UTF-8 WriteAllText
+        json_body = '{"status":"完成","count":3}'
+        sql_line = f"2026-12-13 10:06:00 SELECT FROM_BASE64('{_b64(json_body)}') INTO DUMPFILE '/var/www/report.json'"
+        ps_line = "2026-12-13 10:07:00 [IO.File]::WriteAllText('C:\\Temp\\cn.md', '中文报告', [Text.Encoding]::UTF8)"
+
+        raw_lines = [c1_line, c2_line, c3_line, c4a_line, c4b_line, c5_line, sql_line, ps_line]
+        events = [
+            trace_rules.TraceEvent(
+                event_id=idx,
+                ts=ln[:19],
+                ts_epoch=float(1000 + idx),
+                host="db01",
+                source="binlog",
+                file="binlog.log",
+                line_no=idx,
+                text=ln[20:],
+                decoded_text="",  # ensure rebuild decodes even when DB decoded_text is empty
+            )
+            for idx, ln in enumerate(raw_lines, 1)
+        ]
+
+        rebuilt = trace_rebuild.reconstruct_files(events)
+        by_path = {rf.path: rf for rf in rebuilt}
+
+        self.assertIn("/test.md", by_path, sorted(by_path.keys()))
+        test_md = by_path["/test.md"]
+        self.assertFalse(test_md.is_binary)
+        expected_md = (part1 + part2 + part3 + part4a + part4b + part5).encode("utf-8")
+        self.assertEqual(test_md.content_bytes, expected_md, test_md.content_bytes.decode("utf-8", errors="replace"))
+        self.assertEqual(test_md.write_count, 6)
+
+        self.assertIn("/var/www/report.json", by_path)
+        self.assertEqual(by_path["/var/www/report.json"].content_bytes, json_body.encode("utf-8"))
+
+        self.assertIn("C:\\Temp\\cn.md", by_path)
+        self.assertEqual(by_path["C:\\Temp\\cn.md"].content_bytes, "中文报告".encode("utf-8"))
+
+        # Export manifest check preserves UTF-8 cleanly
+        with tempfile.TemporaryDirectory(prefix="mh_zh_rb_") as tmp:
+            res = trace_rebuild.export_rebuilt_files(rebuilt, tmp)
+            self.assertEqual(res["count"], 3)
+            with open(res["manifest_json"], encoding="utf-8") as fh:
+                mjson = json.load(fh)
+            md_entry = next(f for f in mjson["files"] if f["original_path"] == "/test.md")
+            with open(os.path.join(tmp, md_entry["exported_path"]), "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), expected_md.decode("utf-8"))
+
 
 
 if __name__ == "__main__":
