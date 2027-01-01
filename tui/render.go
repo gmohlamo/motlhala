@@ -139,14 +139,16 @@ type AppState struct {
 	GraphScroll     int
 	InspScroll      int
 
-	cachedInspDetail *NodeDetail
-	cachedInspTab    InspectorTab
-	cachedInspWidth  int
-	cachedInspPaths  int
-	cachedInspPathH  string
-	cachedInspLines  []string
+	cachedInspDetail  *NodeDetail
+	cachedInspTab     InspectorTab
+	cachedInspWidth   int
+	cachedInspPaths   int
+	cachedInspPathH   string
+	cachedInspDecoded bool
+	cachedInspLines   []string
 
-	FocusPane  PaneID
+	ShowDecoded bool
+	FocusPane   PaneID
 	Paths      []PathResult
 	PathHeader string
 
@@ -507,11 +509,36 @@ func minInt(a, b int) int {
 	return b
 }
 
+func wrapRunes(s string, maxW, maxLines int) []string {
+	if maxW <= 0 || maxLines <= 0 {
+		return nil
+	}
+	clean := sanitizeOneLine(s)
+	r := []rune(clean)
+	if len(r) == 0 {
+		return nil
+	}
+	var out []string
+	for i := 0; i < len(r) && len(out) < maxLines; i += maxW {
+		end := i + maxW
+		if end > len(r) {
+			end = len(r)
+		}
+		chunk := string(r[i:end])
+		if len(out) == maxLines-1 && end < len(r) && maxW > 3 {
+			chunk = string(r[i:i+maxW-3]) + "..."
+		}
+		out = append(out, chunk)
+	}
+	return out
+}
+
 func (a *AppState) buildInspectorLines(width int) []string {
 	if a.cachedInspLines != nil &&
 		a.cachedInspDetail == a.Detail &&
 		a.cachedInspTab == a.InspectorTab &&
 		a.cachedInspWidth == width &&
+		a.cachedInspDecoded == a.ShowDecoded &&
 		(a.InspectorTab != TabPaths || (!a.LoadingPaths && a.cachedInspPaths == len(a.Paths) && a.cachedInspPathH == a.PathHeader)) {
 		return a.cachedInspLines
 	}
@@ -541,6 +568,20 @@ func (a *AppState) buildInspectorLines(width int) []string {
 			hdr := fmt.Sprintf("[%s] (%s)%s %s:%d", ts, ev.Role, tag, ev.Source, ev.LineNo)
 			out = append(out, ansiCyan+clipRunes(hdr, width)+ansiReset)
 			out = append(out, "  "+clipRunes(ev.Text, maxInt(10, width-2)))
+			if ev.DecodedText != "" {
+				if a.ShowDecoded {
+					wLines := wrapRunes(ev.DecodedText, maxInt(10, width-8), 3)
+					for wi, wl := range wLines {
+						pfx := "  [B64] "
+						if wi > 0 {
+							pfx = "        "
+						}
+						out = append(out, ansiGreen+ansiBold+pfx+ansiReset+ansiGreen+wl+ansiReset)
+					}
+				} else {
+					out = append(out, ansiMuted+"  [B64 payload hidden — press B to show]"+ansiReset)
+				}
+			}
 			if ev.Notes != "" {
 				out = append(out, ansiMagenta+"  NOTE: "+clipRunes(ev.Notes, maxInt(10, width-8))+ansiReset)
 			}
@@ -569,6 +610,20 @@ func (a *AppState) buildInspectorLines(width int) []string {
 				out = append(out, clipRunes(line, width))
 				if st.EventText != "" && st.EventText != st.Summary {
 					out = append(out, ansiMuted+"     "+clipRunes(st.EventText, maxInt(10, width-5))+ansiReset)
+				}
+				if st.EventDecoded != "" {
+					if a.ShowDecoded {
+						wLines := wrapRunes(st.EventDecoded, maxInt(10, width-11), 3)
+						for wi, wl := range wLines {
+							pfx := "     [B64] "
+							if wi > 0 {
+								pfx = "           "
+							}
+							out = append(out, ansiGreen+ansiBold+pfx+ansiReset+ansiGreen+wl+ansiReset)
+						}
+					} else {
+						out = append(out, ansiMuted+"     [B64 payload available — press B to show]"+ansiReset)
+					}
 				}
 			}
 			out = append(out, "")
@@ -627,6 +682,7 @@ func (a *AppState) buildInspectorLines(width int) []string {
 	a.cachedInspWidth = width
 	a.cachedInspPaths = len(a.Paths)
 	a.cachedInspPathH = a.PathHeader
+	a.cachedInspDecoded = a.ShowDecoded
 	a.cachedInspLines = out
 	return out
 }
@@ -769,6 +825,9 @@ func renderEventsView(a *AppState, w, bodyH int) []string {
 			if ruleOrSrc == "" {
 				ruleOrSrc = ev.Source
 			}
+			if ev.DecodedText != "" {
+				ruleOrSrc = "[B64] " + ruleOrSrc
+			}
 			hostS := padRunes(emptyDash(ev.Host), 12)
 			tsS := padRunes(shortTS(ev.TS), 19)
 			rsS := padRunes(ruleOrSrc, 18)
@@ -834,6 +893,8 @@ func renderEventsView(a *AppState, w, bodyH int) []string {
 			reasonTag := st.Reason
 			if st.IsTarget {
 				reasonTag = "★ TARGET"
+			} else if st.DecodedText != "" {
+				reasonTag = "[B64] " + reasonTag
 			}
 			tagS := padRunes(reasonTag, 18)
 			tsS := padRunes(shortTS(st.TS), 19)
@@ -871,6 +932,11 @@ func renderEventsView(a *AppState, w, bodyH int) []string {
 					ansiCyan, tsS, ansiReset,
 					txtS,
 				)})
+			}
+			if st.DecodedText != "" && a.ShowDecoded {
+				decW := maxInt(12, innerW-13)
+				decLine := ansiGreen + "       ↳ [B64] " + clipRunes(st.DecodedText, decW) + ansiReset
+				disp = append(disp, luLine{stepIdx: -1, text: decLine})
 			}
 			if i < len(a.Leadup.Steps)-1 {
 				disp = append(disp, luLine{stepIdx: -1, text: ansiBorder + "      ↓" + ansiReset})
@@ -1077,7 +1143,11 @@ func renderGraphView(a *AppState, w, bodyH int) []string {
 		}
 		iBody = append(iBody, body[idx])
 	}
-	inspBox := renderBox(iTitle, "", iBody, rightW, inspH, a.FocusPane == PaneInspector, ansiAccent)
+	b64Right := "B:b64 OFF"
+	if a.ShowDecoded {
+		b64Right = "B:b64 ON"
+	}
+	inspBox := renderBox(iTitle, b64Right, iBody, rightW, inspH, a.FocusPane == PaneInspector, ansiAccent)
 	rightCol := append(graphBox, inspBox...)
 	return joinHorizontal(leftBox, rightCol, leftW, rightW, "")
 }
@@ -1113,9 +1183,9 @@ func RenderScreen(a *AppState, w, h int) string {
 	foot := a.StatusMsg
 	if foot == "" {
 		if a.ActiveView == ViewEvents {
-			foot = " [1]Events [2]Graph │ Tab:pane  j/k:move  Enter:trace/jump  b:back  Space:pin  f:findings  /:search  x:extract  ?:help  q:quit "
+			foot = " [1]Events [2]Graph │ Tab:pane  Enter:trace/jump  b:back  Space:pin  B:b64  f:findings  /:search  x:extract  ?:help  q:quit "
 		} else {
-			foot = " [1]Events [2]Graph │ Tab:pane  Enter:pivot  b:back  c:type  a/e/v/t/p/n/d  x:extract  /:find  ?:help  q:quit "
+			foot = " [1]Events [2]Graph │ Tab:pane  Enter:pivot  b:back  c:type  B:b64  a/e/v/t/p/n/d  x:extract  /:find  ?:help  q:quit "
 		}
 	}
 	sb.WriteString(ansiBgFoot + padRunes(foot, w) + ansiReset)
@@ -1147,8 +1217,9 @@ func renderModal(sb *strings.Builder, m *ModalState, w, h int) {
 			"  Space          Pin / unpin focused event for batch extract",
 			"  c              Events: clear pins | Graph: cycle node type filter",
 			"  f              Toggle findings-only in Events view",
+			"  B              Toggle decoded Base64 payload display (Traces/Events/Lead-Up)",
 			"  /              Search full DB (events in [1], nodes in [2])",
-			"  x              Extract to Typst (.typ), CSV, Markdown, or JSON",
+			"  x              Extract (leadup / pinned / node_traces / case) to Typst/CSV",
 			"",
 			ansiBold + ansiAccent + "Graph Authoring ([2] Graph Explorer):" + ansiReset,
 			"  a node  e edge  v event  t trace  p path  n note  d delete  r reload  q quit",

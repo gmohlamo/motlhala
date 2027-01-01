@@ -276,16 +276,25 @@ func (a *AppState) jumpToEventID(targetEventID int, pushHistory bool, q *rpcQueu
 func (a *AppState) openExtractModal() {
 	scope := "case"
 	outPath := "motlhala_case.typ"
-	hint := "Scope: leadup | pinned | case   Format: typst | csv | md | json"
+	hint := "Scope: leadup|pinned|node_traces|case  Fmt: typst|csv|md|json  B64: y/n"
 	titleDefault := "Motlhala Case Extract"
 	if len(a.PinnedEvents) > 0 {
 		scope = "pinned"
 		outPath = "motlhala_pinned.typ"
 		titleDefault = fmt.Sprintf("Pinned Events (%d)", len(a.PinnedEvents))
+	} else if a.ActiveView == ViewGraph && a.InspectorTab == TabTraces && a.Detail != nil && len(a.Detail.Traces) > 0 {
+		scope = "node_traces"
+		safeLbl := strings.ReplaceAll(strings.ReplaceAll(a.Detail.Node.Label, "/", "_"), " ", "_")
+		outPath = fmt.Sprintf("traces_%s.typ", safeLbl)
+		titleDefault = fmt.Sprintf("Traces for %s", a.Detail.Node.NodeKey)
 	} else if a.ActiveView == ViewEvents && a.Leadup != nil {
 		scope = "leadup"
 		outPath = fmt.Sprintf("trace_event_%d.typ", a.Leadup.Target.ID)
 		titleDefault = fmt.Sprintf("Event #%d Lead-Up Trace", a.Leadup.Target.ID)
+	}
+	b64Val := "n"
+	if a.ShowDecoded {
+		b64Val = "y"
 	}
 	a.Modal = &ModalState{
 		Kind:  ModalExtract,
@@ -295,6 +304,7 @@ func (a *AppState) openExtractModal() {
 			{Label: "Format", Value: "typst"},
 			{Label: "Path", Value: outPath},
 			{Label: "Title", Value: titleDefault},
+			{Label: "Decode B64", Value: b64Val},
 		},
 		ActiveIdx: 1,
 		Hint:      hint,
@@ -534,6 +544,7 @@ func (a *AppState) submitModal(rpc *RPCClient, q *rpcQueues) {
 		format := strings.ToLower(field(1))
 		outPath := field(2)
 		title := field(3)
+		includeDecoded := !strings.HasPrefix(strings.ToLower(field(4)), "n")
 		if scope == "" {
 			scope = "leadup"
 		}
@@ -546,6 +557,10 @@ func (a *AppState) submitModal(rpc *RPCClient, q *rpcQueues) {
 		} else if len(a.Events) > 0 && a.SelectedEventIdx < len(a.Events) {
 			evID = a.Events[a.SelectedEventIdx].ID
 		}
+		nodeID := 0
+		if a.Detail != nil {
+			nodeID = a.Detail.Node.ID
+		}
 		var pinned []int
 		if scope == "pinned" {
 			for id, ok := range a.PinnedEvents {
@@ -555,7 +570,7 @@ func (a *AppState) submitModal(rpc *RPCClient, q *rpcQueues) {
 			}
 			sort.Ints(pinned)
 		}
-		res, err := rpc.ExportExtract(scope, format, outPath, title, evID, pinned)
+		res, err := rpc.ExportExtract(scope, format, outPath, title, evID, pinned, nodeID, includeDecoded)
 		a.Modal = nil
 		if err != nil {
 			a.StatusMsg = "Extract error: " + err.Error()
@@ -754,6 +769,14 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			a.requestRefresh(q, keepNode)
 		case 'x':
 			a.openExtractModal()
+		case 'B':
+			a.ShowDecoded = !a.ShowDecoded
+			a.cachedInspLines = nil
+			if a.ShowDecoded {
+				a.StatusMsg = "Decoded Base64 display: ON"
+			} else {
+				a.StatusMsg = "Decoded Base64 display: OFF"
+			}
 		case '/':
 			if a.ActiveView == ViewEvents {
 				a.Modal = &ModalState{
@@ -1114,6 +1137,7 @@ func main() {
 		ActiveView:   ViewEvents,
 		FocusPane:    PaneEventList,
 		InspectorTab: TabEvents,
+		ShowDecoded:  true,
 		PinnedEvents: make(map[int]bool),
 		LeadupCache:  make(map[int]*EventLeadup),
 		DetailCache:  make(map[int]*NodeDetail),

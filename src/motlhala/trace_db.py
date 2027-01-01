@@ -1091,11 +1091,11 @@ class TraceGraphDB:
         if q_clean:
             like = f"%{q_clean}%"
             clauses.append(
-                "(LOWER(e.text) LIKE ? OR LOWER(e.host) LIKE ? OR LOWER(e.source) LIKE ? "
+                "(LOWER(e.text) LIKE ? OR LOWER(e.decoded_text) LIKE ? OR LOWER(e.host) LIKE ? OR LOWER(e.source) LIKE ? "
                 "OR LOWER(e.notes) LIKE ? OR EXISTS ("
                 "SELECT 1 FROM findings f WHERE f.event_id = e.id AND LOWER(f.rule_name) LIKE ?))"
             )
-            params.extend([like, like, like, like, like])
+            params.extend([like, like, like, like, like, like])
 
         if not clauses:
             total = int(self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
@@ -1148,7 +1148,9 @@ class TraceGraphDB:
             for r in self.conn.execute(
                 f"""
                 SELECT id, ts, host, source, file, line_no,
-                       SUBSTR(text, 1, 500) AS text, notes, manual
+                       SUBSTR(text, 1, 500) AS text,
+                       SUBSTR(decoded_text, 1, 500) AS decoded_text,
+                       notes, manual
                 FROM events
                 WHERE id IN ({ph})
                 """,
@@ -1222,6 +1224,7 @@ class TraceGraphDB:
                     "file": str(ev.get("file") or ""),
                     "line_no": int(ev.get("line_no") or 0),
                     "text": str(ev.get("text") or ""),
+                    "decoded_text": str(ev.get("decoded_text") or ""),
                     "notes": str(ev.get("notes") or ""),
                     "manual": int(ev.get("manual") or 0),
                     "severity": bf["severity"] if bf else "info",
@@ -1241,7 +1244,7 @@ class TraceGraphDB:
     ) -> Optional[Dict[str, object]]:
         """Build a chronological trace of events leading up to event_id (Trace > Entity > Host)."""
         tgt_row = self.conn.execute(
-            "SELECT id, ts, ts_epoch, host, source, file, line_no, SUBSTR(text, 1, 600) AS text, notes, manual FROM events WHERE id = ?",
+            "SELECT id, ts, ts_epoch, host, source, file, line_no, SUBSTR(text, 1, 600) AS text, SUBSTR(decoded_text, 1, 600) AS decoded_text, notes, manual FROM events WHERE id = ?",
             (int(event_id),),
         ).fetchone()
         if tgt_row is None:
@@ -1394,7 +1397,9 @@ class TraceGraphDB:
             for r in self.conn.execute(
                 f"""
                 SELECT id, ts, ts_epoch, host, source, file, line_no,
-                       SUBSTR(text, 1, 600) AS text, notes, manual
+                       SUBSTR(text, 1, 600) AS text,
+                       SUBSTR(decoded_text, 1, 600) AS decoded_text,
+                       notes, manual
                 FROM events
                 WHERE id IN ({ph})
                 """,
@@ -1471,6 +1476,7 @@ class TraceGraphDB:
                     "file": str(ev.get("file") or ""),
                     "line_no": int(ev.get("line_no") or 0),
                     "text": str(ev.get("text") or ""),
+                    "decoded_text": str(ev.get("decoded_text") or ""),
                     "notes": str(ev.get("notes") or ""),
                     "severity": bf["severity"] if bf else "info",
                     "rule_name": bf["rule_name"] if bf else "",
@@ -1489,9 +1495,11 @@ class TraceGraphDB:
         out_path: str = "",
         event_id: Optional[int] = None,
         event_ids: Sequence[int] = (),
+        node_id: Optional[int] = None,
+        include_decoded: bool = True,
         title: str = "",
     ) -> Dict[str, object]:
-        """Export a lead-up trace, pinned events, or full case into a clean copy-friendly report."""
+        """Export a lead-up trace, pinned events, node traces, or full case into a clean copy-friendly report."""
         norm_scope = (scope or "leadup").strip().lower()
         norm_fmt = (fmt or "typst").strip().lower()
         ext_map = {"csv": "csv", "typst": "typ", "typ": "typ", "md": "md", "markdown": "md", "json": "json"}
@@ -1526,21 +1534,91 @@ class TraceGraphDB:
             if lu is None:
                 raise ValueError(f"Event {event_id} not found")
             steps = list(lu["steps"])  # type: ignore[arg-type]
-            # Hydrate full untruncated event text for copy-friendly exports
+            # Hydrate full untruncated event text and decoded_text for copy-friendly exports
             eids = [int(s["event_id"]) for s in steps]
             if eids:
                 ph = ",".join("?" for _ in eids)
-                full_texts = {
-                    int(r["id"]): str(r["text"])
-                    for r in self.conn.execute(f"SELECT id, text FROM events WHERE id IN ({ph})", eids).fetchall()
+                full_rows = {
+                    int(r["id"]): (str(r["text"] or ""), str(r["decoded_text"] or ""))
+                    for r in self.conn.execute(
+                        f"SELECT id, text, decoded_text FROM events WHERE id IN ({ph})", eids
+                    ).fetchall()
                 }
                 for s in steps:
                     eid_s = int(s["event_id"])
-                    if eid_s in full_texts:
-                        s["text"] = full_texts[eid_s]
+                    if eid_s in full_rows:
+                        s["text"], s["decoded_text"] = full_rows[eid_s]
             tgt = lu["target"]  # type: ignore[index]
             doc_title = title or f"Event #{tgt['id']} Lead-Up Trace"  # type: ignore[index]
             subtitle = f"Target event #{tgt['id']} at {tgt.get('ts') or 'undated'} on {tgt.get('host') or '-'}"  # type: ignore[union-attr]
+        elif norm_scope == "node_traces":
+            if node_id is None:
+                raise ValueError("node_id is required for node_traces extract")
+            nrow = self._resolve_node_row(node_id)
+            if nrow is None:
+                raise ValueError(f"Node {node_id} not found")
+            nid = int(nrow["id"])
+            trace_ids = sorted(
+                {
+                    int(r[0])
+                    for r in self.conn.execute(
+                        """
+                        SELECT ts.trace_db_id FROM trace_steps ts WHERE ts.node_id = ?
+                        UNION
+                        SELECT e.trace_db_id FROM edges e WHERE e.src_node_id = ? AND e.trace_db_id IS NOT NULL
+                        UNION
+                        SELECT e.trace_db_id FROM edges e WHERE e.dst_node_id = ? AND e.trace_db_id IS NOT NULL
+                        """,
+                        (nid, nid, nid),
+                    ).fetchall()
+                }
+            )
+            if not trace_ids:
+                raise ValueError(f"No traces linked to node {nrow['node_key']}")
+            tph = ",".join("?" for _ in trace_ids)
+            tr_map = {
+                int(r["id"]): dict(r)
+                for r in self.conn.execute(f"SELECT * FROM traces WHERE id IN ({tph}) ORDER BY id ASC", trace_ids).fetchall()
+            }
+            step_rows = self.conn.execute(
+                f"""
+                SELECT ts.trace_db_id, ts.step_index, ts.stage, ts.rule_id, ts.severity, ts.summary,
+                       ts.event_id, ev.ts AS event_ts, ev.host AS event_host, ev.source AS event_source,
+                       ev.file AS event_file, ev.line_no AS event_line_no,
+                       ev.text AS event_text, ev.decoded_text AS event_decoded, ev.notes AS event_notes
+                FROM trace_steps ts
+                LEFT JOIN events ev ON ev.id = ts.event_id
+                WHERE ts.trace_db_id IN ({tph})
+                ORDER BY ts.trace_db_id ASC, ts.step_index ASC
+                """,
+                trace_ids,
+            ).fetchall()
+            for idx, r in enumerate(step_rows, 1):
+                tr = tr_map.get(int(r["trace_db_id"])) or {}
+                tcode = str(tr.get("trace_id") or f"TRACE-{r['trace_db_id']}")
+                stg = str(r["stage"] or "step")
+                steps.append(
+                    {
+                        "step_index": idx,
+                        "event_id": int(r["event_id"] or 0),
+                        "stage": stg,
+                        "reason": f"{tcode} ({stg})",
+                        "is_target": False,
+                        "ts": str(r["event_ts"] or ""),
+                        "host": str(r["event_host"] or tr.get("host") or ""),
+                        "source": str(r["event_source"] or "trace"),
+                        "file": str(r["event_file"] or ""),
+                        "line_no": int(r["event_line_no"] or 0),
+                        "text": str(r["event_text"] or r["summary"] or ""),
+                        "decoded_text": str(r["event_decoded"] or ""),
+                        "notes": str(r["event_notes"] or ""),
+                        "severity": str(r["severity"] or tr.get("severity") or "info"),
+                        "rule_name": str(r["rule_id"] or tr.get("title") or ""),
+                        "entities": str(tr.get("target") or nrow["node_key"]),
+                    }
+                )
+            doc_title = title or f"Traces for {nrow['node_key']}"
+            subtitle = f"{len(trace_ids)} trace(s), {len(steps)} step(s) linked to {nrow['node_key']}"
         elif norm_scope == "pinned":
             clean_ids = sorted({int(x) for x in event_ids if int(x) > 0})
             if not clean_ids:
@@ -1548,7 +1626,7 @@ class TraceGraphDB:
             ph = ",".join("?" for _ in clean_ids)
             rows = self.conn.execute(
                 f"""
-                SELECT id, ts, ts_epoch, host, source, file, line_no, text, notes
+                SELECT id, ts, ts_epoch, host, source, file, line_no, text, decoded_text, notes
                 FROM events
                 WHERE id IN ({ph})
                 ORDER BY (ts_epoch IS NULL) ASC, ts_epoch ASC, id ASC
@@ -1596,6 +1674,7 @@ class TraceGraphDB:
                         "file": str(r["file"] or ""),
                         "line_no": int(r["line_no"] or 0),
                         "text": str(r["text"] or ""),
+                        "decoded_text": str(r["decoded_text"] or ""),
                         "notes": str(r["notes"] or ""),
                         "severity": bf["severity"] if bf else "info",
                         "rule_name": bf["rule_name"] if bf else "",
@@ -1605,16 +1684,22 @@ class TraceGraphDB:
             doc_title = title or "Pinned Events Extract"
             subtitle = f"{len(steps)} pinned event(s) from {os.path.basename(self.db_path)}"
         else:
-            raise ValueError(f"Unsupported extract scope {scope!r} (use leadup, pinned, or case)")
+            raise ValueError(f"Unsupported extract scope {scope!r} (use leadup, node_traces, pinned, or case)")
 
         if ext == "csv":
-            trace_report.write_extract_csv(steps, abs_out)
+            trace_report.write_extract_csv(steps, abs_out, include_decoded=include_decoded)
         elif ext == "typ":
-            trace_report.write_extract_typst(steps, abs_out, title=doc_title, subtitle=subtitle)
+            trace_report.write_extract_typst(
+                steps, abs_out, title=doc_title, subtitle=subtitle, include_decoded=include_decoded
+            )
         elif ext == "md":
-            trace_report.write_extract_markdown(steps, abs_out, title=doc_title, subtitle=subtitle)
+            trace_report.write_extract_markdown(
+                steps, abs_out, title=doc_title, subtitle=subtitle, include_decoded=include_decoded
+            )
         else:
-            trace_report.write_extract_json(steps, abs_out, title=doc_title, subtitle=subtitle)
+            trace_report.write_extract_json(
+                steps, abs_out, title=doc_title, subtitle=subtitle, include_decoded=include_decoded
+            )
         return {"path": abs_out, "format": norm_fmt, "scope": norm_scope, "count": len(steps)}
 
     def list_nodes(
@@ -1792,7 +1877,9 @@ class TraceGraphDB:
                 for r in self.conn.execute(
                     """
                     SELECT DISTINCT ev.id, ev.ts, ev.host, ev.source, ev.file, ev.line_no,
-                           SUBSTR(ev.text, 1, 1000) AS text, ev.manual, ev.notes, ne.role
+                           SUBSTR(ev.text, 1, 1000) AS text,
+                           SUBSTR(ev.decoded_text, 1, 1000) AS decoded_text,
+                           ev.manual, ev.notes, ne.role
                     FROM node_events ne
                     JOIN events ev ON ev.id = ne.event_id
                     WHERE ne.node_id = ?
@@ -1822,7 +1909,9 @@ class TraceGraphDB:
                 raw_ev = self.conn.execute(
                     f"""
                     SELECT id, ts, ts_epoch, host, source, file, line_no,
-                           SUBSTR(text, 1, 1000) AS text, manual, notes
+                           SUBSTR(text, 1, 1000) AS text,
+                           SUBSTR(decoded_text, 1, 1000) AS decoded_text,
+                           manual, notes
                     FROM events
                     WHERE id IN ({ev_ph})
                     """,
@@ -1873,7 +1962,9 @@ class TraceGraphDB:
             step_rows = self.conn.execute(
                 f"""
                 SELECT ts.trace_db_id, ts.step_index, ts.stage, ts.rule_id, ts.severity, ts.summary,
-                       ev.ts AS event_ts, SUBSTR(ev.text, 1, 500) AS event_text, ev.host AS event_host
+                       ev.ts AS event_ts, SUBSTR(ev.text, 1, 500) AS event_text,
+                       SUBSTR(ev.decoded_text, 1, 1000) AS event_decoded,
+                       ev.host AS event_host
                 FROM trace_steps ts
                 LEFT JOIN events ev ON ev.id = ts.event_id
                 WHERE ts.trace_db_id IN ({placeholders})
@@ -2306,12 +2397,15 @@ def serve_rpc(db_path: str) -> int:
                     eids_raw = params.get("event_ids") or []
                     eids_list = [int(x) for x in eids_raw if x is not None]
                     ev_id_raw = params.get("event_id")
+                    node_id_raw = params.get("node_id")
                     result = db.export_extract(
                         scope=str(params.get("scope") or "leadup"),
                         fmt=str(params.get("format") or "typst"),
                         out_path=str(params.get("path") or ""),
                         event_id=int(ev_id_raw) if ev_id_raw is not None else None,
                         event_ids=eids_list,
+                        node_id=int(node_id_raw) if node_id_raw is not None else None,
+                        include_decoded=bool(params.get("include_decoded", True)),
                         title=str(params.get("title") or ""),
                     )
                 elif method == "export_outputs":

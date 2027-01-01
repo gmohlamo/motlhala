@@ -671,14 +671,20 @@ EXTRACT_CSV_COLUMNS: Tuple[str, ...] = (
     "rule",
     "entities",
     "event_text",
+    "decoded_text",
     "file",
     "line_no",
     "notes",
 )
 
 
-def write_extract_csv(steps: Sequence[Dict[str, object]], out_path: str) -> int:
-    """Write a clean RFC-4180 CSV of trace/pinned events with full untruncated event_text."""
+def write_extract_csv(
+    steps: Sequence[Dict[str, object]],
+    out_path: str,
+    *,
+    include_decoded: bool = True,
+) -> int:
+    """Write a clean RFC-4180 CSV of trace/pinned events with full untruncated event_text and decoded Base64."""
     abs_out = os.path.abspath(out_path)
     parent = os.path.dirname(abs_out)
     if parent:
@@ -688,6 +694,7 @@ def write_extract_csv(steps: Sequence[Dict[str, object]], out_path: str) -> int:
         writer.writerow(EXTRACT_CSV_COLUMNS)
         for idx, s in enumerate(steps, 1):
             rel = str(s.get("reason") or s.get("stage") or "")
+            dec = str(s.get("decoded_text") or "") if include_decoded else ""
             writer.writerow(
                 [
                     s.get("step_index", idx),
@@ -699,6 +706,7 @@ def write_extract_csv(steps: Sequence[Dict[str, object]], out_path: str) -> int:
                     str(s.get("rule_name") or ""),
                     str(s.get("entities") or ""),
                     str(s.get("text") or ""),
+                    dec,
                     str(s.get("file") or ""),
                     s.get("line_no", ""),
                     str(s.get("notes") or ""),
@@ -713,6 +721,7 @@ def write_extract_typst(
     *,
     title: str = "Motlhala Event Trace Extract",
     subtitle: str = "",
+    include_decoded: bool = True,
 ) -> str:
     """Write a pure-native Typst (.typ) report with visual timeline cards and a copyable evidence table."""
     abs_out = os.path.abspath(out_path)
@@ -720,6 +729,7 @@ def write_extract_typst(
     if parent:
         os.makedirs(parent, exist_ok=True)
 
+    has_decoded = include_decoded and any(str(s.get("decoded_text") or "").strip() for s in steps)
     hosts = sorted({str(s.get("host") or "") for s in steps if str(s.get("host") or "").strip()})
     dated = [str(s.get("ts") or "") for s in steps if str(s.get("ts") or "").strip()]
     span = f"{dated[0]} .. {dated[-1]}" if dated else "undated"
@@ -761,7 +771,7 @@ def write_extract_typst(
         '  place(top + left, polygon(fill: rgb("#64748b"), (6.5pt, 8pt), (13.5pt, 8pt), (10pt, 14pt)))',
         "}))",
         "",
-        "#let step-card(step: 1, stage: \"\", reason: \"\", ts: \"\", host: \"\", severity: \"info\", rule: \"\", entities: \"\", detail: \"\", is-target: false) = {",
+        "#let step-card(step: 1, stage: \"\", reason: \"\", ts: \"\", host: \"\", severity: \"info\", rule: \"\", entities: \"\", detail: \"\", decoded: \"\", is-target: false) = {",
         '  let accent = if is-target { rgb("#dc2626") } else { stage-color(stage) }',
         '  let bg = if is-target { rgb("#fef2f2") } else { rgb("#f8fafc") }',
         "  rect(",
@@ -780,6 +790,14 @@ def write_extract_typst(
         '      box(width: 100%, fill: rgb("#eef2f6"), radius: 3pt, inset: (x: 6pt, y: 4pt),',
         '        text(font: "Liberation Mono", size: 7.2pt, detail),',
         "      ),",
+        '      if decoded != "" {',
+        '        box(width: 100%, fill: rgb("#ecfdf5"), stroke: 0.5pt + rgb("#10b981"), radius: 3pt, inset: (x: 6pt, y: 4pt),',
+        '          stack(dir: ttb, spacing: 2pt,',
+        '            text(size: 6.5pt, weight: "bold", fill: rgb("#047857"))[[B64 DECODED]],',
+        '            text(font: "Liberation Mono", size: 7.2pt, fill: rgb("#064e3b"), decoded),',
+        "          )",
+        "        )",
+        "      },",
         "    )),",
         "  )",
         "}",
@@ -803,6 +821,7 @@ def write_extract_typst(
     )
     for i, s in enumerate(steps):
         is_tgt = bool(s.get("is_target"))
+        dec_val = str(s.get("decoded_text") or "") if include_decoded else ""
         lines.append(
             "#step-card("
             f"step: {s.get('step_index', i + 1)}, "
@@ -814,33 +833,59 @@ def write_extract_typst(
             f"rule: {_typst_str(str(s.get('rule_name') or ''), 120)}, "
             f"entities: {_typst_str(str(s.get('entities') or ''), 140)}, "
             f"detail: {_typst_str(str(s.get('text') or ''))}, "
+            f"decoded: {_typst_str(dec_val)}, "
             f"is-target: {'true' if is_tgt else 'false'}"
             ")"
         )
         if i < len(steps) - 1:
             lines.append("#flow-arrow()")
 
-    lines.extend(
-        [
-            "",
-            "== Copyable Evidence Table",
-            "",
-            "#table(",
-            "  columns: (auto, auto, auto, auto, 1fr),",
-            "  inset: 5pt,",
-            '  stroke: 0.5pt + rgb("#cbd5e1"),',
-            '  fill: (_, y) => if y == 0 { rgb("#e2e8f0") } else if calc.odd(y) { rgb("#f8fafc") } else { none },',
-            "  [*#*], [*Timestamp*], [*Host*], [*Relation*], [*Event / Command*],",
-        ]
-    )
-    for i, s in enumerate(steps, 1):
-        lines.append(
-            f"  [{s.get('step_index', i)}], "
-            f"[{_typst_str(str(s.get('ts') or 'undated'))}], "
-            f"[{_typst_str(str(s.get('host') or '-'))}], "
-            f"[{_typst_str(str(s.get('reason') or s.get('stage') or ''))}], "
-            f'[#text(font: "Liberation Mono", size: 6.8pt, {_typst_str(str(s.get("text") or ""))})],'
+    if has_decoded:
+        lines.extend(
+            [
+                "",
+                "== Copyable Evidence Table",
+                "",
+                "#table(",
+                "  columns: (auto, auto, auto, auto, 1fr, 1fr),",
+                "  inset: 5pt,",
+                '  stroke: 0.5pt + rgb("#cbd5e1"),',
+                '  fill: (_, y) => if y == 0 { rgb("#e2e8f0") } else if calc.odd(y) { rgb("#f8fafc") } else { none },',
+                "  [*#*], [*Timestamp*], [*Host*], [*Relation*], [*Event / Command*], [*Decoded Base64*],",
+            ]
         )
+        for i, s in enumerate(steps, 1):
+            dec_val = str(s.get("decoded_text") or "")
+            lines.append(
+                f"  [{s.get('step_index', i)}], "
+                f"[{_typst_str(str(s.get('ts') or 'undated'))}], "
+                f"[{_typst_str(str(s.get('host') or '-'))}], "
+                f"[{_typst_str(str(s.get('reason') or s.get('stage') or ''))}], "
+                f'[#text(font: "Liberation Mono", size: 6.8pt, {_typst_str(str(s.get("text") or ""))})], '
+                f'[#text(font: "Liberation Mono", size: 6.8pt, fill: rgb("#065f46"), {_typst_str(dec_val)})],'
+            )
+    else:
+        lines.extend(
+            [
+                "",
+                "== Copyable Evidence Table",
+                "",
+                "#table(",
+                "  columns: (auto, auto, auto, auto, 1fr),",
+                "  inset: 5pt,",
+                '  stroke: 0.5pt + rgb("#cbd5e1"),',
+                '  fill: (_, y) => if y == 0 { rgb("#e2e8f0") } else if calc.odd(y) { rgb("#f8fafc") } else { none },',
+                "  [*#*], [*Timestamp*], [*Host*], [*Relation*], [*Event / Command*],",
+            ]
+        )
+        for i, s in enumerate(steps, 1):
+            lines.append(
+                f"  [{s.get('step_index', i)}], "
+                f"[{_typst_str(str(s.get('ts') or 'undated'))}], "
+                f"[{_typst_str(str(s.get('host') or '-'))}], "
+                f"[{_typst_str(str(s.get('reason') or s.get('stage') or ''))}], "
+                f'[#text(font: "Liberation Mono", size: 6.8pt, {_typst_str(str(s.get("text") or ""))})],'
+            )
     lines.append(")")
     lines.append("")
 
@@ -855,30 +900,52 @@ def write_extract_markdown(
     *,
     title: str = "Motlhala Event Trace Extract",
     subtitle: str = "",
+    include_decoded: bool = True,
 ) -> str:
     """Write a copy-friendly Markdown table report of trace/pinned events."""
     abs_out = os.path.abspath(out_path)
     parent = os.path.dirname(abs_out)
     if parent:
         os.makedirs(parent, exist_ok=True)
+    has_decoded = include_decoded and any(str(s.get("decoded_text") or "").strip() for s in steps)
     lines: List[str] = [f"# {title}", ""]
     if subtitle:
         lines.extend([subtitle, ""])
-    lines.extend(
-        [
-            "| # | Timestamp | Host | Relation | Severity | Event / Command |",
-            "|---:|---|---|---|---|---|",
-        ]
-    )
-    for i, s in enumerate(steps, 1):
-        lines.append(
-            f"| {s.get('step_index', i)} "
-            f"| {_md_cell(str(s.get('ts') or 'undated'), 40)} "
-            f"| {_md_cell(str(s.get('host') or '-'), 40)} "
-            f"| {_md_cell(str(s.get('reason') or s.get('stage') or ''), 48)} "
-            f"| {_md_cell(str(s.get('severity') or 'info'), 16)} "
-            f"| `{_md_cell(str(s.get('text') or ''), 400)}` |"
+    if has_decoded:
+        lines.extend(
+            [
+                "| # | Timestamp | Host | Relation | Severity | Event / Command | Decoded Base64 |",
+                "|---:|---|---|---|---|---|---|",
+            ]
         )
+        for i, s in enumerate(steps, 1):
+            dec_val = str(s.get("decoded_text") or "")
+            dec_cell = f"`{_md_cell(dec_val, 400)}`" if dec_val else "-"
+            lines.append(
+                f"| {s.get('step_index', i)} "
+                f"| {_md_cell(str(s.get('ts') or 'undated'), 40)} "
+                f"| {_md_cell(str(s.get('host') or '-'), 40)} "
+                f"| {_md_cell(str(s.get('reason') or s.get('stage') or ''), 48)} "
+                f"| {_md_cell(str(s.get('severity') or 'info'), 16)} "
+                f"| `{_md_cell(str(s.get('text') or ''), 400)}` "
+                f"| {dec_cell} |"
+            )
+    else:
+        lines.extend(
+            [
+                "| # | Timestamp | Host | Relation | Severity | Event / Command |",
+                "|---:|---|---|---|---|---|",
+            ]
+        )
+        for i, s in enumerate(steps, 1):
+            lines.append(
+                f"| {s.get('step_index', i)} "
+                f"| {_md_cell(str(s.get('ts') or 'undated'), 40)} "
+                f"| {_md_cell(str(s.get('host') or '-'), 40)} "
+                f"| {_md_cell(str(s.get('reason') or s.get('stage') or ''), 48)} "
+                f"| {_md_cell(str(s.get('severity') or 'info'), 16)} "
+                f"| `{_md_cell(str(s.get('text') or ''), 400)}` |"
+            )
     lines.append("")
     with open(abs_out, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines))
@@ -891,13 +958,20 @@ def write_extract_json(
     *,
     title: str = "Motlhala Event Trace Extract",
     subtitle: str = "",
+    include_decoded: bool = True,
 ) -> str:
     """Write a structured JSON extract of trace/pinned events."""
     abs_out = os.path.abspath(out_path)
     parent = os.path.dirname(abs_out)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    payload = {"title": title, "subtitle": subtitle, "count": len(steps), "steps": list(steps)}
+    out_steps: List[Dict[str, object]] = []
+    for s in steps:
+        if include_decoded:
+            out_steps.append(dict(s))
+        else:
+            out_steps.append({k: v for k, v in s.items() if k != "decoded_text"})
+    payload = {"title": title, "subtitle": subtitle, "count": len(out_steps), "steps": out_steps}
     with open(abs_out, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=2, ensure_ascii=False)
     return abs_out

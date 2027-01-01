@@ -29,19 +29,20 @@ type GraphSummary struct {
 }
 
 type EventListItem struct {
-	ID         int    `json:"id"`
-	TS         string `json:"ts"`
-	Host       string `json:"host"`
-	Source     string `json:"source"`
-	File       string `json:"file"`
-	LineNo     int    `json:"line_no"`
-	Text       string `json:"text"`
-	Notes      string `json:"notes"`
-	Manual     int    `json:"manual"`
-	Severity   string `json:"severity"`
-	RuleName   string `json:"rule_name"`
-	Category   string `json:"category"`
-	TraceCount int    `json:"trace_count"`
+	ID          int    `json:"id"`
+	TS          string `json:"ts"`
+	Host        string `json:"host"`
+	Source      string `json:"source"`
+	File        string `json:"file"`
+	LineNo      int    `json:"line_no"`
+	Text        string `json:"text"`
+	DecodedText string `json:"decoded_text"`
+	Notes       string `json:"notes"`
+	Manual      int    `json:"manual"`
+	Severity    string `json:"severity"`
+	RuleName    string `json:"rule_name"`
+	Category    string `json:"category"`
+	TraceCount  int    `json:"trace_count"`
 }
 
 type EventListResult struct {
@@ -50,23 +51,24 @@ type EventListResult struct {
 }
 
 type LeadupStep struct {
-	StepIndex int    `json:"step_index"`
-	EventID   int    `json:"event_id"`
-	Priority  int    `json:"priority"`
-	Stage     string `json:"stage"`
-	Reason    string `json:"reason"`
-	IsTarget  bool   `json:"is_target"`
-	TS        string `json:"ts"`
-	Host      string `json:"host"`
-	Source    string `json:"source"`
-	File      string `json:"file"`
-	LineNo    int    `json:"line_no"`
-	Text      string `json:"text"`
-	Notes     string `json:"notes"`
-	Severity  string `json:"severity"`
-	RuleName  string `json:"rule_name"`
-	Category  string `json:"category"`
-	Entities  string `json:"entities"`
+	StepIndex   int    `json:"step_index"`
+	EventID     int    `json:"event_id"`
+	Priority    int    `json:"priority"`
+	Stage       string `json:"stage"`
+	Reason      string `json:"reason"`
+	IsTarget    bool   `json:"is_target"`
+	TS          string `json:"ts"`
+	Host        string `json:"host"`
+	Source      string `json:"source"`
+	File        string `json:"file"`
+	LineNo      int    `json:"line_no"`
+	Text        string `json:"text"`
+	DecodedText string `json:"decoded_text"`
+	Notes       string `json:"notes"`
+	Severity    string `json:"severity"`
+	RuleName    string `json:"rule_name"`
+	Category    string `json:"category"`
+	Entities    string `json:"entities"`
 }
 
 type EventLeadup struct {
@@ -118,27 +120,29 @@ type Edge struct {
 }
 
 type EventItem struct {
-	ID     int    `json:"id"`
-	TS     string `json:"ts"`
-	Host   string `json:"host"`
-	Source string `json:"source"`
-	File   string `json:"file"`
-	LineNo int    `json:"line_no"`
-	Text   string `json:"text"`
-	Manual int    `json:"manual"`
-	Notes  string `json:"notes"`
-	Role   string `json:"role"`
+	ID          int    `json:"id"`
+	TS          string `json:"ts"`
+	Host        string `json:"host"`
+	Source      string `json:"source"`
+	File        string `json:"file"`
+	LineNo      int    `json:"line_no"`
+	Text        string `json:"text"`
+	DecodedText string `json:"decoded_text"`
+	Manual      int    `json:"manual"`
+	Notes       string `json:"notes"`
+	Role        string `json:"role"`
 }
 
 type TraceStep struct {
-	StepIndex int    `json:"step_index"`
-	Stage     string `json:"stage"`
-	RuleID    string `json:"rule_id"`
-	Severity  string `json:"severity"`
-	Summary   string `json:"summary"`
-	EventTS   string `json:"event_ts"`
-	EventText string `json:"event_text"`
-	EventHost string `json:"event_host"`
+	StepIndex    int    `json:"step_index"`
+	Stage        string `json:"stage"`
+	RuleID       string `json:"rule_id"`
+	Severity     string `json:"severity"`
+	Summary      string `json:"summary"`
+	EventTS      string `json:"event_ts"`
+	EventText    string `json:"event_text"`
+	EventDecoded string `json:"event_decoded"`
+	EventHost    string `json:"event_host"`
 }
 
 type TraceItem struct {
@@ -396,15 +400,19 @@ func (c *RPCClient) EventLeadup(eventID int) (*EventLeadup, error) {
 	return &lu, nil
 }
 
-func (c *RPCClient) ExportExtract(scope, format, path, title string, eventID int, eventIDs []int) (ExtractResult, error) {
+func (c *RPCClient) ExportExtract(scope, format, path, title string, eventID int, eventIDs []int, nodeID int, includeDecoded bool) (ExtractResult, error) {
 	params := map[string]any{
-		"scope":  scope,
-		"format": format,
-		"path":   path,
-		"title":  title,
+		"scope":           scope,
+		"format":          format,
+		"path":            path,
+		"title":           title,
+		"include_decoded": includeDecoded,
 	}
 	if eventID > 0 {
 		params["event_id"] = eventID
+	}
+	if nodeID > 0 {
+		params["node_id"] = nodeID
 	}
 	if len(eventIDs) > 0 {
 		params["event_ids"] = eventIDs
