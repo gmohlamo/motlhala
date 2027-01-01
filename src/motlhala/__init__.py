@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from . import binlog_hunt, completion, csv_utils, log_hunt, payloads, trace_db, trace_hunt, trace_report, trace_rules
+from . import binlog_hunt, completion, csv_utils, log_hunt, payloads, trace_db, trace_hunt, trace_rebuild, trace_report, trace_rules
 from .trace_db import TraceGraphDB
 from .trace_hunt import run_trace
+from .trace_rebuild import RebuiltFile, export_rebuilt_files, reconstruct_files
 from .trace_report import render_markdown_report, render_typst_diagram, write_trace_csv
 from .trace_rules import (
     ChainNode,
@@ -69,10 +70,14 @@ __all__ = [
     "payloads",
     "trace_hunt",
     "trace_db",
+    "trace_rebuild",
     "trace_rules",
     "trace_report",
     # Trace IOC extraction & provenance
     "TraceGraphDB",
+    "RebuiltFile",
+    "reconstruct_files",
+    "export_rebuilt_files",
     "TraceEvent",
     "FindingRule",
     "SequenceStep",

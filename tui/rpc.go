@@ -131,6 +131,56 @@ type EventLeadup struct {
 	Steps       []LeadupStep  `json:"steps"`
 }
 
+type EventFindingDetail struct {
+	FindingCode string     `json:"finding_code"`
+	RuleID      string     `json:"rule_id"`
+	RuleName    string     `json:"rule_name"`
+	Category    string     `json:"category"`
+	Severity    string     `json:"severity"`
+	MatchedText string     `json:"matched_text"`
+	MitreAttack []MitreRef `json:"mitre_attack"`
+	ChainIDs    []string   `json:"chain_ids"`
+}
+
+type EventTraceRef struct {
+	TraceID  string `json:"trace_id"`
+	Kind     string `json:"kind"`
+	Title    string `json:"title"`
+	Severity string `json:"severity"`
+}
+
+type EventDetail struct {
+	Event    EventListItem        `json:"event"`
+	Findings []EventFindingDetail `json:"findings"`
+	Nodes    []Node               `json:"nodes"`
+	Traces   []EventTraceRef      `json:"traces"`
+}
+
+type RebuiltFileItem struct {
+	Key                 string   `json:"key"`
+	Host                string   `json:"host"`
+	Path                string   `json:"path"`
+	SizeBytes           int      `json:"size_bytes"`
+	SHA256              string   `json:"sha256"`
+	IsBinary            bool     `json:"is_binary"`
+	WriteCount          int      `json:"write_count"`
+	OverwrittenVersions int      `json:"overwritten_versions"`
+	FirstSeen           string   `json:"first_seen"`
+	LastSeen            string   `json:"last_seen"`
+	Methods             []string `json:"methods"`
+	MitreTactics        string   `json:"mitre_tactics"`
+	MitreTechniques     string   `json:"mitre_techniques"`
+	MitreURLs           string   `json:"mitre_urls"`
+	Preview             string   `json:"preview"`
+	EventIDs            []int    `json:"event_ids"`
+}
+
+type RebuildExportResult struct {
+	OutDir      string `json:"out_dir"`
+	Count       int    `json:"count"`
+	ManifestCSV string `json:"manifest_csv"`
+}
+
 type ExtractResult struct {
 	Path   string `json:"path"`
 	Format string `json:"format"`
@@ -493,6 +543,41 @@ func (c *RPCClient) EventLeadup(eventID int) (*EventLeadup, error) {
 		return nil, nil
 	}
 	return &lu, nil
+}
+
+func (c *RPCClient) EventDetail(eventID int) (*EventDetail, error) {
+	var det EventDetail
+	err := c.callInto("event_detail", map[string]any{"event_id": eventID}, &det)
+	if err != nil {
+		return nil, err
+	}
+	if det.Event.ID == 0 {
+		return nil, nil
+	}
+	return &det, nil
+}
+
+func (c *RPCClient) ListRebuiltFiles(hosts []string) ([]RebuiltFileItem, error) {
+	var params map[string]any
+	if len(hosts) > 0 {
+		params = map[string]any{"hosts": hosts}
+	}
+	var out []RebuiltFileItem
+	err := c.callInto("list_rebuilt_files", params, &out)
+	return out, err
+}
+
+func (c *RPCClient) ExportRebuiltFiles(outDir string, hosts, selectedKeys []string) (RebuildExportResult, error) {
+	params := map[string]any{"out_dir": outDir}
+	if len(hosts) > 0 {
+		params["hosts"] = hosts
+	}
+	if len(selectedKeys) > 0 {
+		params["selected_keys"] = selectedKeys
+	}
+	var res RebuildExportResult
+	err := c.callInto("export_rebuilt_files", params, &res)
+	return res, err
 }
 
 func (c *RPCClient) ExportExtract(scope, format, path, title string, eventID int, eventIDs []int, nodeID int, hosts []string, includeDecoded bool) (ExtractResult, error) {

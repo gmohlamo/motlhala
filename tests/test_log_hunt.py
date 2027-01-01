@@ -40,6 +40,8 @@ def build_fixtures(root: str) -> dict:
             '10.0.0.1 - - [20/Nov/2026:09:05:00 +0000] "GET /tsela.sh HTTP/1.1" 200 123\n'
             "CEF:0|Vendor|Prod|1|id|name|0| rt=1794737730000 msg=tsela_cef\n"
         )
+    fixed_ts = datetime(2026, 11, 18, 15, 0, 0, tzinfo=timezone.utc).timestamp()
+    os.utime(p_plain, (fixed_ts, fixed_ts))
 
     # 2. Compressed .gz, .bz2, .xz text logs
     p_gz = os.path.join(root, "app.log.1.gz")

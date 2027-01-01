@@ -340,29 +340,118 @@ func (a *AppState) openIOCExtractModal() {
 		safe := strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(a.MitreFilter), " ", "_"), ".", "_")
 		outPath = fmt.Sprintf("motlhala_iocs_%s.csv", safe)
 	}
-	uniqueVal := "n"
-	findingsVal := "n"
-	if a.FindingsOnly {
-		findingsVal = "y"
+	a.IOCPickerIdx = 0
+	a.IOCPickerChecks = map[string]bool{
+		"net_ip_fqdn": true,
 	}
-	b64Val := "n"
-	if a.ShowDecoded {
-		b64Val = "y"
-	}
+	a.IOCPickerPath = outPath
+	a.IOCPickerUnique = false
+	a.IOCPickerFindingsOnly = a.FindingsOnly
+	a.IOCPickerDecodeB64 = a.ShowDecoded
+	a.IOCPickerEditingPath = false
 	a.Modal = &ModalState{
 		Kind:  ModalIOCExtract,
-		Title: "Extract Specific IOCs to CSV",
-		Fields: []FormField{
-			{Label: "IOC Types", Value: "fqdn,ip"},
-			{Label: "Output CSV", Value: outPath},
-			{Label: "Unique Only", Value: uniqueVal},
-			{Label: "Findings Only", Value: findingsVal},
-			{Label: "MITRE Filter", Value: a.MitreFilter},
-			{Label: "Decode B64", Value: b64Val},
-			{Label: "Hosts", Value: strings.Join(a.FocusHosts, ",")},
-		},
-		ActiveIdx: 0,
-		Hint:      "Types: fqdn,ip,url,host,cred,artifact,network,all  Flags: y/n  Hosts: csv",
+		Title: "Extract Evidence / IOCs to CSV",
+	}
+}
+
+func (a *AppState) openEventDetailModal(rpc *RPCClient, eventID int) {
+	if eventID <= 0 {
+		return
+	}
+	var det *EventDetail
+	if rpc != nil {
+		var err error
+		det, err = rpc.EventDetail(eventID)
+		if err != nil {
+			a.StatusMsg = "Error loading event detail: " + err.Error()
+			return
+		}
+	}
+	// Fallback from in-memory Leadup/Events slice (e.g. unit tests or offline preview)
+	if det == nil {
+		if a.Leadup != nil {
+			for _, st := range a.Leadup.Steps {
+				if st.EventID == eventID {
+					det = &EventDetail{
+						Event: EventListItem{
+							ID:              st.EventID,
+							TS:              st.TS,
+							Host:            st.Host,
+							Source:          st.Source,
+							File:            st.File,
+							LineNo:          st.LineNo,
+							Text:            st.Text,
+							DecodedText:     st.DecodedText,
+							Notes:           st.Notes,
+							Severity:        st.Severity,
+							RuleName:        st.RuleName,
+							Category:        st.Category,
+							MitreTechniques: st.MitreTechniques,
+							MitreTactics:    st.MitreTactics,
+							MitreURLs:       st.MitreURLs,
+							MitreAttack:     st.MitreAttack,
+						},
+					}
+					if st.RuleName != "" || len(st.MitreAttack) > 0 {
+						det.Findings = []EventFindingDetail{{
+							RuleName:    st.RuleName,
+							Category:    st.Category,
+							Severity:    st.Severity,
+							MitreAttack: st.MitreAttack,
+						}}
+					}
+					break
+				}
+			}
+		}
+		if det == nil {
+			for _, ev := range a.Events {
+				if ev.ID == eventID {
+					det = &EventDetail{Event: ev}
+					break
+				}
+			}
+		}
+	}
+	if det == nil {
+		a.StatusMsg = fmt.Sprintf("Event #%d not found", eventID)
+		return
+	}
+	a.EventDetail = det
+	a.EventDetailScroll = 0
+	a.Modal = &ModalState{
+		Kind:  ModalEventDetail,
+		Title: fmt.Sprintf("Event #%d Detail", det.Event.ID),
+	}
+}
+
+func (a *AppState) openRebuildModal(rpc *RPCClient) {
+	var files []RebuiltFileItem
+	if rpc != nil {
+		var err error
+		files, err = rpc.ListRebuiltFiles(a.FocusHosts)
+		if err != nil {
+			a.StatusMsg = "File rebuild scan error: " + err.Error()
+			return
+		}
+	}
+	checks := make(map[string]bool, len(files))
+	for _, rf := range files {
+		checks[rf.Key] = true
+	}
+	a.RebuiltFiles = files
+	a.RebuildChecks = checks
+	a.RebuildIdx = 0
+	a.RebuildScroll = 0
+	a.RebuildPreviewScroll = 0
+	if a.RebuildOutDir == "" {
+		a.RebuildOutDir = "rebuilt_files"
+	}
+	a.RebuildEditingDir = false
+	a.Modal = &ModalState{
+		Kind:  ModalRebuildFiles,
+		Title: "Rebuild & Export Files",
 	}
 }
 
@@ -392,6 +481,242 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 	if m.Kind == ModalHelp {
 		if ke.Kind == KeyEsc || ke.Kind == KeyEnter || ke.Rune == 'q' || ke.Rune == '?' {
 			a.Modal = nil
+		}
+		return
+	}
+	if m.Kind == ModalEventDetail {
+		switch ke.Kind {
+		case KeyEsc, KeyEnter:
+			a.Modal = nil
+		case KeyUp:
+			a.EventDetailScroll = maxInt(0, a.EventDetailScroll-1)
+		case KeyDown:
+			a.EventDetailScroll++
+		case KeyPgUp, KeyCtrlU:
+			a.EventDetailScroll = maxInt(0, a.EventDetailScroll-10)
+		case KeyPgDn, KeyCtrlD:
+			a.EventDetailScroll += 10
+		case KeyHome:
+			a.EventDetailScroll = 0
+		case KeyEnd:
+			a.EventDetailScroll = 1 << 20
+		case KeyRune:
+			switch ke.Rune {
+			case 'q', 'o':
+				a.Modal = nil
+			case 'k':
+				a.EventDetailScroll = maxInt(0, a.EventDetailScroll-1)
+			case 'j':
+				a.EventDetailScroll++
+			case 'g':
+				a.EventDetailScroll = 0
+			case 'G':
+				a.EventDetailScroll = 1 << 20
+			case ' ':
+				if a.EventDetail != nil {
+					eid := a.EventDetail.Event.ID
+					if a.PinnedEvents == nil {
+						a.PinnedEvents = make(map[int]bool)
+					}
+					if a.PinnedEvents[eid] {
+						delete(a.PinnedEvents, eid)
+					} else {
+						a.PinnedEvents[eid] = true
+					}
+				}
+			case 'x':
+				a.Modal = nil
+				a.openExtractModal()
+			case 'i':
+				a.Modal = nil
+				a.openIOCExtractModal()
+			}
+		}
+		return
+	}
+	if m.Kind == ModalIOCExtract {
+		if a.IOCPickerEditingPath {
+			switch ke.Kind {
+			case KeyEsc, KeyEnter:
+				a.IOCPickerEditingPath = false
+			case KeyBackspace:
+				r := []rune(a.IOCPickerPath)
+				if len(r) > 0 {
+					a.IOCPickerPath = string(r[:len(r)-1])
+				}
+			case KeyRune:
+				if ke.Rune >= 32 {
+					a.IOCPickerPath += string(ke.Rune)
+				}
+			}
+			return
+		}
+		switch ke.Kind {
+		case KeyEsc:
+			a.Modal = nil
+		case KeyUp:
+			a.IOCPickerIdx = maxInt(0, a.IOCPickerIdx-1)
+		case KeyDown:
+			a.IOCPickerIdx = minInt(len(iocPickerOptions)-1, a.IOCPickerIdx+1)
+		case KeyRune:
+			switch ke.Rune {
+			case 'k':
+				a.IOCPickerIdx = maxInt(0, a.IOCPickerIdx-1)
+			case 'j':
+				a.IOCPickerIdx = minInt(len(iocPickerOptions)-1, a.IOCPickerIdx+1)
+			case ' ':
+				if a.IOCPickerIdx >= 0 && a.IOCPickerIdx < len(iocPickerOptions) {
+					k := iocPickerOptions[a.IOCPickerIdx].key
+					if a.IOCPickerChecks == nil {
+						a.IOCPickerChecks = make(map[string]bool)
+					}
+					a.IOCPickerChecks[k] = !a.IOCPickerChecks[k]
+				}
+			case 'a':
+				allOn := true
+				for _, opt := range iocPickerOptions {
+					if !a.IOCPickerChecks[opt.key] {
+						allOn = false
+						break
+					}
+				}
+				a.IOCPickerChecks = make(map[string]bool)
+				if !allOn {
+					for _, opt := range iocPickerOptions {
+						a.IOCPickerChecks[opt.key] = true
+					}
+				}
+			case 'u':
+				a.IOCPickerUnique = !a.IOCPickerUnique
+			case 'f':
+				a.IOCPickerFindingsOnly = !a.IOCPickerFindingsOnly
+			case 'b':
+				a.IOCPickerDecodeB64 = !a.IOCPickerDecodeB64
+			case 'e':
+				a.IOCPickerEditingPath = true
+			}
+		case KeyEnter:
+			var picked []string
+			for _, opt := range iocPickerOptions {
+				if a.IOCPickerChecks[opt.key] {
+					picked = append(picked, opt.types)
+				}
+			}
+			if len(picked) == 0 {
+				a.StatusMsg = "Select at least one IOC type (Space)"
+				return
+			}
+			outPath := strings.TrimSpace(a.IOCPickerPath)
+			if outPath == "" {
+				outPath = "motlhala_iocs.csv"
+			}
+			res, err := rpc.ExportIOCs(strings.Join(picked, ","), outPath, a.IOCPickerUnique, a.IOCPickerFindingsOnly, a.MitreFilter, a.EventQuery, a.FocusHosts, a.IOCPickerDecodeB64)
+			a.Modal = nil
+			if err != nil {
+				a.StatusMsg = "IOC extract error: " + err.Error()
+				return
+			}
+			a.StatusMsg = fmt.Sprintf("Extracted %d IOC row(s) [%s] -> %s", res.Count, strings.Join(res.IOCTypes, ","), res.Path)
+		}
+		return
+	}
+	if m.Kind == ModalRebuildFiles {
+		if a.RebuildEditingDir {
+			switch ke.Kind {
+			case KeyEsc, KeyEnter:
+				a.RebuildEditingDir = false
+			case KeyBackspace:
+				r := []rune(a.RebuildOutDir)
+				if len(r) > 0 {
+					a.RebuildOutDir = string(r[:len(r)-1])
+				}
+			case KeyRune:
+				if ke.Rune >= 32 {
+					a.RebuildOutDir += string(ke.Rune)
+				}
+			}
+			return
+		}
+		switch ke.Kind {
+		case KeyEsc:
+			a.Modal = nil
+		case KeyUp:
+			if a.RebuildIdx > 0 {
+				a.RebuildIdx--
+				a.RebuildPreviewScroll = 0
+			}
+		case KeyDown:
+			if a.RebuildIdx < len(a.RebuiltFiles)-1 {
+				a.RebuildIdx++
+				a.RebuildPreviewScroll = 0
+			}
+		case KeyPgUp, KeyCtrlU:
+			a.RebuildPreviewScroll = maxInt(0, a.RebuildPreviewScroll-6)
+		case KeyPgDn, KeyCtrlD:
+			a.RebuildPreviewScroll += 6
+		case KeyRune:
+			switch ke.Rune {
+			case 'k':
+				if a.RebuildIdx > 0 {
+					a.RebuildIdx--
+					a.RebuildPreviewScroll = 0
+				}
+			case 'j':
+				if a.RebuildIdx < len(a.RebuiltFiles)-1 {
+					a.RebuildIdx++
+					a.RebuildPreviewScroll = 0
+				}
+			case ' ':
+				if a.RebuildIdx >= 0 && a.RebuildIdx < len(a.RebuiltFiles) {
+					k := a.RebuiltFiles[a.RebuildIdx].Key
+					if a.RebuildChecks == nil {
+						a.RebuildChecks = make(map[string]bool)
+					}
+					a.RebuildChecks[k] = !a.RebuildChecks[k]
+				}
+			case 'a':
+				allOn := true
+				for _, rf := range a.RebuiltFiles {
+					if !a.RebuildChecks[rf.Key] {
+						allOn = false
+						break
+					}
+				}
+				a.RebuildChecks = make(map[string]bool)
+				if !allOn {
+					for _, rf := range a.RebuiltFiles {
+						a.RebuildChecks[rf.Key] = true
+					}
+				}
+			case 'e':
+				a.RebuildEditingDir = true
+			}
+		case KeyEnter:
+			if len(a.RebuiltFiles) == 0 {
+				a.Modal = nil
+				return
+			}
+			var keys []string
+			for _, rf := range a.RebuiltFiles {
+				if a.RebuildChecks[rf.Key] {
+					keys = append(keys, rf.Key)
+				}
+			}
+			if len(keys) == 0 {
+				a.StatusMsg = "Select at least one file (Space)"
+				return
+			}
+			outDir := strings.TrimSpace(a.RebuildOutDir)
+			if outDir == "" {
+				outDir = "rebuilt_files"
+			}
+			res, err := rpc.ExportRebuiltFiles(outDir, a.FocusHosts, keys)
+			a.Modal = nil
+			if err != nil {
+				a.StatusMsg = "File export error: " + err.Error()
+				return
+			}
+			a.StatusMsg = fmt.Sprintf("Rebuilt %d file(s) -> %s (manifest.csv)", res.Count, res.OutDir)
 		}
 		return
 	}
@@ -706,32 +1031,6 @@ func (a *AppState) submitModal(rpc *RPCClient, q *rpcQueues) {
 			return
 		}
 		a.StatusMsg = fmt.Sprintf("Extracted %d item(s) -> %s", res.Count, res.Path)
-	case ModalIOCExtract:
-		iocTypes := field(0)
-		outPath := field(1)
-		unique := strings.HasPrefix(strings.ToLower(field(2)), "y")
-		findingsOnly := strings.HasPrefix(strings.ToLower(field(3)), "y")
-		mitreFilter := field(4)
-		includeDecoded := !strings.HasPrefix(strings.ToLower(field(5)), "n")
-		var hostsFilter []string
-		for _, tok := range strings.Split(field(6), ",") {
-			if c := strings.TrimSpace(tok); c != "" {
-				hostsFilter = append(hostsFilter, c)
-			}
-		}
-		if iocTypes == "" {
-			iocTypes = "fqdn,ip"
-		}
-		if outPath == "" {
-			outPath = "motlhala_iocs.csv"
-		}
-		res, err := rpc.ExportIOCs(iocTypes, outPath, unique, findingsOnly, mitreFilter, a.EventQuery, hostsFilter, includeDecoded)
-		a.Modal = nil
-		if err != nil {
-			a.StatusMsg = "IOC extract error: " + err.Error()
-			return
-		}
-		a.StatusMsg = fmt.Sprintf("Extracted %d IOC row(s) [%s] -> %s", res.Count, strings.Join(res.IOCTypes, ","), res.Path)
 	case ModalExport:
 		format, outPath := strings.ToLower(field(0)), field(1)
 		if format == "" {
@@ -836,7 +1135,9 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				a.requestSelectedLeadup(q)
 			} else if a.FocusPane == PaneLeadup && a.Leadup != nil && a.LeadupSelIdx >= 0 && a.LeadupSelIdx < len(a.Leadup.Steps) {
 				st := a.Leadup.Steps[a.LeadupSelIdx]
-				if !st.IsTarget {
+				if st.IsTarget {
+					a.openEventDetailModal(rpc, st.EventID)
+				} else {
 					a.jumpToEventID(st.EventID, true, q)
 				}
 			}
@@ -1005,6 +1306,20 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			a.openIOCExtractModal()
 		case 'H':
 			a.openHostPickerModal()
+		case 'R':
+			a.openRebuildModal(rpc)
+		case 'o':
+			if a.ActiveView == ViewEvents {
+				evID := 0
+				if a.FocusPane == PaneLeadup && a.Leadup != nil && a.LeadupSelIdx >= 0 && a.LeadupSelIdx < len(a.Leadup.Steps) {
+					evID = a.Leadup.Steps[a.LeadupSelIdx].EventID
+				} else if len(a.Events) > 0 && a.SelectedEventIdx >= 0 && a.SelectedEventIdx < len(a.Events) {
+					evID = a.Events[a.SelectedEventIdx].ID
+				}
+				if evID > 0 {
+					a.openEventDetailModal(rpc, evID)
+				}
+			}
 		case 'B':
 			a.ShowDecoded = !a.ShowDecoded
 			a.cachedInspLines = nil

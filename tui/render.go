@@ -79,6 +79,8 @@ const (
 	ModalExtract
 	ModalIOCExtract
 	ModalHostPicker
+	ModalEventDetail
+	ModalRebuildFiles
 	ModalConfirmDelete
 	ModalHelp
 )
@@ -142,6 +144,28 @@ type AppState struct {
 	HostPickerIdx    int
 	HostPickerScroll int
 	HostPickerDraft  map[string]bool
+
+	// Full event detail modal state
+	EventDetail       *EventDetail
+	EventDetailScroll int
+
+	// Interactive IOC checkbox picker state
+	IOCPickerIdx          int
+	IOCPickerChecks       map[string]bool
+	IOCPickerPath         string
+	IOCPickerUnique       bool
+	IOCPickerFindingsOnly bool
+	IOCPickerDecodeB64    bool
+	IOCPickerEditingPath  bool
+
+	// File reconstruction modal state
+	RebuiltFiles         []RebuiltFileItem
+	RebuildIdx           int
+	RebuildScroll        int
+	RebuildChecks        map[string]bool
+	RebuildOutDir        string
+	RebuildEditingDir    bool
+	RebuildPreviewScroll int
 
 	// Graph explorer view state
 	Nodes           []Node
@@ -658,6 +682,46 @@ func wrapRunes(s string, maxW, maxLines int) []string {
 	return out
 }
 
+func wrapMultiline(s string, maxW, maxTotalLines int) []string {
+	if maxW <= 0 || maxTotalLines <= 0 {
+		return nil
+	}
+	rawLines := strings.Split(s, "\n")
+	var out []string
+	for li, raw := range rawLines {
+		raw = strings.TrimSuffix(raw, "\r")
+		clean := sanitizeOneLine(raw)
+		r := []rune(clean)
+		if len(r) == 0 {
+			if len(out) >= maxTotalLines {
+				break
+			}
+			out = append(out, "")
+			continue
+		}
+		for i := 0; i < len(r); i += maxW {
+			end := i + maxW
+			if end > len(r) {
+				end = len(r)
+			}
+			if len(out) == maxTotalLines-1 && (end < len(r) || li < len(rawLines)-1) {
+				if maxW > 3 {
+					lim := minInt(end, i+maxW-3)
+					out = append(out, string(r[i:lim])+"...")
+				} else {
+					out = append(out, string(r[i:end]))
+				}
+				return out
+			}
+			out = append(out, string(r[i:end]))
+			if len(out) >= maxTotalLines {
+				return out
+			}
+		}
+	}
+	return out
+}
+
 func (a *AppState) buildInspectorLines(width int) []string {
 	if a.cachedInspLines != nil &&
 		a.cachedInspDetail == a.Detail &&
@@ -1049,7 +1113,7 @@ func renderEventsView(a *AppState, w, bodyH int) []string {
 
 	// --- Bottom Panel: Lead-Up Trace ---
 	luTitle := "Lead-Up Trace"
-	luRight := "Enter:jump  b:back  Space:pin  x:extract"
+	luRight := "Enter:inspect/jump  o:open  Space:pin  x:extract"
 	if a.LoadingLeadupID != 0 {
 		luTitle = fmt.Sprintf("Loading trace for event #%d...", a.LoadingLeadupID)
 	} else if a.Leadup != nil {
@@ -1675,23 +1739,30 @@ func RenderScreen(a *AppState, w, h int) string {
 	if foot == "" {
 		if a.ActiveView == ViewEvents {
 			if a.MitreFilter != "" {
-				foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  M:clear ATT&CK  Enter:trace  Space:pin  B:b64  x:extract  i:IOCs  ?:help  q:quit "
+				foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  M:clear  Enter:inspect/jump  o:open  Space:pin  x:extract  i:IOCs  R:rebuild  q:quit "
 			} else {
-				foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  Enter:trace/jump  Space:pin  B:b64  /:search  x:extract  i:IOCs  ?:help  q:quit "
+				foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  Enter:trace/inspect  o:open  Space:pin  x:extract  i:IOCs  R:rebuild  ?:help  q:quit "
 			}
 		} else if a.ActiveView == ViewMitre {
-			foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  Tab:pane  Enter:filter Events  F:filter Tactic  i:IOCs  r:reload  ?:help  q:quit "
+			foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  Tab:pane  Enter:filter Events  F:tactic  i:IOCs  R:rebuild  ?:help  q:quit "
 		} else {
-			foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  Tab:pane  Enter:pivot  c:type  B:b64  a/e/v/t/p/n/d  x:extract  i:IOCs  q:quit "
+			foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  Tab:pane  Enter:pivot  c:type  B:b64  x:extract  i:IOCs  R:rebuild  ?:help  q:quit "
 		}
 	}
 	sb.WriteString(fmt.Sprintf("\x1b[%d;1H", h))
 	sb.WriteString(ansiBgFoot + padRunes(foot, w) + ansiReset + "\x1b[K")
 
 	if a.Modal != nil {
-		if a.Modal.Kind == ModalHostPicker {
+		switch a.Modal.Kind {
+		case ModalHostPicker:
 			renderHostPickerModal(&sb, a, w, h)
-		} else {
+		case ModalEventDetail:
+			renderEventDetailModal(&sb, a, w, h)
+		case ModalIOCExtract:
+			renderIOCPickerModal(&sb, a, w, h)
+		case ModalRebuildFiles:
+			renderRebuildModal(&sb, a, w, h)
+		default:
 			renderModal(&sb, a.Modal, w, h)
 		}
 	}
@@ -1726,7 +1797,9 @@ func renderModal(sb *strings.Builder, m *ModalState, w, h int) {
 			"  B              Toggle decoded Base64 payload display (Traces/Events/Lead-Up)",
 			"  /              Search full DB (events in [1], nodes in [2])",
 			"  x              Extract (leadup / pinned / node_traces / case) to Typst/CSV",
-			"  i              Extract specific IOCs (fqdn, ip, url, host, cred, artifact) to CSV",
+			"  i              Interactive IOC picker (IPs/FQDNs + scope, Cred Access, Artefacts)",
+			"  R              Reconstruct & export files written in logs (echo/b64/heredoc/PS)",
+			"  o / Enter      Open full Event Detail inspector (TARGET or any event)",
 			"",
 			ansiBold + ansiAccent + "Graph Authoring ([2] Graph Explorer):" + ansiReset,
 			"  a node  e edge  v event  t trace  p path  n note  d delete  r reload  q quit",
@@ -1766,6 +1839,329 @@ func renderModal(sb *strings.Builder, m *ModalState, w, h int) {
 	}
 	writeAt(top+2+len(content), left, ansiBgBox+ansiAccent+"│"+ansiReset+ansiBgBox+strings.Repeat(" ", inner)+ansiAccent+"│"+ansiReset)
 	writeAt(top+3+len(content), left, ansiBgBox+ansiAccent+"╰"+strings.Repeat("─", inner)+"╯"+ansiReset)
+}
+
+type iocOption struct {
+	key   string
+	label string
+	types string
+}
+
+var iocPickerOptions = []iocOption{
+	{key: "net_ip_fqdn", label: "IPs & FQDNs (with internet/internal IP scope)", types: "fqdn,ip"},
+	{key: "cred_access", label: "Credential Access (secrets & cred-access hits)", types: "cred_access"},
+	{key: "artifact", label: "File Artefacts (paths, scripts, archives, configs)", types: "artifact"},
+	{key: "url", label: "URLs (http/https/ftp/db endpoints)", types: "url"},
+	{key: "host", label: "Short Remote Hostnames (dc01, db01...)", types: "host"},
+}
+
+func renderEventDetailModal(sb *strings.Builder, a *AppState, w, h int) {
+	det := a.EventDetail
+	if det == nil {
+		return
+	}
+	ev := det.Event
+	boxW := minInt(w-4, 114)
+	if boxW < 46 {
+		boxW = 46
+	}
+	boxH := minInt(h-2, maxInt(14, h-4))
+	innerW := boxW - 4
+
+	var lines []string
+	meta1 := fmt.Sprintf("Host: %s  │  Time: %s  │  Source: %s", emptyDash(ev.Host), emptyDash(ev.TS), emptyDash(ev.Source))
+	lines = append(lines, ansiCyan+clipRunes(meta1, innerW)+ansiReset)
+	loc := fmt.Sprintf("File: %s:%d", emptyDash(ev.File), ev.LineNo)
+	if a.PinnedEvents[ev.ID] {
+		loc += "  [PINNED]"
+	}
+	lines = append(lines, ansiMuted+clipRunes(loc, innerW)+ansiReset)
+	lines = append(lines, ansiBorder+strings.Repeat("─", innerW)+ansiReset)
+
+	if len(det.Findings) > 0 {
+		lines = append(lines, ansiBold+ansiOrange+fmt.Sprintf("Matched Findings (%d):", len(det.Findings))+ansiReset)
+		for _, f := range det.Findings {
+			badge, bCol := sevBadge(f.Severity)
+			lines = append(lines, fmt.Sprintf(" %s%s%s %s (%s)", bCol, badge, ansiReset, clipRunes(f.RuleName, maxInt(10, innerW-20)), sanitizeOneLine(f.RuleID)))
+			if f.MatchedText != "" {
+				lines = append(lines, ansiMuted+"   match: "+clipRunes(f.MatchedText, maxInt(10, innerW-10))+ansiReset)
+			}
+			for _, mr := range f.MitreAttack {
+				attLine := fmt.Sprintf("%s %s (%s) — %s", mr.ID, mr.Name, mr.Tactic, mr.URL)
+				lines = append(lines, ansiMagenta+"   [ATT&CK] "+clipRunes(attLine, maxInt(10, innerW-13))+ansiReset)
+			}
+		}
+		lines = append(lines, "")
+	}
+
+	if len(det.Nodes) > 0 {
+		var ns []string
+		for _, n := range det.Nodes {
+			ns = append(ns, n.NodeType+":"+n.Label)
+		}
+		lines = append(lines, ansiBold+ansiCyan+"Linked Entities:"+ansiReset)
+		for _, wl := range wrapRunes(strings.Join(ns, " · "), maxInt(10, innerW-2), 4) {
+			lines = append(lines, "  "+wl)
+		}
+		lines = append(lines, "")
+	}
+
+	if len(det.Traces) > 0 {
+		var ts []string
+		for _, tr := range det.Traces {
+			ts = append(ts, fmt.Sprintf("%s (%s)", tr.TraceID, tr.Title))
+		}
+		lines = append(lines, ansiBold+ansiMagenta+"Traces:"+ansiReset)
+		for _, wl := range wrapRunes(strings.Join(ts, " · "), maxInt(10, innerW-2), 3) {
+			lines = append(lines, "  "+wl)
+		}
+		lines = append(lines, "")
+	}
+
+	lines = append(lines, ansiBold+ansiWhite+"Full Event Text:"+ansiReset)
+	for _, wl := range wrapMultiline(ev.Text, maxInt(10, innerW-2), 2000) {
+		lines = append(lines, "  "+wl)
+	}
+
+	if ev.DecodedText != "" {
+		lines = append(lines, "", ansiBold+ansiGreen+"Decoded Base64 Payload:"+ansiReset)
+		for _, wl := range wrapMultiline(ev.DecodedText, maxInt(10, innerW-2), 2000) {
+			lines = append(lines, ansiGreen+"  "+wl+ansiReset)
+		}
+	}
+
+	if ev.Notes != "" {
+		lines = append(lines, "", ansiBold+ansiMagenta+"Notes:"+ansiReset)
+		for _, wl := range wrapMultiline(ev.Notes, maxInt(10, innerW-2), 500) {
+			lines = append(lines, ansiMagenta+"  "+wl+ansiReset)
+		}
+	}
+
+	vis := maxInt(3, boxH-5)
+	maxScroll := maxInt(0, len(lines)-vis)
+	if a.EventDetailScroll > maxScroll {
+		a.EventDetailScroll = maxScroll
+	}
+	if a.EventDetailScroll < 0 {
+		a.EventDetailScroll = 0
+	}
+
+	top := maxInt(1, (h-boxH)/2)
+	left := maxInt(2, (w-boxW)/2)
+	inner := boxW - 2
+	title := fmt.Sprintf(" Event #%d Detail ", ev.ID)
+	scrollInfo := fmt.Sprintf(" %d/%d ", a.EventDetailScroll+1, maxInt(1, len(lines)))
+	dash := maxInt(0, inner-1-len([]rune(title))-len([]rune(scrollInfo)))
+
+	writeAt := func(row, col int, s string) {
+		sb.WriteString(fmt.Sprintf("\x1b[%d;%dH%s", row, col, s))
+	}
+	writeAt(top, left, ansiBgBox+ansiAccent+"╭─"+ansiBold+title+ansiReset+ansiBgBox+ansiAccent+strings.Repeat("─", dash)+ansiMuted+scrollInfo+ansiReset+ansiBgBox+ansiAccent+"╮"+ansiReset)
+	for r := 0; r < vis; r++ {
+		idx := a.EventDetailScroll + r
+		ln := ""
+		if idx < len(lines) {
+			ln = lines[idx]
+		}
+		writeAt(top+1+r, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ln, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	}
+	writeAt(top+1+vis, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ansiBorder+strings.Repeat("─", innerW)+ansiReset, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	foot := "Up/Down/PgUp/PgDn:scroll  Space:pin  x:extract  i:IOCs  Esc:close"
+	writeAt(top+2+vis, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ansiMuted+foot+ansiReset, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	writeAt(top+3+vis, left, ansiBgBox+ansiAccent+"╰"+strings.Repeat("─", inner)+"╯"+ansiReset)
+}
+
+func renderIOCPickerModal(sb *strings.Builder, a *AppState, w, h int) {
+	boxW := minInt(w-6, 76)
+	if boxW < 46 {
+		boxW = 46
+	}
+	innerW := boxW - 4
+	hostsTxt := "ALL HOSTS"
+	if len(a.FocusHosts) > 0 {
+		hostsTxt = strings.Join(a.FocusHosts, ", ")
+	}
+	mitreTxt := "NONE"
+	if a.MitreFilter != "" {
+		mitreTxt = a.MitreFilter
+	}
+	yn := func(b bool) string {
+		if b {
+			return "ON"
+		}
+		return "OFF"
+	}
+
+	var content []string
+	filterHdr := fmt.Sprintf("Hosts: %s  │  MITRE: %s", hostsTxt, mitreTxt)
+	if q := strings.TrimSpace(a.EventQuery); q != "" {
+		filterHdr += fmt.Sprintf("  │  Query: %s", q)
+	}
+	content = append(content, ansiCyan+clipRunes(filterHdr, innerW)+ansiReset)
+	content = append(content, ansiBorder+strings.Repeat("─", innerW)+ansiReset)
+	for i, opt := range iocPickerOptions {
+		checked := a.IOCPickerChecks[opt.key]
+		chk := "[ ]"
+		if checked {
+			chk = "[✓]"
+		}
+		raw := fmt.Sprintf(" %s %s", chk, opt.label)
+		if i == a.IOCPickerIdx && !a.IOCPickerEditingPath {
+			content = append(content, ansiBgSel+padRunes("▸"+raw[1:], innerW)+ansiReset)
+		} else if checked {
+			content = append(content, ansiGreen+padRunes(raw, innerW)+ansiReset)
+		} else {
+			content = append(content, padRunes(raw, innerW))
+		}
+	}
+	content = append(content, ansiBorder+strings.Repeat("─", innerW)+ansiReset)
+	pathLine := fmt.Sprintf("Output CSV: %s", a.IOCPickerPath)
+	if a.IOCPickerEditingPath {
+		content = append(content, ansiReverse+padRunes("▸ "+pathLine, innerW)+ansiReset)
+	} else {
+		content = append(content, ansiWhite+clipRunes(pathLine+"  (e:edit)", innerW)+ansiReset)
+	}
+	optsLine := fmt.Sprintf("u:Unique[%s]  f:FindingsOnly[%s]  b:DecodeB64[%s]", yn(a.IOCPickerUnique), yn(a.IOCPickerFindingsOnly), yn(a.IOCPickerDecodeB64))
+	content = append(content, ansiYellow+clipRunes(optsLine, innerW)+ansiReset)
+	content = append(content, "", ansiMuted+clipRunes("Space:toggle  a:all  e:path  u/f/b:opts  Enter:extract CSV  Esc:cancel", innerW)+ansiReset)
+
+	boxH := len(content) + 4
+	top := maxInt(2, (h-boxH)/2)
+	left := maxInt(2, (w-boxW)/2)
+	inner := boxW - 2
+	title := " Extract Evidence / IOCs to CSV "
+	dash := maxInt(0, inner-1-len([]rune(title)))
+
+	writeAt := func(row, col int, s string) {
+		sb.WriteString(fmt.Sprintf("\x1b[%d;%dH%s", row, col, s))
+	}
+	writeAt(top, left, ansiBgBox+ansiAccent+"╭─"+ansiBold+title+ansiReset+ansiBgBox+ansiAccent+strings.Repeat("─", dash)+"╮"+ansiReset)
+	writeAt(top+1, left, ansiBgBox+ansiAccent+"│"+ansiReset+ansiBgBox+strings.Repeat(" ", inner)+ansiAccent+"│"+ansiReset)
+	for i, ln := range content {
+		writeAt(top+2+i, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ln, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	}
+	writeAt(top+2+len(content), left, ansiBgBox+ansiAccent+"│"+ansiReset+ansiBgBox+strings.Repeat(" ", inner)+ansiAccent+"│"+ansiReset)
+	writeAt(top+3+len(content), left, ansiBgBox+ansiAccent+"╰"+strings.Repeat("─", inner)+"╯"+ansiReset)
+}
+
+func renderRebuildModal(sb *strings.Builder, a *AppState, w, h int) {
+	boxW := minInt(w-4, 114)
+	if boxW < 52 {
+		boxW = 52
+	}
+	boxH := minInt(h-2, maxInt(16, h-4))
+	innerW := boxW - 4
+	listH := minInt(8, maxInt(3, (boxH-8)/2))
+	prevH := maxInt(3, boxH-8-listH)
+
+	if a.RebuildIdx < a.RebuildScroll {
+		a.RebuildScroll = a.RebuildIdx
+	}
+	if a.RebuildIdx >= a.RebuildScroll+listH {
+		a.RebuildScroll = a.RebuildIdx - listH + 1
+	}
+	if a.RebuildScroll < 0 {
+		a.RebuildScroll = 0
+	}
+
+	selCount := 0
+	for _, rf := range a.RebuiltFiles {
+		if a.RebuildChecks[rf.Key] {
+			selCount++
+		}
+	}
+
+	var lines []string
+	hdr := fmt.Sprintf("Reconstructed: %d file(s)  │  Selected: %d  │  Out: %s", len(a.RebuiltFiles), selCount, a.RebuildOutDir)
+	if a.RebuildEditingDir {
+		lines = append(lines, ansiReverse+padRunes("▸ Out Dir: "+a.RebuildOutDir, innerW)+ansiReset)
+	} else {
+		lines = append(lines, ansiCyan+clipRunes(hdr, innerW)+ansiReset)
+	}
+	lines = append(lines, ansiBorder+strings.Repeat("─", innerW)+ansiReset)
+
+	if len(a.RebuiltFiles) == 0 {
+		lines = append(lines, ansiMuted+"No file writes detected (echo/printf/base64 -d/xxd -r/heredoc/PowerShell)."+ansiReset)
+		for len(lines) < 2+listH {
+			lines = append(lines, "")
+		}
+	} else {
+		for r := 0; r < listH; r++ {
+			idx := a.RebuildScroll + r
+			if idx >= len(a.RebuiltFiles) {
+				lines = append(lines, "")
+				continue
+			}
+			rf := a.RebuiltFiles[idx]
+			chk := "[ ]"
+			if a.RebuildChecks[rf.Key] {
+				chk = "[✓]"
+			}
+			binTag := ""
+			if rf.IsBinary {
+				binTag = " BIN"
+			}
+			meta := fmt.Sprintf("%dB · %dw%s · %s", rf.SizeBytes, rf.WriteCount, binTag, strings.Join(rf.Methods, ","))
+			nameW := maxInt(12, innerW-len(meta)-8)
+			rowTxt := fmt.Sprintf(" %s %s %s", chk, padRunes(rf.Host+":"+rf.Path, nameW), meta)
+			if idx == a.RebuildIdx && !a.RebuildEditingDir {
+				lines = append(lines, ansiBgSel+padRunes("▸"+rowTxt[1:], innerW)+ansiReset)
+			} else if a.RebuildChecks[rf.Key] {
+				lines = append(lines, ansiGreen+padRunes(rowTxt, innerW)+ansiReset)
+			} else {
+				lines = append(lines, padRunes(rowTxt, innerW))
+			}
+		}
+	}
+
+	lines = append(lines, ansiBorder+strings.Repeat("─", innerW)+ansiReset)
+	var prevLines []string
+	if len(a.RebuiltFiles) > 0 && a.RebuildIdx >= 0 && a.RebuildIdx < len(a.RebuiltFiles) {
+		sel := a.RebuiltFiles[a.RebuildIdx]
+		prevLines = append(prevLines, ansiMuted+clipRunes(fmt.Sprintf("SHA256: %s  │  %s .. %s", sel.SHA256, emptyDash(sel.FirstSeen), emptyDash(sel.LastSeen)), innerW)+ansiReset)
+		if sel.MitreTechniques != "" {
+			prevLines = append(prevLines, ansiMagenta+clipRunes("[ATT&CK] "+sel.MitreTechniques, innerW)+ansiReset)
+		}
+		for _, wl := range wrapMultiline(sel.Preview, maxInt(10, innerW-2), 2000) {
+			prevLines = append(prevLines, ansiWhite+" "+wl+ansiReset)
+		}
+	} else {
+		prevLines = append(prevLines, ansiMuted+"No file selected."+ansiReset)
+	}
+	maxPrevScroll := maxInt(0, len(prevLines)-prevH)
+	if a.RebuildPreviewScroll > maxPrevScroll {
+		a.RebuildPreviewScroll = maxPrevScroll
+	}
+	if a.RebuildPreviewScroll < 0 {
+		a.RebuildPreviewScroll = 0
+	}
+	for r := 0; r < prevH; r++ {
+		pIdx := a.RebuildPreviewScroll + r
+		if pIdx < len(prevLines) {
+			lines = append(lines, prevLines[pIdx])
+		} else {
+			lines = append(lines, "")
+		}
+	}
+
+	top := maxInt(1, (h-boxH)/2)
+	left := maxInt(2, (w-boxW)/2)
+	inner := boxW - 2
+	title := " Rebuild & Export Files from Logs "
+	dash := maxInt(0, inner-1-len([]rune(title)))
+
+	writeAt := func(row, col int, s string) {
+		sb.WriteString(fmt.Sprintf("\x1b[%d;%dH%s", row, col, s))
+	}
+	writeAt(top, left, ansiBgBox+ansiAccent+"╭─"+ansiBold+title+ansiReset+ansiBgBox+ansiAccent+strings.Repeat("─", dash)+"╮"+ansiReset)
+	for i, ln := range lines {
+		writeAt(top+1+i, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ln, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	}
+	footRow := top + 1 + len(lines)
+	writeAt(footRow, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ansiBorder+strings.Repeat("─", innerW)+ansiReset, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	foot := "Space:toggle  a:all  PgUp/PgDn:preview  e:out dir  Enter:export (0644)  Esc:close"
+	writeAt(footRow+1, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ansiMuted+foot+ansiReset, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	writeAt(footRow+2, left, ansiBgBox+ansiAccent+"╰"+strings.Repeat("─", inner)+"╯"+ansiReset)
 }
 
 func renderHostPickerModal(sb *strings.Builder, a *AppState, w, h int) {

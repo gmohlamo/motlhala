@@ -16,7 +16,7 @@ import subprocess
 import sys
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from . import csv_utils, log_hunt, mitre_attack, payloads, trace_db, trace_report, trace_rules
+from . import csv_utils, log_hunt, mitre_attack, payloads, trace_db, trace_rebuild, trace_report, trace_rules
 from .progress import ProgressReporter, format_bytes
 from .trace_rules import (
     SEVERITY_RANK,
@@ -62,7 +62,7 @@ _RE_STANDALONE_FQDN = re.compile(
     r"(?![A-Za-z0-9_-])"
 )
 
-CANONICAL_IOC_TYPES: Tuple[str, ...] = ("fqdn", "ip", "url", "host", "cred", "artifact")
+CANONICAL_IOC_TYPES: Tuple[str, ...] = ("fqdn", "ip", "url", "host", "cred", "cred_access", "artifact")
 IOC_TYPE_ALIASES: Dict[str, Tuple[str, ...]] = {
     "fqdn": ("fqdn",),
     "fqdns": ("fqdn",),
@@ -80,6 +80,9 @@ IOC_TYPE_ALIASES: Dict[str, Tuple[str, ...]] = {
     "creds": ("cred",),
     "credential": ("cred",),
     "credentials": ("cred",),
+    "cred_access": ("cred_access",),
+    "credential_access": ("cred_access",),
+    "credentials_access": ("cred_access",),
     "artifact": ("artifact",),
     "artifacts": ("artifact",),
     "file": ("artifact",),
@@ -87,6 +90,39 @@ IOC_TYPE_ALIASES: Dict[str, Tuple[str, ...]] = {
     "network": ("fqdn", "ip", "url"),
     "all": CANONICAL_IOC_TYPES,
 }
+
+_NET_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+_NET_TEST_NETS = (
+    ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("198.51.100.0/24"),
+    ipaddress.ip_network("203.0.113.0/24"),
+    ipaddress.ip_network("2001:db8::/32"),
+)
+
+
+def classify_ip_scope(value: str) -> str:
+    """Classify an IP address as internet-exposed (public/test-net) or internal."""
+    try:
+        ip = ipaddress.ip_address((value or "").strip())
+    except ValueError:
+        return ""
+    if ip.is_loopback:
+        return "internal (loopback)"
+    if ip.is_link_local:
+        return "internal (link-local)"
+    if ip.is_multicast:
+        return "internal (multicast)"
+    if ip.is_unspecified:
+        return "internal (unspecified)"
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _NET_CGNAT:
+        return "internal (cgnat)"
+    if any(ip in net for net in _NET_TEST_NETS):
+        return "internet (test-net)"
+    if ip.is_global:
+        return "internet (public)"
+    if ip.is_private:
+        return "internal (private)"
+    return "internal (reserved)"
 
 _NON_FQDN_EXTS: Set[str] = {
     "py", "sh", "ps1", "bat", "cmd", "exe", "dll", "sys", "so", "dylib", "bin", "elf",
@@ -378,6 +414,8 @@ def extract_ioc_rows(
                 seen_pairs.add(norm_k)
                 found_pairs.append((itype, clean))
 
+        wanted_set = set(wanted)
+        emitted_cred_vals: Set[str] = set()
         for itype in wanted:
             if itype in ("fqdn", "ip", "url", "host"):
                 for v in _dedupe_preserve(net_iocs.get(itype, [])):
@@ -385,7 +423,26 @@ def extract_ioc_rows(
             elif itype == "cred":
                 creds = _dedupe_preserve(ent_creds + extract_creds_from_text(scan_text, redact=redact_creds))
                 for v in creds:
+                    emitted_cred_vals.add(v.strip().lower())
                     _add_pair("cred", v)
+            elif itype == "cred_access":
+                if "cred" not in wanted_set:
+                    creds = _dedupe_preserve(ent_creds + extract_creds_from_text(scan_text, redact=redact_creds))
+                    for v in creds:
+                        _add_pair("cred_access", v)
+                for ef in ev_findings:
+                    if ef.category in ("credential_access", "compromised_cred"):
+                        val = (ef.matched_text or ef.rule_name).strip()
+                        val_low = val.lower()
+                        is_dup = "cred" in wanted_set and (
+                            val_low in emitted_cred_vals
+                            or (
+                                ef.category == "compromised_cred"
+                                and any(cv and cv in val_low for cv in emitted_cred_vals)
+                            )
+                        )
+                        if val and not is_dup:
+                            _add_pair("cred_access", val)
             elif itype == "artifact":
                 arts = _dedupe_preserve(ent_arts + extract_artifacts_from_text(scan_text))
                 for v in arts:
@@ -407,10 +464,12 @@ def extract_ioc_rows(
         for itype, ival in found_pairs:
             s_key = (itype, ival.lower())
             st = stats.get(s_key)
+            ip_scope_val = classify_ip_scope(ival) if itype == "ip" else ""
             if st is None:
                 st = {
                     "ioc_type": itype,
                     "ioc_value": ival,
+                    "ip_scope": ip_scope_val,
                     "first_seen": ev.ts,
                     "last_seen": ev.ts,
                     "hit_count": 0,
@@ -454,6 +513,7 @@ def extract_ioc_rows(
                     "ts": ev.ts,
                     "ioc_type": itype,
                     "ioc_value": ival,
+                    "ip_scope": ip_scope_val,
                     "_key": s_key,
                     "source_host": ev.host,
                     "source": ev.source,
@@ -480,6 +540,7 @@ def extract_ioc_rows(
                 {
                     "ioc_type": str(st["ioc_type"]),
                     "ioc_value": str(st["ioc_value"]),
+                    "ip_scope": str(st.get("ip_scope") or ""),
                     "first_seen": str(st["first_seen"] or ""),
                     "last_seen": str(st["last_seen"] or ""),
                     "hit_count": int(st["hit_count"]),
@@ -1841,7 +1902,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="TYPES",
-        help="Extract specific IOC types to a dedicated CSV (comma-separated or repeatable: fqdn, ip, url, host, cred, artifact, network, all).",
+        help="Extract specific IOC types to a dedicated CSV (comma-separated or repeatable: fqdn, ip, url, host, cred, cred_access, artifact, network, all).",
     )
     parser.add_argument(
         "--extract-out",
@@ -1858,6 +1919,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--extract-findings-only",
         action="store_true",
         help="Only extract IOCs from events that matched a detection rule.",
+    )
+    parser.add_argument(
+        "--rebuild-files",
+        dest="rebuild_dir",
+        default=None,
+        metavar="DIR",
+        help="Reconstruct files written in logs (echo/base64/heredoc/PowerShell) and export them + manifest.csv into DIR.",
     )
     parser.add_argument("--typst", dest="typst_out", default=None, metavar="PATH", help="Write pure-native Typst (.typ) event-chain diagram.")
     parser.add_argument("--typst-style", dest="typst_style", default=None, metavar="PATH", help="Custom Typst style override file imported by the generated diagram.")
@@ -2162,7 +2230,7 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                 )
                 did_action = True
 
-            if args.graph_summary or (not did_action and not args.pivot and not args.path_from and not args.tui and not args.extract and not any((args.csv_out, args.typst_out, args.md_out, args.json_out))):
+            if args.graph_summary or (not did_action and not args.pivot and not args.path_from and not args.tui and not args.extract and not args.rebuild_dir and not any((args.csv_out, args.typst_out, args.md_out, args.json_out))):
                 prog.clear()
                 s = db.get_graph_summary(hosts=only_hosts)
                 print(f"Case Graph: {s['db_path']}")
@@ -2240,6 +2308,16 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                 if not args.quiet:
                     print(
                         f"Extracted {res_ioc['count']:,} IOC row(s) [{','.join(res_ioc['ioc_types'])}] -> {res_ioc['path']}",
+                        file=sys.stderr,
+                    )
+                did_action = True
+
+            if args.rebuild_dir:
+                res_rb = db.export_rebuilt_files(args.rebuild_dir, hosts=only_hosts)
+                prog.clear()
+                if not args.quiet:
+                    print(
+                        f"Rebuilt {res_rb['count']:,} file(s) -> {res_rb['out_dir']} (manifest: {res_rb['manifest_csv']})",
                         file=sys.stderr,
                     )
                 did_action = True
@@ -2359,7 +2437,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     only_hosts = _parse_col_list(args.only_hosts)
     event_cols = _parse_col_list(args.event_cols)
     csv_out = args.csv_out
-    if not any((csv_out, args.typst_out, args.md_out, args.json_out)) and not extract_types:
+    if not any((csv_out, args.typst_out, args.md_out, args.json_out)) and not extract_types and not args.rebuild_dir:
         csv_out = "motlhala_trace.csv"
 
     prog = ProgressReporter(enabled=not args.quiet, plain=args.no_progress)
@@ -2431,6 +2509,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     include_decoded=not args.no_decode_b64,
                 )
                 written.append(f"IOCs({cnt_ioc})={os.path.abspath(ioc_out)}")
+            if args.rebuild_dir:
+                rebuilt = trace_rebuild.reconstruct_files(events, report.findings)
+                res_rb = trace_rebuild.export_rebuilt_files(rebuilt, args.rebuild_dir)
+                written.append(f"Rebuilt({res_rb['count']})={res_rb['out_dir']}")
             prog.clear()
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)

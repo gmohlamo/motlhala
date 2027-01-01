@@ -13,7 +13,7 @@ import sqlite3
 import sys
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from . import log_hunt, mitre_attack, trace_report, trace_rules
+from . import log_hunt, mitre_attack, trace_rebuild, trace_report, trace_rules
 from .progress import ProgressReporter
 from .trace_rules import (
     SEVERITY_RANK,
@@ -1811,6 +1811,199 @@ class TraceGraphDB:
         tgt_out.update(_attack_fields_from_rows(ev_tag_rows.get(tid, ())))
         return {"target": tgt_out, "linked_nodes": linked_nodes, "steps": steps}
 
+    def get_event_detail(self, event_id: int) -> Optional[Dict[str, object]]:
+        """Return full untruncated event details, all findings + ATT&CK, linked nodes, and traces."""
+        row = self.conn.execute(
+            "SELECT id, ts, host, source, file, line_no, text, decoded_text, notes, manual FROM events WHERE id = ?",
+            (int(event_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        ev = dict(row)
+        eid = int(ev["id"])
+
+        f_rows = self.conn.execute(
+            """
+            SELECT finding_code, rule_id, rule_name, category, LOWER(severity) AS severity,
+                   matched_text, tags_json, entities_json, chain_ids_json
+            FROM findings
+            WHERE event_id = ?
+            ORDER BY CASE LOWER(severity)
+                WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END ASC, id ASC
+            """,
+            (eid,),
+        ).fetchall()
+        findings_out: List[Dict[str, object]] = []
+        tag_rows_all: List[Tuple[int, str, str]] = []
+        for fr in f_rows:
+            sev = str(fr["severity"] or "low")
+            cat = str(fr["category"] or "")
+            tags = _parse_tags_json(fr["tags_json"])
+            tag_rows_all.append((SEVERITY_RANK.get(sev, 1), str(fr["tags_json"] or "[]"), cat))
+            findings_out.append(
+                {
+                    "finding_code": str(fr["finding_code"] or ""),
+                    "rule_id": str(fr["rule_id"] or ""),
+                    "rule_name": str(fr["rule_name"] or ""),
+                    "category": cat,
+                    "severity": sev,
+                    "matched_text": str(fr["matched_text"] or ""),
+                    "mitre_attack": mitre_attack.resolve_attack_refs(tags, category=cat),
+                    "chain_ids": json.loads(str(fr["chain_ids_json"] or "[]")),
+                }
+            )
+        ev.update(_attack_fields_from_rows(tag_rows_all))
+
+        linked_nodes = [
+            dict(r)
+            for r in self.conn.execute(
+                """
+                SELECT DISTINCT n.id, n.node_key, n.node_type, n.label, n.severity
+                FROM node_events ne
+                JOIN nodes n ON n.id = ne.node_id
+                WHERE ne.event_id = ?
+                ORDER BY n.node_type ASC, n.label ASC
+                """,
+                (eid,),
+            ).fetchall()
+        ]
+        linked_traces = [
+            dict(r)
+            for r in self.conn.execute(
+                """
+                SELECT DISTINCT t.trace_id, t.kind, t.title, t.severity
+                FROM traces t
+                WHERE t.id IN (
+                    SELECT trace_db_id FROM trace_steps WHERE event_id = ?
+                    UNION
+                    SELECT trace_db_id FROM edges WHERE event_id = ? AND trace_db_id IS NOT NULL
+                )
+                ORDER BY t.id ASC
+                """,
+                (eid, eid),
+            ).fetchall()
+        ]
+        return {
+            "event": ev,
+            "findings": findings_out,
+            "nodes": linked_nodes,
+            "traces": linked_traces,
+        }
+
+    def _load_events_and_findings_for_hosts(
+        self, *, hosts: Sequence[str] = ()
+    ) -> Tuple[List[TraceEvent], List[Finding]]:
+        host_filter = _normalize_hosts(hosts=hosts)
+        if host_filter:
+            hph = ",".join("?" for _ in host_filter)
+            ev_rows = self.conn.execute(
+                f"""
+                SELECT id, ts, ts_epoch, host, source, file, line_no, text, decoded_text, notes
+                FROM events
+                WHERE LOWER(host) IN ({hph})
+                ORDER BY (ts_epoch IS NULL) ASC, ts_epoch ASC, id ASC
+                """,
+                host_filter,
+            ).fetchall()
+        else:
+            ev_rows = self.conn.execute(
+                """
+                SELECT id, ts, ts_epoch, host, source, file, line_no, text, decoded_text, notes
+                FROM events
+                ORDER BY (ts_epoch IS NULL) ASC, ts_epoch ASC, id ASC
+                """
+            ).fetchall()
+        events: List[TraceEvent] = []
+        ev_map: Dict[int, TraceEvent] = {}
+        for r in ev_rows:
+            ev = TraceEvent(
+                event_id=int(r["id"]),
+                ts=str(r["ts"] or ""),
+                ts_epoch=float(r["ts_epoch"]) if r["ts_epoch"] is not None else None,
+                host=str(r["host"] or ""),
+                source=str(r["source"] or ""),
+                file=str(r["file"] or ""),
+                line_no=int(r["line_no"] or 0),
+                text=str(r["text"] or ""),
+                decoded_text=str(r["decoded_text"] or ""),
+                notes=str(r["notes"] or ""),
+            )
+            events.append(ev)
+            ev_map[ev.event_id] = ev
+
+        findings: List[Finding] = []
+        ev_ids = list(ev_map.keys())
+        for start in range(0, len(ev_ids), 900):
+            chunk = ev_ids[start : start + 900]
+            ph = ",".join("?" for _ in chunk)
+            for fr in self.conn.execute(
+                f"""
+                SELECT finding_code, event_id, rule_id, rule_name, category, severity,
+                       matched_text, tags_json, entities_json, chain_ids_json, chain_roles_json
+                FROM findings
+                WHERE event_id IN ({ph})
+                """,
+                chunk,
+            ).fetchall():
+                ev_obj = ev_map.get(int(fr["event_id"]))
+                if ev_obj is None:
+                    continue
+                findings.append(
+                    Finding(
+                        finding_id=str(fr["finding_code"]),
+                        event=ev_obj,
+                        rule_id=str(fr["rule_id"]),
+                        rule_name=str(fr["rule_name"]),
+                        category=str(fr["category"]),
+                        severity=str(fr["severity"]),
+                        matched_text=str(fr["matched_text"]),
+                        tags=tuple(_parse_tags_json(fr["tags_json"])),
+                        entities=json.loads(str(fr["entities_json"] or "{}")),
+                        chain_ids=json.loads(str(fr["chain_ids_json"] or "[]")),
+                        chain_roles=json.loads(str(fr["chain_roles_json"] or "[]")),
+                    )
+                )
+        return events, findings
+
+    def list_rebuilt_files(self, *, hosts: Sequence[str] = ()) -> List[Dict[str, object]]:
+        """Reconstruct files written in DB events and return preview metadata for the TUI."""
+        events, findings = self._load_events_and_findings_for_hosts(hosts=hosts)
+        rebuilt = trace_rebuild.reconstruct_files(events, findings)
+        return [
+            {
+                "key": rf.key,
+                "host": rf.host,
+                "path": rf.path,
+                "size_bytes": rf.size_bytes,
+                "sha256": rf.sha256,
+                "is_binary": rf.is_binary,
+                "write_count": rf.write_count,
+                "overwritten_versions": rf.overwritten_versions,
+                "first_seen": rf.first_seen,
+                "last_seen": rf.last_seen,
+                "methods": list(rf.methods),
+                "mitre_tactics": rf.mitre_tactics,
+                "mitre_techniques": rf.mitre_techniques,
+                "mitre_urls": rf.mitre_urls,
+                "preview": rf.preview,
+                "event_ids": list(rf.event_ids),
+            }
+            for rf in rebuilt
+        ]
+
+    def export_rebuilt_files(
+        self,
+        out_dir: str,
+        *,
+        hosts: Sequence[str] = (),
+        selected_keys: Sequence[str] = (),
+    ) -> Dict[str, object]:
+        """Reconstruct and safely export selected files (+ manifest) from the DB."""
+        events, findings = self._load_events_and_findings_for_hosts(hosts=hosts)
+        rebuilt = trace_rebuild.reconstruct_files(events, findings)
+        key_set = {str(k) for k in selected_keys if str(k).strip()} or None
+        return trace_rebuild.export_rebuilt_files(rebuilt, out_dir, selected_keys=key_set)
+
     def export_extract(
         self,
         *,
@@ -2969,6 +3162,16 @@ def serve_rpc(db_path: str) -> int:
                         int(params["event_id"]),
                         lookback_seconds=float(params.get("lookback_seconds", 86400.0)),
                         max_steps=int(params.get("max_steps", 80)),
+                    )
+                elif method == "event_detail":
+                    result = db.get_event_detail(int(params["event_id"]))
+                elif method == "list_rebuilt_files":
+                    result = db.list_rebuilt_files(hosts=params.get("hosts") or ())
+                elif method == "export_rebuilt_files":
+                    result = db.export_rebuilt_files(
+                        str(params.get("out_dir") or "rebuilt_files"),
+                        hosts=params.get("hosts") or (),
+                        selected_keys=params.get("selected_keys") or (),
                     )
                 elif method == "export_extract":
                     eids_raw = params.get("event_ids") or []

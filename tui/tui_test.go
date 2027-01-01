@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -443,6 +444,7 @@ func TestIOCExtractModalShortcutAndPrefill(t *testing.T) {
 		ActiveView:   ViewEvents,
 		FocusPane:    PaneEventList,
 		MitreFilter:  "T1105",
+		EventQuery:   "curl",
 		FindingsOnly: true,
 		ShowDecoded:  true,
 	}
@@ -450,13 +452,21 @@ func TestIOCExtractModalShortcutAndPrefill(t *testing.T) {
 	if app.Modal == nil || app.Modal.Kind != ModalIOCExtract {
 		t.Fatalf("expected ModalIOCExtract on 'i', got %+v", app.Modal)
 	}
-	if app.Modal.Fields[0].Value != "fqdn,ip" || app.Modal.Fields[4].Value != "T1105" || app.Modal.Fields[3].Value != "y" {
-		t.Fatalf("unexpected modal prefills: %+v", app.Modal.Fields)
+	if !app.IOCPickerChecks["net_ip_fqdn"] || !app.IOCPickerFindingsOnly || !app.IOCPickerDecodeB64 {
+		t.Fatalf("unexpected IOC picker defaults: checks=%+v findings=%v b64=%v", app.IOCPickerChecks, app.IOCPickerFindingsOnly, app.IOCPickerDecodeB64)
+	}
+	// Toggle Credential Access and File Artefacts checkboxes
+	handleKey(app, nil, KeyEvent{Kind: KeyDown}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: ' '}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyDown}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: ' '}, nil)
+	if !app.IOCPickerChecks["cred_access"] || !app.IOCPickerChecks["artifact"] {
+		t.Fatalf("expected cred_access and artifact checked, got %+v", app.IOCPickerChecks)
 	}
 	out := RenderScreen(app, 120, 28)
-	for _, needle := range []string{"Extract Specific IOCs to CSV", "fqdn,ip", "T1105", "i:IOCs"} {
+	for _, needle := range []string{"Extract Evidence / IOCs to CSV", "IPs & FQDNs", "Credential Access", "File Artefacts", "internet/internal IP scope", "T1105", "Query: curl", "i:IOCs"} {
 		if !strings.Contains(out, needle) {
-			t.Fatalf("expected IOC extract modal render to contain %q", needle)
+			t.Fatalf("expected IOC picker render to contain %q", needle)
 		}
 	}
 }
@@ -500,12 +510,89 @@ func TestHostPickerModalAndFilteredIOCPrefill(t *testing.T) {
 		t.Fatalf("expected HOSTS:web01,db03 badge in Events view")
 	}
 
-	// Press 'i' -> IOC Extract modal prefills Hosts field with "web01,db03"
+	// Press 'i' -> IOC checkbox picker displays active Hosts: web01, db03
 	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'i'}, nil)
 	if app.Modal == nil || app.Modal.Kind != ModalIOCExtract {
 		t.Fatalf("expected ModalIOCExtract on 'i'")
 	}
-	if got := app.Modal.Fields[6].Value; got != "web01,db03" {
-		t.Fatalf("expected Hosts field to prefill 'web01,db03', got %q", got)
+	iocOut := RenderScreen(app, 120, 28)
+	if !strings.Contains(iocOut, "web01, db03") {
+		t.Fatalf("expected IOC picker banner to show focused hosts 'web01, db03'")
+	}
+}
+
+func TestEventDetailModalOnTargetEnter(t *testing.T) {
+	ref := MitreRef{ID: "T1059.001", Name: "PowerShell", Tactic: "Execution", URL: "https://attack.mitre.org/techniques/T1059/001/"}
+	var decLines []string
+	for i := 1; i <= 30; i++ {
+		decLines = append(decLines, fmt.Sprintf("dec_line_%02d payload", i))
+	}
+	multiDecoded := strings.Join(decLines, "\n")
+	app := &AppState{
+		DBPath:     "case.db",
+		ActiveView: ViewEvents,
+		FocusPane:  PaneLeadup,
+		Leadup: &EventLeadup{
+			Target: EventListItem{ID: 42, TS: "2026-12-12 09:00:00", Host: "web01"},
+			Steps: []LeadupStep{
+				{
+					StepIndex: 1, EventID: 42, Stage: "target", IsTarget: true,
+					TS: "2026-12-12 09:00:00", Host: "web01", Source: "edr",
+					File: "edr.log", LineNo: 7, Severity: "critical",
+					RuleName: "PowerShell Download Cradle",
+					Text:     "powershell -enc QUFBQQ==", DecodedText: multiDecoded,
+					MitreAttack: []MitreRef{ref},
+				},
+			},
+		},
+		LeadupSelIdx: 0,
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyEnter}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalEventDetail || app.EventDetail == nil {
+		t.Fatalf("expected Enter on TARGET to open ModalEventDetail, got %+v", app.Modal)
+	}
+	out := RenderScreen(app, 120, 30)
+	for _, needle := range []string{"Event #42 Detail", "PowerShell Download Cradle", "https://attack.mitre.org/techniques/T1059/001/", "Decoded Base64 Payload", "dec_line_01 payload", "x:extract", "i:IOCs"} {
+		if !strings.Contains(out, needle) {
+			t.Fatalf("expected Event Detail modal to contain %q", needle)
+		}
+	}
+	// Multi-line decoded content preserves newlines (line 1 and line 2 are separate) and scrolls to line 30
+	if strings.Contains(out, "dec_line_01 payload dec_line_02 payload") {
+		t.Fatalf("expected decoded Base64 newlines to be preserved, not flattened")
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyEnd}, nil)
+	outEnd := RenderScreen(app, 120, 30)
+	if !strings.Contains(outEnd, "dec_line_30 payload") {
+		t.Fatalf("expected scrolled Event Detail modal to reach dec_line_30 payload")
+	}
+}
+
+func TestRebuildFilesModalRenderAndToggle(t *testing.T) {
+	app := &AppState{
+		DBPath:     "case.db",
+		ActiveView: ViewEvents,
+		FocusPane:  PaneEventList,
+	}
+	app.openRebuildModal(nil)
+	app.RebuiltFiles = []RebuiltFileItem{
+		{
+			Key: "web01:/tmp/drop.sh", Host: "web01", Path: "/tmp/drop.sh",
+			SizeBytes: 22, SHA256: "abc123", WriteCount: 1,
+			FirstSeen: "2026-12-12 09:00:00", LastSeen: "2026-12-12 09:00:00",
+			Methods: []string{"base64_decode"}, MitreTechniques: "T1140 (Deobfuscate)",
+			Preview: "#!/bin/sh\necho pwned\n",
+		},
+	}
+	app.RebuildChecks = map[string]bool{"web01:/tmp/drop.sh": true}
+	out := RenderScreen(app, 120, 30)
+	for _, needle := range []string{"Rebuild & Export Files from Logs", "web01:/tmp/drop.sh", "base64_decode", "abc123", "echo pwned"} {
+		if !strings.Contains(out, needle) {
+			t.Fatalf("expected Rebuild Files modal to contain %q", needle)
+		}
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: ' '}, nil)
+	if app.RebuildChecks["web01:/tmp/drop.sh"] {
+		t.Fatalf("expected Space to uncheck web01:/tmp/drop.sh")
 	}
 }

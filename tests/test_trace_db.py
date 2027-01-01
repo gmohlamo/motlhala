@@ -653,6 +653,65 @@ class TestTraceGraphDB(unittest.TestCase):
                 rvals = {r["ioc_value"].lower() for r in csv.DictReader(fh)}
             self.assertEqual(rvals, {"app-c2.invalid"})
 
+    def test_event_detail_and_rebuilt_files_rpcs(self) -> None:
+        import base64
+
+        with tempfile.TemporaryDirectory(prefix="mh_ev_rb_") as tmp:
+            db_p = os.path.join(tmp, "evrb.db")
+            log_p = os.path.join(tmp, "evrb.log")
+            b64_sh = base64.b64encode(b"echo hello_from_drop\n").decode("ascii")
+            with open(log_p, "w", encoding="utf-8") as fh:
+                fh.write(f"2026-12-12 09:00:00 echo {b64_sh} | base64 -d > /tmp/drop.sh\n")
+                fh.write("2026-12-12 09:01:00 ssh admin@45.33.32.156\n")
+
+            env = os.environ.copy()
+            env["PYTHONPATH"] = _SRC_DIR
+            p = subprocess.run(
+                [sys.executable, "-B", "-m", "motlhala", "trace", "--db", db_p, f"web01:sh={log_p}"],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+
+            rb_dir = os.path.join(tmp, "rebuilt")
+            ioc_csv = os.path.join(tmp, "ip_scope.csv")
+            with trace_db.TraceGraphDB(db_p) as db:
+                evs = db.list_events()["events"]
+                det = db.get_event_detail(evs[0]["id"])
+                self.assertIsNotNone(det)
+                self.assertIn("base64 -d", det["event"]["text"])
+                self.assertTrue(det["findings"])
+                self.assertTrue(det["nodes"])
+
+                rfiles = db.list_rebuilt_files(hosts=["web01"])
+                self.assertTrue(any(f["path"] == "/tmp/drop.sh" for f in rfiles), rfiles)
+                drop = next(f for f in rfiles if f["path"] == "/tmp/drop.sh")
+                self.assertIn("hello_from_drop", drop["preview"])
+
+                exp = db.export_rebuilt_files(rb_dir, hosts=["web01"], selected_keys=[drop["key"]])
+                self.assertEqual(exp["count"], 1)
+                self.assertTrue(os.path.isfile(exp["manifest_csv"]))
+
+            reqs = [
+                {"id": 1, "method": "event_detail", "params": {"event_id": evs[0]["id"]}},
+                {"id": 2, "method": "list_rebuilt_files", "params": {"hosts": ["web01"]}},
+                {"id": 3, "method": "export_rebuilt_files", "params": {"out_dir": os.path.join(tmp, "rb_rpc"), "hosts": ["web01"]}},
+                {"id": 4, "method": "export_iocs", "params": {"ioc_types": "ip", "path": ioc_csv, "hosts": ["web01"]}},
+            ]
+            p_rpc = subprocess.run(
+                [sys.executable, "-B", "-m", "motlhala", "trace", "--db", db_p, "--_rpc"],
+                input="\n".join(json.dumps(r) for r in reqs) + "\n",
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p_rpc.returncode, 0, p_rpc.stderr)
+            resps = [json.loads(ln) for ln in p_rpc.stdout.splitlines() if ln.strip()]
+            self.assertTrue(all(r["ok"] for r in resps), resps)
+            self.assertIn("base64 -d", resps[0]["result"]["event"]["text"])
+            self.assertEqual(resps[2]["result"]["count"], 1)
+            with open(ioc_csv, encoding="utf-8", newline="") as fh:
+                irows = list(csv.DictReader(fh))
+            self.assertEqual(irows[0]["ioc_value"], "45.33.32.156")
+            self.assertEqual(irows[0]["ip_scope"], "internet (public)")
+
 
 if __name__ == "__main__":
     unittest.main()
