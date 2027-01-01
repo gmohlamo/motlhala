@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -38,6 +39,7 @@ type ViewMode int
 const (
 	ViewEvents ViewMode = iota
 	ViewGraph
+	ViewMitre
 )
 
 type PaneID int
@@ -48,6 +50,8 @@ const (
 	PaneInspector
 	PaneEventList
 	PaneLeadup
+	PaneMitreTactics
+	PaneMitreTechs
 )
 
 type InspectorTab int
@@ -109,6 +113,7 @@ type AppState struct {
 	SelectedEventIdx   int
 	EventScroll        int
 	EventQuery         string
+	MitreFilter        string
 	FindingsOnly       bool
 	LoadingEvents      bool
 	eventRefreshSeq    int
@@ -119,6 +124,15 @@ type AppState struct {
 	LeadupSelIdx       int
 	LeadupScroll       int
 	EventHistory       []int
+
+	// MITRE ATT&CK breakdown view state
+	Mitre             MitreBreakdown
+	LoadingMitre      bool
+	mitreSeq          int
+	SelectedTacticIdx int
+	TacticScroll      int
+	SelectedTechIdx   int
+	TechScroll        int
 
 	// Graph explorer view state
 	Nodes           []Node
@@ -159,11 +173,84 @@ type AppState struct {
 
 var sparkBlocks = []rune{'▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
 
+// runeDisplayWidth returns the approximate terminal column width of r (0, 1, or 2)
+// using stdlib unicode tables so wide CJK/emoji runes never break box alignment.
+func runeDisplayWidth(r rune) int {
+	if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+		return 0
+	}
+	if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Cf, r) {
+		return 0
+	}
+	// East Asian Wide / Fullwidth & common emoji blocks
+	if (r >= 0x1100 && r <= 0x115f) ||
+		(r >= 0x2e80 && r <= 0x303e) ||
+		(r >= 0x3040 && r <= 0xa4cf) ||
+		(r >= 0xac00 && r <= 0xd7a3) ||
+		(r >= 0xf900 && r <= 0xfaff) ||
+		(r >= 0xfe10 && r <= 0xfe6f) ||
+		(r >= 0xff00 && r <= 0xff60) ||
+		(r >= 0xffe0 && r <= 0xffe6) ||
+		(r >= 0x1f300 && r <= 0x1faff) ||
+		(r >= 0x20000 && r <= 0x2fffd) {
+		return 2
+	}
+	return 1
+}
+
+// sanitizeOneLine strips embedded ANSI CSI/OSC escape sequences and replaces
+// C0/C1 control characters with spaces so untrusted log text cannot corrupt the TUI.
 func sanitizeOneLine(s string) string {
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.ReplaceAll(s, "\t", " ")
-	return s
+	var b strings.Builder
+	b.Grow(len(s))
+	i := 0
+	for i < len(s) {
+		if s[i] == 0x1b {
+			if i+1 < len(s) && s[i+1] == '[' {
+				i += 2
+				for i < len(s) && !(s[i] >= 0x40 && s[i] <= 0x7e) {
+					i++
+				}
+				if i < len(s) {
+					i++
+				}
+				continue
+			}
+			if i+1 < len(s) && s[i+1] == ']' {
+				i += 2
+				for i < len(s) {
+					if s[i] == 0x07 {
+						i++
+						break
+					}
+					if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\' {
+						i += 2
+						break
+					}
+					i++
+				}
+				continue
+			}
+			i++
+			continue
+		}
+		r := rune(s[i])
+		w := 1
+		if s[i] >= 0x80 {
+			for _, dec := range s[i:] {
+				r = dec
+				w = len(string(dec))
+				break
+			}
+		}
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+		i += w
+	}
+	return b.String()
 }
 
 func clipRunes(s string, maxW int) string {
@@ -171,14 +258,39 @@ func clipRunes(s string, maxW int) string {
 		return ""
 	}
 	s = sanitizeOneLine(s)
-	r := []rune(s)
-	if len(r) <= maxW {
+	total := 0
+	for _, r := range s {
+		total += runeDisplayWidth(r)
+	}
+	if total <= maxW {
 		return s
 	}
 	if maxW <= 3 {
-		return string(r[:maxW])
+		var out strings.Builder
+		used := 0
+		for _, r := range s {
+			rw := runeDisplayWidth(r)
+			if used+rw > maxW {
+				break
+			}
+			out.WriteRune(r)
+			used += rw
+		}
+		return out.String()
 	}
-	return string(r[:maxW-3]) + "..."
+	limit := maxW - 3
+	var out strings.Builder
+	used := 0
+	for _, r := range s {
+		rw := runeDisplayWidth(r)
+		if used+rw > limit {
+			break
+		}
+		out.WriteRune(r)
+		used += rw
+	}
+	out.WriteString("...")
+	return out.String()
 }
 
 func padRunes(s string, width int) string {
@@ -186,14 +298,17 @@ func padRunes(s string, width int) string {
 		return ""
 	}
 	c := clipRunes(s, width)
-	n := len([]rune(c))
+	n := 0
+	for _, r := range c {
+		n += runeDisplayWidth(r)
+	}
 	if n >= width {
 		return c
 	}
 	return c + strings.Repeat(" ", width-n)
 }
 
-// visibleRuneLen counts printed runes ignoring ANSI CSI escape sequences.
+// visibleRuneLen counts printed terminal columns ignoring ANSI CSI escape sequences.
 func visibleRuneLen(s string) int {
 	n := 0
 	inEsc := false
@@ -208,12 +323,12 @@ func visibleRuneLen(s string) int {
 			inEsc = true
 			continue
 		}
-		n++
+		n += runeDisplayWidth(r)
 	}
 	return n
 }
 
-// clipVisible truncates a string with ANSI codes to at most maxW printed runes.
+// clipVisible truncates a string with ANSI codes to at most maxW printed columns.
 func clipVisible(s string, maxW int) string {
 	if maxW <= 0 {
 		return ""
@@ -239,11 +354,12 @@ func clipVisible(s string, maxW int) string {
 			out.WriteRune(r)
 			continue
 		}
-		if vis >= maxW {
+		rw := runeDisplayWidth(r)
+		if vis+rw > maxW {
 			break
 		}
 		out.WriteRune(r)
-		vis++
+		vis += rw
 	}
 	if hadAnsi {
 		out.WriteString(ansiReset)
@@ -606,10 +722,31 @@ func (a *AppState) buildInspectorLines(width int) []string {
 			}
 			for _, st := range tr.Steps {
 				ts := shortTS(st.EventTS)
-				line := fmt.Sprintf("  %d. [%s] %s — %s", st.StepIndex, st.Stage, ts, st.Summary)
+				attTag := ""
+				if st.MitreTechniques != "" {
+					firstID := strings.TrimSpace(strings.Split(st.MitreTechniques, ",")[0])
+					attTag = " [" + firstID + "]"
+				}
+				line := fmt.Sprintf("  %d. [%s] %s — %s%s", st.StepIndex, st.Stage, ts, st.Summary, attTag)
 				out = append(out, clipRunes(line, width))
 				if st.EventText != "" && st.EventText != st.Summary {
 					out = append(out, ansiMuted+"     "+clipRunes(st.EventText, maxInt(10, width-5))+ansiReset)
+				}
+				if len(st.MitreAttack) > 0 {
+					mr := st.MitreAttack[0]
+					extra := ""
+					if len(st.MitreAttack) > 1 {
+						extra = fmt.Sprintf(" (+%d)", len(st.MitreAttack)-1)
+					}
+					tac := ""
+					if mr.Tactic != "" {
+						tac = " (" + mr.Tactic + ")"
+					}
+					attLine := fmt.Sprintf("%s %s%s%s", mr.ID, mr.Name, tac, extra)
+					out = append(out, ansiMagenta+"     [ATT&CK] "+clipRunes(attLine, maxInt(10, width-14))+ansiReset)
+					if mr.URL != "" {
+						out = append(out, ansiMuted+"     "+clipRunes(mr.URL, maxInt(10, width-5))+ansiReset)
+					}
 				}
 				if st.EventDecoded != "" {
 					if a.ShowDecoded {
@@ -691,15 +828,26 @@ func renderTopHeader(a *AppState, w int) string {
 	dbName := filepath.Base(a.DBPath)
 	p1 := " [1] Events & Trace "
 	p2 := " [2] Graph Explorer "
-	var pills strings.Builder
-	if a.ActiveView == ViewEvents {
-		pills.WriteString(ansiBgPillOn + p1 + ansiBgHdr + " " + ansiMuted + p2 + ansiBgHdr)
-	} else {
-		pills.WriteString(ansiMuted + p1 + ansiBgHdr + " " + ansiBgPillOn + p2 + ansiBgHdr)
+	p3 := " [3] MITRE ATT&CK "
+	if w < 102 {
+		p1 = " [1]Events "
+		p2 = " [2]Graph "
+		p3 = " [3]ATT&CK "
 	}
-	left := ansiBgHdr + ansiBold + ansiAccent + " ◆ MOTLHALA CASE GRAPH " + ansiReset + ansiBgHdr + ansiMuted + "│ " + ansiWhite + dbName + ansiBgHdr + "  " + pills.String()
+	pill := func(lbl string, active bool) string {
+		if active {
+			return ansiBgPillOn + lbl + ansiBgHdr
+		}
+		return ansiMuted + lbl + ansiBgHdr
+	}
+	pills := pill(p1, a.ActiveView == ViewEvents) + " " + pill(p2, a.ActiveView == ViewGraph) + " " + pill(p3, a.ActiveView == ViewMitre)
+	brand := " ◆ MOTLHALA CASE GRAPH "
+	if w < 90 {
+		brand = " ◆ MOTLHALA "
+	}
+	left := ansiBgHdr + ansiBold + ansiAccent + brand + ansiReset + ansiBgHdr + ansiMuted + "│ " + ansiWhite + dbName + ansiBgHdr + "  " + pills
 	right := ""
-	if a.Summary.TimeStart != "" && w >= 96 {
+	if a.Summary.TimeStart != "" && w >= 122 {
 		right = ansiMuted + shortTS(a.Summary.TimeStart) + " → " + shortTS(a.Summary.TimeEnd) + " "
 	}
 	space := w - visibleRuneLen(left) - visibleRuneLen(right)
@@ -776,6 +924,9 @@ func renderEventsView(a *AppState, w, bodyH int) []string {
 	if a.FindingsOnly {
 		tags = append(tags, "FINDINGS")
 	}
+	if a.MitreFilter != "" {
+		tags = append(tags, "ATT&CK:"+a.MitreFilter)
+	}
 	if a.EventQuery != "" {
 		tags = append(tags, "/"+a.EventQuery)
 	}
@@ -827,6 +978,12 @@ func renderEventsView(a *AppState, w, bodyH int) []string {
 			}
 			if ev.DecodedText != "" {
 				ruleOrSrc = "[B64] " + ruleOrSrc
+			}
+			if ev.MitreTechniques != "" {
+				firstID := strings.TrimSpace(strings.Split(ev.MitreTechniques, ",")[0])
+				if firstID != "" {
+					ruleOrSrc = "[" + firstID + "] " + ruleOrSrc
+				}
 			}
 			hostS := padRunes(emptyDash(ev.Host), 12)
 			tsS := padRunes(shortTS(ev.TS), 19)
@@ -938,6 +1095,25 @@ func renderEventsView(a *AppState, w, bodyH int) []string {
 				decLine := ansiGreen + "       ↳ [B64] " + clipRunes(st.DecodedText, decW) + ansiReset
 				disp = append(disp, luLine{stepIdx: -1, text: decLine})
 			}
+			if len(st.MitreAttack) > 0 {
+				attW := maxInt(12, innerW-17)
+				mr := st.MitreAttack[0]
+				extra := ""
+				if len(st.MitreAttack) > 1 {
+					extra = fmt.Sprintf(" (+%d)", len(st.MitreAttack)-1)
+				}
+				tac := ""
+				if mr.Tactic != "" {
+					tac = " (" + mr.Tactic + ")"
+				}
+				var attText string
+				if isSel {
+					attText = fmt.Sprintf("%s %s%s%s — %s", mr.ID, mr.Name, tac, extra, mr.URL)
+				} else {
+					attText = fmt.Sprintf("%s %s%s%s", mr.ID, mr.Name, tac, extra)
+				}
+				disp = append(disp, luLine{stepIdx: -1, text: ansiMagenta + "       ↳ [ATT&CK] " + clipRunes(attText, attW) + ansiReset})
+			}
 			if i < len(a.Leadup.Steps)-1 {
 				disp = append(disp, luLine{stepIdx: -1, text: ansiBorder + "      ↓" + ansiReset})
 			}
@@ -969,71 +1145,323 @@ func renderEventsView(a *AppState, w, bodyH int) []string {
 	return append(evBox, luBox...)
 }
 
+func (a *AppState) filteredMitreTechs() []MitreTechStat {
+	if a.SelectedTacticIdx <= 0 || a.SelectedTacticIdx > len(a.Mitre.Tactics) {
+		return a.Mitre.Techniques
+	}
+	tac := a.Mitre.Tactics[a.SelectedTacticIdx-1].Tactic
+	out := make([]MitreTechStat, 0)
+	for _, t := range a.Mitre.Techniques {
+		if t.Tactic == tac {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func renderBar(val, maxVal, width int, color string) string {
+	if width <= 0 {
+		return ""
+	}
+	if maxVal <= 0 || val <= 0 {
+		return ansiBorder + strings.Repeat("░", width) + ansiReset
+	}
+	filled := val * width / maxVal
+	if filled < 1 {
+		filled = 1
+	}
+	if filled > width {
+		filled = width
+	}
+	return color + strings.Repeat("█", filled) + ansiBorder + strings.Repeat("░", width-filled) + ansiReset
+}
+
+func renderMitreView(a *AppState, w, bodyH int) []string {
+	leftW := maxInt(26, minInt(46, w*37/100))
+	rightW := maxInt(28, w-leftW)
+	lInner := maxInt(20, leftW-2)
+	rInner := maxInt(20, rightW-2)
+
+	// --- Left Pane: Tactics in kill-chain order ---
+	tTitle := fmt.Sprintf("MITRE ATT&CK Tactics (%d)", a.Mitre.TotalTactics)
+	tRight := fmt.Sprintf("%d tech · %d hits", a.Mitre.TotalTechniques, a.Mitre.TotalFindings)
+	if a.LoadingMitre && len(a.Mitre.Tactics) == 0 {
+		tTitle = "Loading ATT&CK..."
+		tRight = ""
+	}
+	barW := maxInt(4, minInt(9, lInner-29))
+	tacNameW := maxInt(10, lInner-barW-13)
+	tHdr := fmt.Sprintf(" %s  %4s  %4s  %s", padRunes("TACTIC", tacNameW), "TECH", "HITS", padRunes("SHARE", barW))
+	tBody := make([]string, 0, bodyH-2)
+	tBody = append(tBody, ansiBold+ansiBlue+padRunes(tHdr, lInner)+ansiReset)
+
+	totalRows := 1 + len(a.Mitre.Tactics)
+	tVis := maxInt(1, bodyH-3)
+	if a.SelectedTacticIdx < a.TacticScroll {
+		a.TacticScroll = a.SelectedTacticIdx
+	}
+	if a.SelectedTacticIdx >= a.TacticScroll+tVis {
+		a.TacticScroll = a.SelectedTacticIdx - tVis + 1
+	}
+	if a.TacticScroll < 0 {
+		a.TacticScroll = 0
+	}
+
+	maxHits := 0
+	for _, tc := range a.Mitre.Tactics {
+		if tc.Findings > maxHits {
+			maxHits = tc.Findings
+		}
+	}
+
+	if a.LoadingMitre && len(a.Mitre.Tactics) == 0 {
+		tBody = append(tBody, ansiMuted+" Aggregating ATT&CK tactics..."+ansiReset)
+	} else {
+		for r := 0; r < tVis; r++ {
+			idx := a.TacticScroll + r
+			if idx >= totalRows {
+				break
+			}
+			isSel := idx == a.SelectedTacticIdx
+			if idx == 0 {
+				raw := fmt.Sprintf("▸%s  %4d  %4d  %s", padRunes("ALL TACTICS", tacNameW), a.Mitre.TotalTechniques, a.Mitre.TotalFindings, strings.Repeat(" ", barW))
+				if isSel {
+					bg := ansiBgSel
+					if a.FocusPane != PaneMitreTactics {
+						bg = ansiBgSelDim
+					}
+					tBody = append(tBody, bg+padRunes(raw, lInner)+ansiReset)
+				} else {
+					tBody = append(tBody, ansiAccent+" "+padRunes("ALL TACTICS", tacNameW)+ansiReset+fmt.Sprintf("  %4d  %4d", a.Mitre.TotalTechniques, a.Mitre.TotalFindings))
+				}
+				continue
+			}
+			tc := a.Mitre.Tactics[idx-1]
+			bar := renderBar(tc.Findings, maxHits, barW, sevColor(tc.MaxSeverity))
+			pfx := " "
+			if isSel {
+				pfx = "▸"
+			}
+			nameS := padRunes(tc.Tactic, tacNameW)
+			if isSel {
+				bg := ansiBgSel
+				if a.FocusPane != PaneMitreTactics {
+					bg = ansiBgSelDim
+				}
+				plain := fmt.Sprintf("%s%s  %4d  %4d  %s", pfx, nameS, tc.Techniques, tc.Findings, strings.Repeat("█", maxInt(1, tc.Findings*barW/maxInt(1, maxHits))))
+				tBody = append(tBody, bg+padRunes(plain, lInner)+ansiReset)
+			} else {
+				tBody = append(tBody, fmt.Sprintf("%s%s%s%s  %4d  %4d  %s", pfx, sevColor(tc.MaxSeverity), nameS, ansiReset, tc.Techniques, tc.Findings, bar))
+			}
+		}
+	}
+	leftBox := renderBox(tTitle, tRight, tBody, leftW, bodyH, a.FocusPane == PaneMitreTactics, ansiMagenta)
+
+	// --- Right Pane: Filtered Techniques + Selected Detail Strip ---
+	techs := a.filteredMitreTechs()
+	activeTac := "ALL TACTICS"
+	if a.SelectedTacticIdx > 0 && a.SelectedTacticIdx <= len(a.Mitre.Tactics) {
+		activeTac = a.Mitre.Tactics[a.SelectedTacticIdx-1].Tactic
+	}
+	if a.SelectedTechIdx >= len(techs) && len(techs) > 0 {
+		a.SelectedTechIdx = len(techs) - 1
+	}
+	if a.SelectedTechIdx < 0 {
+		a.SelectedTechIdx = 0
+	}
+
+	rTitle := fmt.Sprintf("Techniques (%d)", len(techs))
+	rRight := activeTac
+
+	detailRows := 4
+	tblRowsH := maxInt(2, bodyH-2-detailRows)
+	rBody := make([]string, 0, bodyH-2)
+
+	nameW := maxInt(12, rInner-34)
+	rHdr := fmt.Sprintf(" %-4s  %-9s  %s  %4s  %3s  %4s", "SEV", "ID", padRunes("TECHNIQUE", nameW), "HITS", "EV", "HOST")
+	rBody = append(rBody, ansiBold+ansiBlue+padRunes(rHdr, rInner)+ansiReset)
+
+	listVis := maxInt(1, tblRowsH-1)
+	if len(techs) == 0 {
+		msg := " No MITRE ATT&CK findings mapped yet."
+		if a.LoadingMitre {
+			msg = " Loading MITRE ATT&CK techniques..."
+		}
+		rBody = append(rBody, ansiMuted+msg+ansiReset)
+	} else {
+		if a.SelectedTechIdx < a.TechScroll {
+			a.TechScroll = a.SelectedTechIdx
+		}
+		if a.SelectedTechIdx >= a.TechScroll+listVis {
+			a.TechScroll = a.SelectedTechIdx - listVis + 1
+		}
+		if a.TechScroll < 0 {
+			a.TechScroll = 0
+		}
+		for r := 0; r < listVis; r++ {
+			idx := a.TechScroll + r
+			if idx >= len(techs) {
+				break
+			}
+			t := techs[idx]
+			badge, bCol := sevBadge(t.MaxSeverity)
+			idS := padRunes(t.ID, 9)
+			nmS := padRunes(t.Name, nameW)
+			isSel := idx == a.SelectedTechIdx
+			if isSel {
+				bg := ansiBgSel
+				if a.FocusPane != PaneMitreTechs {
+					bg = ansiBgSelDim
+				}
+				line := fmt.Sprintf("▸%s  %s  %s  %4d  %3d  %4d", badge, idS, nmS, t.Findings, t.Events, len(t.Hosts))
+				rBody = append(rBody, bg+padRunes(line, rInner)+ansiReset)
+			} else {
+				rBody = append(rBody, fmt.Sprintf(" %s%s%s  %s%s%s  %s  %4d  %3d  %4d",
+					bCol, badge, ansiReset,
+					ansiMagenta, idS, ansiReset,
+					nmS, t.Findings, t.Events, len(t.Hosts),
+				))
+			}
+		}
+	}
+
+	// Pad table area so the detail strip stays pinned cleanly at the bottom
+	for len(rBody) < tblRowsH {
+		rBody = append(rBody, "")
+	}
+	rBody = append(rBody, ansiBorder+strings.Repeat("─", rInner)+ansiReset)
+	if len(techs) > 0 && a.SelectedTechIdx >= 0 && a.SelectedTechIdx < len(techs) {
+		sel := techs[a.SelectedTechIdx]
+		badge, bCol := sevBadge(sel.MaxSeverity)
+		hdr := fmt.Sprintf(" %s%s%s %s%s — %s%s  %s(%s)%s",
+			bCol, badge, ansiReset,
+			ansiBold+ansiMagenta, sel.ID, sel.Name, ansiReset,
+			ansiMuted, sel.Tactic, ansiReset,
+		)
+		rBody = append(rBody, padVisible(hdr, rInner))
+		rBody = append(rBody, ansiCyan+" URL: "+ansiWhite+clipRunes(sel.URL, maxInt(10, rInner-6))+ansiReset)
+		hostList := "-"
+		if len(sel.Hosts) > 0 {
+			hostList = strings.Join(sel.Hosts, ", ")
+		}
+		meta := fmt.Sprintf(" Hosts (%d): %s  │  Enter:filter Events  F:filter Tactic", len(sel.Hosts), hostList)
+		rBody = append(rBody, ansiMuted+clipRunes(meta, rInner)+ansiReset)
+	} else {
+		rBody = append(rBody, ansiMuted+" Select a technique to inspect its ATT&CK reference link."+ansiReset)
+		rBody = append(rBody, "")
+		rBody = append(rBody, "")
+	}
+
+	rightBox := renderBox(rTitle, rRight, rBody, rightW, bodyH, a.FocusPane == PaneMitreTechs, ansiMagenta)
+	return joinHorizontal(leftBox, rightBox, leftW, rightW, "")
+}
+
 func renderGraphView(a *AppState, w, bodyH int) []string {
-	leftW := maxInt(26, minInt(40, w*30/100))
+	leftW := maxInt(32, minInt(46, w*34/100))
 	rightW := w - leftW
 	graphH := maxInt(6, bodyH*46/100)
 	inspH := bodyH - graphH
 
-	// Left: Nodes box
+	// Left: Redesigned Nodes box with Type Filter Bar + aligned table columns
 	leftTitle := fmt.Sprintf("Nodes (%d)", len(a.Nodes))
 	if a.LoadingList {
 		leftTitle = "Loading nodes..."
 	} else if a.TypeFilter == "" && a.QueryFilter == "" && a.Summary.Nodes > len(a.Nodes) {
 		leftTitle = fmt.Sprintf("Nodes (%d/%d)", len(a.Nodes), a.Summary.Nodes)
 	}
-	leftRight := "c:type / find"
-	if a.TypeFilter != "" {
-		leftRight = strings.ToUpper(a.TypeFilter)
-	}
-	listVis := maxInt(1, bodyH-2)
-	if a.SelectedNodeIdx < a.NodeScroll {
-		a.NodeScroll = a.SelectedNodeIdx
-	}
-	if a.SelectedNodeIdx >= a.NodeScroll+listVis {
-		a.NodeScroll = a.SelectedNodeIdx - listVis + 1
-	}
-	if a.NodeScroll < 0 {
-		a.NodeScroll = 0
-	}
-	leftInnerW := maxInt(8, leftW-2)
-	leftBody := make([]string, 0, listVis)
-	for r := 0; r < listVis; r++ {
-		idx := a.NodeScroll + r
-		if idx >= len(a.Nodes) {
-			break
+	leftRight := "c:type  /:find"
+	if len(a.Nodes) > 0 {
+		leftRight = fmt.Sprintf("%d/%d", a.SelectedNodeIdx+1, len(a.Nodes))
+		if a.TypeFilter != "" {
+			leftRight += " · " + strings.ToUpper(a.TypeFilter)
 		}
-		n := a.Nodes[idx]
-		badge, bCol := typeBadge(n.NodeType)
-		mFlag := ""
-		if n.Manual == 1 {
-			mFlag = "*"
-		}
-		rawLabel := fmt.Sprintf("%s%s (%d/%d e:%d)", n.Label, mFlag, n.InDegree, n.OutDegree, n.EventCount)
-		labelRoom := maxInt(4, leftInnerW-7)
-		clipped := padRunes(rawLabel, labelRoom)
-		if idx == a.SelectedNodeIdx {
-			bg := ansiBgSel
-			if a.FocusPane != PaneNodes {
-				bg = ansiBgSelDim
-			}
-			leftBody = append(leftBody, bg+"["+badge+"] "+clipped+ansiReset)
+	}
+
+	leftInnerW := maxInt(16, leftW-2)
+	leftBody := make([]string, 0, maxInt(1, bodyH-2))
+
+	// Row 1: Type filter chips
+	chips := []struct {
+		key   string
+		label string
+	}{
+		{"", "ALL"},
+		{"host", "HOST"},
+		{"cred_user", "CRED"},
+		{"artifact", "ARTF"},
+		{"ip_domain", "IP"},
+		{"other", "OTH"},
+	}
+	var chipBuf strings.Builder
+	chipBuf.WriteByte(' ')
+	for _, ch := range chips {
+		if ch.key == a.TypeFilter {
+			chipBuf.WriteString(ansiBgPillOn + " " + ch.label + " " + ansiReset + " ")
 		} else {
-			leftBody = append(leftBody, bCol+"["+badge+"]"+ansiReset+" "+sevColor(n.Severity)+clipped+ansiReset)
+			chipBuf.WriteString(ansiMuted + ch.label + ansiReset + " ")
+		}
+	}
+	leftBody = append(leftBody, padVisible(chipBuf.String(), leftInnerW))
+
+	// Row 2: Aligned table header (TYPE, NODE, DEG, EV)
+	degW := 3
+	evW := 4
+	nameW := maxInt(6, leftInnerW-17)
+	hdrLine := fmt.Sprintf("  %-4s %-*s %*s %*s", "TYPE", nameW, "NODE", degW, "DEG", evW, "EV")
+	leftBody = append(leftBody, ansiBold+ansiBlue+padRunes(hdrLine, leftInnerW)+ansiReset)
+
+	listVis := maxInt(1, bodyH-4)
+	if len(a.Nodes) == 0 {
+		msg := " (no matching nodes — c:type /:find)"
+		if a.LoadingList {
+			msg = " Loading nodes..."
+		}
+		leftBody = append(leftBody, ansiMuted+msg+ansiReset)
+	} else {
+		if a.SelectedNodeIdx < a.NodeScroll {
+			a.NodeScroll = a.SelectedNodeIdx
+		}
+		if a.SelectedNodeIdx >= a.NodeScroll+listVis {
+			a.NodeScroll = a.SelectedNodeIdx - listVis + 1
+		}
+		if a.NodeScroll < 0 {
+			a.NodeScroll = 0
+		}
+		for r := 0; r < listVis; r++ {
+			idx := a.NodeScroll + r
+			if idx >= len(a.Nodes) {
+				break
+			}
+			n := a.Nodes[idx]
+			badge, bCol := typeBadge(n.NodeType)
+			lbl := sanitizeOneLine(n.Label)
+			if n.Manual == 1 {
+				lbl += "*"
+			}
+			deg := n.InDegree + n.OutDegree
+			nameCell := padRunes(lbl, nameW)
+			if idx == a.SelectedNodeIdx {
+				bg := ansiBgSel
+				if a.FocusPane != PaneNodes {
+					bg = ansiBgSelDim
+				}
+				row := fmt.Sprintf("▸ %s %s %*d %*d", badge, nameCell, degW, deg, evW, n.EventCount)
+				leftBody = append(leftBody, bg+padRunes(row, leftInnerW)+ansiReset)
+			} else {
+				leftBody = append(leftBody, fmt.Sprintf("  %s%s%s %s%s%s %s%*d %*d%s",
+					bCol, badge, ansiReset,
+					sevColor(n.Severity), nameCell, ansiReset,
+					ansiMuted, degW, deg, evW, n.EventCount, ansiReset,
+				))
+			}
 		}
 	}
 	leftBox := renderBox(leftTitle, leftRight, leftBody, leftW, bodyH, a.FocusPane == PaneNodes, ansiAccent)
 
-	// Top-right: Graph Neighborhood box
+	// Top-right: Graph Neighborhood box (keep header stable while async detail loads)
 	gTitle := "Graph Neighborhood"
 	gRight := "Enter:pivot  b:back"
-	if a.LoadingNodeID != 0 && (a.Detail == nil || a.Detail.Node.ID != a.LoadingNodeID) {
-		lbl := ""
-		if a.SelectedNodeIdx >= 0 && a.SelectedNodeIdx < len(a.Nodes) && a.Nodes[a.SelectedNodeIdx].ID == a.LoadingNodeID {
-			lbl = " " + a.Nodes[a.SelectedNodeIdx].Label
-		}
-		gTitle = fmt.Sprintf("Loading node detail%s...", lbl)
-	} else if a.Detail != nil {
+	if a.Detail != nil {
 		b, _ := typeBadge(a.Detail.Node.NodeType)
 		inS := fmt.Sprintf("%d", len(a.Detail.InboundEdges))
 		if a.Detail.TotalInbound > len(a.Detail.InboundEdges) {
@@ -1043,8 +1471,18 @@ func renderGraphView(a *AppState, w, bodyH int) []string {
 		if a.Detail.TotalOutbound > len(a.Detail.OutboundEdges) {
 			outS = fmt.Sprintf("%d/%d", len(a.Detail.OutboundEdges), a.Detail.TotalOutbound)
 		}
-		gTitle = fmt.Sprintf("Focus: [%s] %s", b, a.Detail.Node.Label)
-		gRight = fmt.Sprintf("in:%s out:%s", inS, outS)
+		gTitle = fmt.Sprintf("Focus: [%s] %s", b, sanitizeOneLine(a.Detail.Node.Label))
+		if a.LoadingNodeID != 0 && a.Detail.Node.ID != a.LoadingNodeID {
+			gRight = "loading..."
+		} else {
+			gRight = fmt.Sprintf("in:%s out:%s", inS, outS)
+		}
+	} else if a.LoadingNodeID != 0 {
+		lbl := ""
+		if a.SelectedNodeIdx >= 0 && a.SelectedNodeIdx < len(a.Nodes) && a.Nodes[a.SelectedNodeIdx].ID == a.LoadingNodeID {
+			lbl = " " + sanitizeOneLine(a.Nodes[a.SelectedNodeIdx].Label)
+		}
+		gTitle = fmt.Sprintf("Loading node detail%s...", lbl)
 	}
 	gInnerW := maxInt(8, rightW-2)
 	gVis := maxInt(1, graphH-2)
@@ -1157,14 +1595,26 @@ func RenderScreen(a *AppState, w, h int) string {
 		return "\x1b[H\x1b[2JTerminal too small (need >= 56x14). Press q to quit."
 	}
 	var sb strings.Builder
-	sb.WriteString("\x1b[H")
-	sb.WriteString(renderTopHeader(a, w) + "\r\n")
+	// Synchronized output + explicit row addressing eliminates tearing/scroll artifacts.
+	sb.WriteString("\x1b[?2026h")
+	row := 1
+	writeRow := func(line string) {
+		if row > h {
+			return
+		}
+		sb.WriteString(fmt.Sprintf("\x1b[%d;1H", row))
+		sb.WriteString(padVisible(line, w))
+		sb.WriteString(ansiReset + "\x1b[K")
+		row++
+	}
+
+	writeRow(renderTopHeader(a, w))
 
 	usedTop := 1
 	if h >= 18 {
 		kpis := renderKPIRow(a, w)
 		for _, ln := range kpis {
-			sb.WriteString(ln + "\r\n")
+			writeRow(ln)
 		}
 		usedTop += len(kpis)
 	}
@@ -1173,26 +1623,36 @@ func RenderScreen(a *AppState, w, h int) string {
 	var body []string
 	if a.ActiveView == ViewEvents {
 		body = renderEventsView(a, w, bodyH)
+	} else if a.ActiveView == ViewMitre {
+		body = renderMitreView(a, w, bodyH)
 	} else {
 		body = renderGraphView(a, w, bodyH)
 	}
 	for _, ln := range body {
-		sb.WriteString(ln + "\x1b[K\r\n")
+		writeRow(ln)
 	}
 
 	foot := a.StatusMsg
 	if foot == "" {
 		if a.ActiveView == ViewEvents {
-			foot = " [1]Events [2]Graph │ Tab:pane  Enter:trace/jump  b:back  Space:pin  B:b64  f:findings  /:search  x:extract  ?:help  q:quit "
+			if a.MitreFilter != "" {
+				foot = " [1]Events [2]Graph [3]ATT&CK │ M:clear ATT&CK  Enter:trace  Space:pin  B:b64  /:search  x:extract  ?:help  q:quit "
+			} else {
+				foot = " [1]Events [2]Graph [3]ATT&CK │ Tab:pane  Enter:trace/jump  b:back  Space:pin  B:b64  f:findings  /:search  x:extract  ?:help  q:quit "
+			}
+		} else if a.ActiveView == ViewMitre {
+			foot = " [1]Events [2]Graph [3]ATT&CK │ Tab:pane  Up/Down:select  Enter:filter Events  F:filter Tactic  r:reload  ?:help  q:quit "
 		} else {
-			foot = " [1]Events [2]Graph │ Tab:pane  Enter:pivot  b:back  c:type  B:b64  a/e/v/t/p/n/d  x:extract  /:find  ?:help  q:quit "
+			foot = " [1]Events [2]Graph [3]ATT&CK │ Tab:pane  Enter:pivot  b:back  c:type  B:b64  a/e/v/t/p/n/d  x:extract  /:find  ?:help  q:quit "
 		}
 	}
-	sb.WriteString(ansiBgFoot + padRunes(foot, w) + ansiReset)
+	sb.WriteString(fmt.Sprintf("\x1b[%d;1H", h))
+	sb.WriteString(ansiBgFoot + padRunes(foot, w) + ansiReset + "\x1b[K")
 
 	if a.Modal != nil {
 		renderModal(&sb, a.Modal, w, h)
 	}
+	sb.WriteString("\x1b[?2026l")
 	return sb.String()
 }
 
@@ -1205,12 +1665,14 @@ func renderModal(sb *strings.Builder, m *ModalState, w, h int) {
 	if m.Kind == ModalHelp {
 		content = []string{
 			ansiBold + ansiAccent + "Views & Navigation:" + ansiReset,
-			"  1 / 2          Switch view ([1] Events & Trace / [2] Graph Explorer)",
+			"  1 / 2 / 3      Switch view ([1] Events / [2] Graph / [3] MITRE ATT&CK)",
+			"  M              Open MITRE ATT&CK view (or clear active filter in [1])",
 			"  Tab/Shift+Tab  Cycle panes in current view (also h/l, Left/Right)",
 			"  Up/Down, j/k   Move selection or scroll",
 			"  PgUp/PgDn      Jump 10 rows (also Ctrl+U / Ctrl+D)",
 			"  Home/End, g/G  Jump to top / bottom",
-			"  Enter          Events: jump to lead-up event | Graph: pivot to neighbor",
+			"  Enter          [1] jump | [2] pivot | [3] filter Events by tactic/ID",
+			"  F              [3] MITRE ATT&CK: filter Events by highlighted tactic",
 			"  b              Navigate back in jump/pivot history",
 			"",
 			ansiBold + ansiAccent + "Events, Tracing & Extraction:" + ansiReset,

@@ -28,21 +28,60 @@ type GraphSummary struct {
 	TimeEnd     string         `json:"time_end"`
 }
 
+type MitreRef struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Tactic string `json:"tactic"`
+	URL    string `json:"url"`
+}
+
+type MitreTacticStat struct {
+	Tactic      string `json:"tactic"`
+	Findings    int    `json:"findings"`
+	Events      int    `json:"events"`
+	Techniques  int    `json:"techniques"`
+	Hosts       int    `json:"hosts"`
+	MaxSeverity string `json:"max_severity"`
+}
+
+type MitreTechStat struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Tactic      string   `json:"tactic"`
+	URL         string   `json:"url"`
+	Findings    int      `json:"findings"`
+	Events      int      `json:"events"`
+	Hosts       []string `json:"hosts"`
+	MaxSeverity string   `json:"max_severity"`
+}
+
+type MitreBreakdown struct {
+	TotalFindings   int               `json:"total_findings"`
+	TotalTechniques int               `json:"total_techniques"`
+	TotalTactics    int               `json:"total_tactics"`
+	Tactics         []MitreTacticStat `json:"tactics"`
+	Techniques      []MitreTechStat   `json:"techniques"`
+}
+
 type EventListItem struct {
-	ID          int    `json:"id"`
-	TS          string `json:"ts"`
-	Host        string `json:"host"`
-	Source      string `json:"source"`
-	File        string `json:"file"`
-	LineNo      int    `json:"line_no"`
-	Text        string `json:"text"`
-	DecodedText string `json:"decoded_text"`
-	Notes       string `json:"notes"`
-	Manual      int    `json:"manual"`
-	Severity    string `json:"severity"`
-	RuleName    string `json:"rule_name"`
-	Category    string `json:"category"`
-	TraceCount  int    `json:"trace_count"`
+	ID              int        `json:"id"`
+	TS              string     `json:"ts"`
+	Host            string     `json:"host"`
+	Source          string     `json:"source"`
+	File            string     `json:"file"`
+	LineNo          int        `json:"line_no"`
+	Text            string     `json:"text"`
+	DecodedText     string     `json:"decoded_text"`
+	Notes           string     `json:"notes"`
+	Manual          int        `json:"manual"`
+	Severity        string     `json:"severity"`
+	RuleName        string     `json:"rule_name"`
+	Category        string     `json:"category"`
+	TraceCount      int        `json:"trace_count"`
+	MitreTechniques string     `json:"mitre_techniques"`
+	MitreTactics    string     `json:"mitre_tactics"`
+	MitreURLs       string     `json:"mitre_urls"`
+	MitreAttack     []MitreRef `json:"mitre_attack"`
 }
 
 type EventListResult struct {
@@ -51,24 +90,28 @@ type EventListResult struct {
 }
 
 type LeadupStep struct {
-	StepIndex   int    `json:"step_index"`
-	EventID     int    `json:"event_id"`
-	Priority    int    `json:"priority"`
-	Stage       string `json:"stage"`
-	Reason      string `json:"reason"`
-	IsTarget    bool   `json:"is_target"`
-	TS          string `json:"ts"`
-	Host        string `json:"host"`
-	Source      string `json:"source"`
-	File        string `json:"file"`
-	LineNo      int    `json:"line_no"`
-	Text        string `json:"text"`
-	DecodedText string `json:"decoded_text"`
-	Notes       string `json:"notes"`
-	Severity    string `json:"severity"`
-	RuleName    string `json:"rule_name"`
-	Category    string `json:"category"`
-	Entities    string `json:"entities"`
+	StepIndex       int        `json:"step_index"`
+	EventID         int        `json:"event_id"`
+	Priority        int        `json:"priority"`
+	Stage           string     `json:"stage"`
+	Reason          string     `json:"reason"`
+	IsTarget        bool       `json:"is_target"`
+	TS              string     `json:"ts"`
+	Host            string     `json:"host"`
+	Source          string     `json:"source"`
+	File            string     `json:"file"`
+	LineNo          int        `json:"line_no"`
+	Text            string     `json:"text"`
+	DecodedText     string     `json:"decoded_text"`
+	Notes           string     `json:"notes"`
+	Severity        string     `json:"severity"`
+	RuleName        string     `json:"rule_name"`
+	Category        string     `json:"category"`
+	Entities        string     `json:"entities"`
+	MitreTechniques string     `json:"mitre_techniques"`
+	MitreTactics    string     `json:"mitre_tactics"`
+	MitreURLs       string     `json:"mitre_urls"`
+	MitreAttack     []MitreRef `json:"mitre_attack"`
 }
 
 type EventLeadup struct {
@@ -134,15 +177,19 @@ type EventItem struct {
 }
 
 type TraceStep struct {
-	StepIndex    int    `json:"step_index"`
-	Stage        string `json:"stage"`
-	RuleID       string `json:"rule_id"`
-	Severity     string `json:"severity"`
-	Summary      string `json:"summary"`
-	EventTS      string `json:"event_ts"`
-	EventText    string `json:"event_text"`
-	EventDecoded string `json:"event_decoded"`
-	EventHost    string `json:"event_host"`
+	StepIndex       int        `json:"step_index"`
+	Stage           string     `json:"stage"`
+	RuleID          string     `json:"rule_id"`
+	Severity        string     `json:"severity"`
+	Summary         string     `json:"summary"`
+	EventTS         string     `json:"event_ts"`
+	EventText       string     `json:"event_text"`
+	EventDecoded    string     `json:"event_decoded"`
+	EventHost       string     `json:"event_host"`
+	MitreTechniques string     `json:"mitre_techniques"`
+	MitreTactics    string     `json:"mitre_tactics"`
+	MitreURLs       string     `json:"mitre_urls"`
+	MitreAttack     []MitreRef `json:"mitre_attack"`
 }
 
 type TraceItem struct {
@@ -376,16 +423,26 @@ func (c *RPCClient) DeleteNode(nodeID int) error {
 	return c.callInto("delete_node", map[string]any{"node_id": nodeID}, nil)
 }
 
-func (c *RPCClient) ListEvents(query, host string, findingsOnly bool, limit, offset int) (EventListResult, error) {
+func (c *RPCClient) ListEvents(query, host, mitreFilter string, findingsOnly bool, limit, offset int) (EventListResult, error) {
 	var res EventListResult
-	err := c.callInto("list_events", map[string]any{
+	params := map[string]any{
 		"query":         query,
 		"host":          host,
 		"findings_only": findingsOnly,
 		"limit":         limit,
 		"offset":        offset,
-	}, &res)
+	}
+	if mitreFilter != "" {
+		params["mitre_filter"] = mitreFilter
+	}
+	err := c.callInto("list_events", params, &res)
 	return res, err
+}
+
+func (c *RPCClient) MitreBreakdown() (MitreBreakdown, error) {
+	var mb MitreBreakdown
+	err := c.callInto("mitre_breakdown", nil, &mb)
+	return mb, err
 }
 
 func (c *RPCClient) EventLeadup(eventID int) (*EventLeadup, error) {

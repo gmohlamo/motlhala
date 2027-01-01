@@ -66,6 +66,7 @@ class FindingRule:
     patterns: Tuple[str, ...] = ()
     keywords: Tuple[str, ...] = ()
     exclude_patterns: Tuple[str, ...] = ()
+    prefilter: Tuple[str, ...] = ()
     tags: Tuple[str, ...] = ()
     extract_hosts: bool = False
     extract_creds: bool = False
@@ -130,6 +131,7 @@ class ChainNode:
     summary: str
     matched_text: str = ""
     entities: Dict[str, List[str]] = field(default_factory=dict)
+    tags: Tuple[str, ...] = ()
 
 
 @dataclass
@@ -226,6 +228,7 @@ class RuleRegistry:
             patterns=tuple(rule.patterns),
             keywords=tuple(rule.keywords),
             exclude_patterns=tuple(rule.exclude_patterns),
+            prefilter=tuple(rule.prefilter),
             tags=tuple(rule.tags),
             extract_hosts=bool(rule.extract_hosts),
             extract_creds=bool(rule.extract_creds),
@@ -321,6 +324,7 @@ class RuleRegistry:
                 patterns=_as_str_tuple(entry.get("patterns"), "patterns"),
                 keywords=_as_str_tuple(entry.get("keywords"), "keywords"),
                 exclude_patterns=_as_str_tuple(entry.get("exclude_patterns"), "exclude_patterns"),
+                prefilter=_as_str_tuple(entry.get("prefilter"), "prefilter"),
                 tags=_as_str_tuple(entry.get("tags"), "tags"),
                 extract_hosts=bool(entry.get("extract_hosts", False)),
                 extract_creds=bool(entry.get("extract_creds", False)),
@@ -459,16 +463,22 @@ def build_default_registry() -> RuleRegistry:
             description="Commands querying current user, groups, hostname, OS version, or local account databases.",
             patterns=(
                 r"\bwhoami\b",
-                r"(?:^|[;&|]\s*|\s)id(?:\s+-[A-Za-z]+|\s*$|\s*[;&|])",
+                r"(?:^|\d{2}:\d{2}:\d{2}\s+|[;&|`(]\s*|\bsudo\s+)(?:/usr/bin/|/bin/)?id(?:\s+-[aAugGnrzZ]+|\s*$|\s*[;&|)])",
+                r"\bid\s+-(?:un|gn|Gn|u|g|G|a|r|z|Z)\b",
                 r"\buname\s+-[a-zA-Z]*[arsmn]",
                 r"\bhostnamectl\b",
-                r"(?:^|[;&|]\s*|\s)hostname(?:\s+-+[a-zA-Z]+|\s*$|\s*[;&|])",
+                r"(?:^|\d{2}:\d{2}:\d{2}\s+|[;&|`(]\s*|\bsudo\s+)(?:/usr/bin/|/bin/)?hostname(?:\s+-[fFiIsadA]+|\s*$|\s*[;&|)])",
+                r"\bhostname\s+-[fFiIsadA]\b",
                 r"\b(?:cat|less|more|head|tail|awk|cut|grep)\b[^\n]*(?:/etc/passwd|/etc/group)",
                 r"\bgetent\s+(?:passwd|group)\b",
                 r"\bnet\s+(?:user|group|localgroup)\b",
+                r"\bwhoami\s+/(?:all|priv|groups)\b",
+                r"\bsysteminfo\b",
+                r"\bcmdkey\s+/list\b",
+                r"\bvaultcmd\s+/list\b",
                 r"\b(?:quser|qwinsta)\b",
             ),
-            tags=("enumeration", "discovery", "identity"),
+            tags=("enumeration", "discovery", "identity", "T1033", "T1082", "T1087"),
             extract_artifacts=True,
         )
     )
@@ -488,7 +498,7 @@ def build_default_registry() -> RuleRegistry:
                 r"\broute\s+print\b",
                 r"\b(?:cat|type|grep)\b[^\n]*/etc/hosts\b",
             ),
-            tags=("enumeration", "discovery", "network"),
+            tags=("enumeration", "discovery", "network", "T1016", "T1049"),
         )
     )
     reg.add_finding_rule(
@@ -506,7 +516,7 @@ def build_default_registry() -> RuleRegistry:
                 r"\bcrontab\s+-l\b",
                 r"\bsystemctl\s+list-(?:units|timers|unit-files)\b",
             ),
-            tags=("enumeration", "discovery", "host"),
+            tags=("enumeration", "discovery", "host", "T1057", "T1082"),
         )
     )
     reg.add_finding_rule(
@@ -519,8 +529,11 @@ def build_default_registry() -> RuleRegistry:
             patterns=(
                 r"\b(?:ldapsearch|nltest|dsquery|bloodhound|sharphound|adfind|rpcclient|enum4linux|kerbrute)\b",
                 r"\b(?:crackmapexec|netexec|nxc)\b",
+                r"\bnltest\s+/(?:dclist|domain_trusts)\b",
+                r"\bnet(?:\.exe)?\s+(?:group|view|accounts)\b[^\n]*/domain\b",
+                r"\b(?:Get-ADUser|Get-ADComputer|Get-ADGroup|Get-DomainUser|Get-NetUser|PowerView|adidnsdump)\b",
             ),
-            tags=("enumeration", "ad", "ldap"),
+            tags=("enumeration", "ad", "ldap", "T1087.002", "T1482", "T1069.002"),
             extract_hosts=True,
             extract_creds=True,
             extract_artifacts=True,
@@ -537,7 +550,7 @@ def build_default_registry() -> RuleRegistry:
                 r"\bfind\s+[/~.]\S*[^\n]*(?:-name|-iname|-perm|-user|pass|cred|key|conf|\.env|shadow|id_rsa)",
                 r"\b(?:grep|egrep|rg|findstr|Select-String)\b[^\n]*(?:password|passwd|secret|token|api[_-]?key|jdbc|dsn|db_pass)",
             ),
-            tags=("enumeration", "discovery", "secret_search"),
+            tags=("enumeration", "discovery", "secret_search", "T1083", "T1552.001"),
             extract_artifacts=True,
         )
     )
@@ -558,7 +571,7 @@ def build_default_registry() -> RuleRegistry:
                 r"\.(?:aws/credentials|pgpass|my\.cnf|netrc|git-credentials|bash_history|zsh_history)",
                 r"(?:\.kdbx\b|\bNTDS\.dit\b)",
             ),
-            tags=("credential_access", "sensitive_file"),
+            tags=("credential_access", "sensitive_file", "T1003.008", "T1552.001", "T1552.004"),
             extract_creds=True,
             extract_artifacts=True,
         )
@@ -576,7 +589,7 @@ def build_default_registry() -> RuleRegistry:
                 r"\bwp-config\.php\b|\bapplication\.(?:properties|yml|yaml)\b|\bweb\.config\b|"
                 r"\bsecrets?\.(?:yml|yaml|json|toml|ini)\b|\bdatabase\.yml\b|\bcredentials\b)",
             ),
-            tags=("credential_access", "config"),
+            tags=("credential_access", "config", "T1552.001"),
             extract_creds=True,
             extract_artifacts=True,
         )
@@ -593,8 +606,14 @@ def build_default_registry() -> RuleRegistry:
                 r"\bprocdump[^\n]*lsass\b",
                 r"comsvcs\.dll[^\n]*MiniDump",
                 r"\b(?:GetUserSPNs|GetNPUsers)(?:\.py)?\b",
+                r"\bntdsutil(?:\.exe)?\b[^\n]*(?:ac\s+i\s+ntds|\bifm\b|create\s+full)",
+                r"\breg(?:\.exe)?\s+save\s+hklm\\(?:sam|system|security)\b",
+                r"\bvssadmin(?:\.exe)?\s+create\s+shadow\b|GLOBALROOT\\Device\\HarddiskVolumeShadowCopy",
+                r"\b(?:rubeus|nanodump|handlekatz|certipy|certify|sharpdpapi|seatbelt|pspy|linenum)\b",
+                r"\b(?:crackmapexec|netexec|nxc)\b[^\n]*(?:--sam|--lsa|--ntds)\b",
+                r"\bgcore\s+\d+|/proc/\d+/(?:mem|maps)\b",
             ),
-            tags=("credential_access", "dumping"),
+            tags=("credential_access", "dumping", "T1003.001", "T1003.002", "T1003.003"),
             extract_hosts=True,
             extract_creds=True,
             extract_artifacts=True,
@@ -611,8 +630,15 @@ def build_default_registry() -> RuleRegistry:
             category="command_exec",
             severity="medium",
             description="Interactive or automated SSH, SCP, SFTP, or sshpass command.",
-            patterns=(r"\b(?:ssh|scp|sftp|sshpass)\s+[^\s;&|]+",),
-            tags=("command_exec", "remote_access", "ssh"),
+            patterns=(
+                r"\bsshpass\s+-[pef]\s*\S+",
+                r"\b(?:ssh|scp|sftp)\s+(?:-[1246AaCfGgKkMNnqsTtVvXxYy]+\s+|-[bcDEeFIiJLlmOopQRSWw]\s+\S+\s+)*[A-Za-z0-9._-]+@[A-Za-z0-9._-]+",
+                r"\b(?:ssh|scp|sftp)\s+(?:-[bcDEeFIiJLlmOopQRSWw]\s+\S+|-[LRD]\s*\S+)",
+            ),
+            exclude_patterns=(
+                r"\bssh\s+(?:connection|daemon|service|server|session|login|auth|error|failed|timeout|protocol)\b",
+            ),
+            tags=("command_exec", "remote_access", "ssh", "T1021.004"),
             extract_hosts=True,
             extract_creds=True,
             extract_artifacts=True,
@@ -625,8 +651,10 @@ def build_default_registry() -> RuleRegistry:
             category="command_exec",
             severity="medium",
             description="Telnet command used for remote access or port/service probing.",
-            patterns=(r"\btelnet\s+[^\s;&|]+",),
-            tags=("command_exec", "remote_access", "telnet"),
+            patterns=(
+                r"\btelnet\s+(?:-[468ELadr]\s+)*(?:(?:\d{1,3}\.){3}\d{1,3}|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+|[A-Za-z0-9_-]+\s+\d{1,5})\b",
+            ),
+            tags=("command_exec", "remote_access", "telnet", "T1021"),
             extract_hosts=True,
         )
     )
@@ -637,8 +665,10 @@ def build_default_registry() -> RuleRegistry:
             category="command_exec",
             severity="medium",
             description="PostgreSQL CLI client invocation.",
-            patterns=(r"\bpsql\b",),
-            tags=("command_exec", "database", "psql"),
+            patterns=(
+                r"(?:\bPGPASSWORD=\S+\s+)?\bpsql\b\s+(?:-[hUpdWcfaAlq]|--(?:host|username|dbname|port|command|file)|postgres(?:ql)?://)",
+            ),
+            tags=("command_exec", "database", "psql", "T1005"),
             extract_hosts=True,
             extract_creds=True,
             extract_artifacts=True,
@@ -651,8 +681,11 @@ def build_default_registry() -> RuleRegistry:
             category="command_exec",
             severity="medium",
             description="MySQL, MariaDB, or mysqldump CLI invocation.",
-            patterns=(r"\b(?:mysql|mariadb|mysqldump)\b",),
-            tags=("command_exec", "database", "mysql"),
+            patterns=(
+                r"(?:\bMYSQL_PWD=\S+\s+)?\b(?:mysql|mariadb|mysqldump)\b\s+(?:-[hupPeDfB]|--(?:host|user|password|port|execute|database|all-databases))",
+            ),
+            exclude_patterns=(r"\b(?:mysql|mariadb)\.service\b|\bsystemd\[",),
+            tags=("command_exec", "database", "mysql", "T1005"),
             extract_hosts=True,
             extract_creds=True,
             extract_artifacts=True,
@@ -661,13 +694,81 @@ def build_default_registry() -> RuleRegistry:
     reg.add_finding_rule(
         FindingRule(
             id="cmd_dev_tcp",
-            name="Bash /dev/tcp or /dev/udp Socket",
+            name="Bash /dev/tcp or /dev/udp Reverse Shell",
             category="command_exec",
             severity="critical",
-            description="Direct shell TCP/UDP device redirection commonly used for reverse shells or exfiltration.",
-            patterns=(r"/dev/(?:tcp|udp)/[^\s/'\";&|]+",),
-            tags=("command_exec", "reverse_shell", "network"),
+            description="Interactive shell or file-descriptor redirection over /dev/tcp or /dev/udp (tuned to exclude simple port/health probes).",
+            patterns=(
+                r"\b(?:ba|z|k|a|da)?sh\b[^\n]*(?:\s-[a-zA-Z]*i\b|\s--interactive\b)[^\n]*(?:>&|&>|>\s*)/dev/(?:tcp|udp)/[^\s/'\";&|]+",
+                r"\b(?:ba|z|k|a|da)?sh\b[^\n]*-c\s+['\"][^\n]*(?:ba|z|k|a|da)?sh\s+-[a-zA-Z]*i[^\n]*/dev/(?:tcp|udp)/[^\s/'\";&|]+",
+                r"(?:>&|&>)\s*/dev/(?:tcp|udp)/[^\s/'\";&|]+[^\n]*0>&1",
+                r"\bexec\s+\d+<>/dev/(?:tcp|udp)/[^\s/'\";&|]+[^\n]*(?:\b(?:ba|z|k|a|da)?sh\b|while\s+read|<&\d+)",
+                r"\d+<&\d+\s*;?\s*exec\s+\d+<>/dev/(?:tcp|udp)/[^\s/'\";&|]+",
+                r"\bzmodload\s+zsh/net/tcp\b[^\n]*\bztcp\b",
+            ),
+            tags=("command_exec", "reverse_shell", "network", "T1059.004"),
             extract_hosts=True,
+        )
+    )
+    reg.add_finding_rule(
+        FindingRule(
+            id="cmd_reverse_shell",
+            name="Reverse Shell / Staged Execution Payload",
+            category="command_exec",
+            severity="critical",
+            description="Cross-platform reverse shell and staged execution one-liners modeled after 0dayCTF/reverse-shell-generator (Linux, Windows, macOS, multi-language).",
+            patterns=(
+                # Windows PowerShell #1-#4 (TCP / TLS / ConPtyShell / PowerCat / DownloadString / ASCIIEncoding)
+                r"\b(?:System\.)?Net\.Sockets\.TCPClient\b[^\n]*(?:GetStream|StreamReader|\bIEX\b|Invoke-Expression|ASCIIEncoding)",
+                r"System\.Text\.ASCIIEncoding[^\n]*TCPClient",
+                r"\b(?:System\.)?Net\.Security\.SslStream\b[^\n]*AuthenticateAsClient",
+                r"\b(?:Invoke-ConPtyShell|CreatePseudoConsole[^\n]*(?:TCPClient|cmd(?:\.exe)?))\b",
+                r"\b(?:powercat\b[^\n]*-c\s+\S+[^\n]*-e\s+|Invoke-PowerShellTcp)\b",
+                r"\b(?:IEX|Invoke-Expression)\b[^\n]*(?:DownloadString|Net\.WebClient|Invoke-WebRequest|\biwr\b|Invoke-RestMethod|\birm\b)",
+                # Netcat / Ncat / BusyBox / Rustcat (Linux + Windows nc.exe/ncat.exe)
+                r"\b(?:(?:busybox\s+)?(?:nc|ncat|netcat|rustcat|rcat)(?:\.exe)?)\b[^\n]*(?:\s-(?:[a-zA-Z]*[ec])\s+|--(?:sh-)?exec[=\s]+)(?:/\S*/)?(?:(?:ba|z|k|a|da)?sh|cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh)\b",
+                # Named pipe (mkfifo) + socket client + shell
+                r"\bmkfifo\s+\S+[^\n]*(?:\b(?:nc|ncat|netcat|telnet|openssl)\b[^\n]*\b(?:ba|z|k|a|da)?sh\b|\b(?:ba|z|k|a|da)?sh\b[^\n]*\b(?:nc|ncat|netcat|telnet|openssl)\b)",
+                # Socat (Linux + Windows socat.exe)
+                r"\bsocat(?:\.exe)?\b[^\n]*(?:(?:TCP|TCP4|TCP6|UDP|OPENSSL)\S*[^\n]*(?:EXEC|SYSTEM):|(?:EXEC|SYSTEM):[^\n]*(?:TCP|TCP4|TCP6|UDP|OPENSSL))",
+                # Python (Linux + Windows)
+                r"\bpython(?:\d(?:\.\d+)?)?(?:\.exe)?\b[^\n]*-c\b[^\n]*socket[^\n]*connect[^\n]*(?:dup2|pty\.spawn|subprocess|Popen|os\.system|cmd(?:\.exe)?|threading)",
+                # PHP (Linux + Windows)
+                r"\bphp[0-9.]*(?:\.exe)?\b[^\n]*-r\b[^\n]*(?:fsockopen|pfsockopen|stream_socket_client|socket_create)[^\n]*(?:proc_open|shell_exec|\bexec\b|\bsystem\b|passthru|popen|cmd(?:\.exe)?|/bin/(?:ba)?sh)",
+                # Node.js (Linux + Windows)
+                r"require\(['\"]net['\"]\)[^\n]*child_process|child_process[^\n]*require\(['\"]net['\"]\)",
+                # Java & Groovy (cross-platform)
+                r"Runtime\.getRuntime\(\)[^\n]*\.exec\([^\n]*(?:Socket|/bin/(?:ba)?sh|cmd(?:\.exe)?|powershell)",
+                r"ProcessBuilder\([^\n]*(?:\bsh\b|cmd(?:\.exe)?|powershell)[^\n]*Socket|new\s+Socket\([^\n]*ProcessBuilder",
+                # Golang
+                r"\bnet\.Dial\(['\"]tcp['\"][^\n]*exec\.Command\([^\n]*(?:\bsh\b|cmd|powershell)",
+                # C# / .NET
+                r"ProcessStartInfo[^\n]*(?:cmd(?:\.exe)?|powershell|/bin/(?:ba)?sh)[^\n]*(?:TcpClient|NetworkStream|Socket)|(?:TcpClient|NetworkStream)[^\n]*ProcessStartInfo[^\n]*(?:cmd(?:\.exe)?|powershell|/bin/(?:ba)?sh)",
+                # Perl (Linux + Windows IO::Socket::INET)
+                r"\bperl(?:\.exe)?\b[^\n]*-(?:e|MIO)[^\n]*(?:Socket|IO::Socket::INET)[^\n]*(?:STDIN|STDOUT|\bexec\b|cmd(?:\.exe)?|/bin/(?:ba)?sh)",
+                # Ruby (Linux + Windows)
+                r"\bruby(?:\.exe)?\b[^\n]*-rsocket\b[^\n]*TCPSocket[^\n]*(?:\bexec\b|popen|system|IO\.popen|\bsh\b|\bcmd\b)",
+                # Lua (Linux + Windows)
+                r"\blua[0-9.]*(?:\.exe)?\b[^\n]*-e\b[^\n]*socket[^\n]*\.tcp[^\n]*(?:io\.popen|os\.execute)",
+                # Awk / Gawk
+                r"\b(?:g|m|n)?awk\b[^\n]*/inet/tcp/",
+                # Rust / Dart / Haskell / Crystal / V / JScript / Tclsh / SQLite3
+                r"TcpStream::connect[^\n]*Command::new\([^\n]*(?:\bsh\b|cmd)",
+                r"Socket\.connect\([^\n]*Process\.start\(",
+                r"Network\.Socket[^\n]*(?:System\.Process|callCommand)",
+                r"TCPSocket\.new[^\n]*Process\.run",
+                r"\bnet\.dial_tcp[^\n]*os\.execute",
+                r"ActiveXObject\(['\"]WScript\.Shell['\"]\)[^\n]*(?:XMLHTTP|Run|Exec)",
+                r"\btclsh\b[^\n]*socket[^\n]*\bexec\b",
+                r"\bsqlite3\s+/dev/null\s+['\"]\.shell\s+",
+                # OpenSSL / Telnet / curl|sh
+                r"\bopenssl(?:\.exe)?\s+s_client\b[^\n]*-connect\b[^\n]*(?:\|\s*(?:/\S*/)?(?:ba|z|k|a|da)?sh\b|mkfifo|cmd(?:\.exe)?)",
+                r"\btelnet\s+\S+\s+\d+\s*\|\s*(?:/\S*/)?(?:ba|z|k|a|da)?sh\b",
+                r"\b(?:curl|wget)\b[^\n]*\|\s*(?:sudo\s+)?(?:/\S*/)?(?:ba|z|k|a|da)?sh\b",
+            ),
+            tags=("command_exec", "reverse_shell", "network", "T1059"),
+            extract_hosts=True,
+            extract_artifacts=True,
         )
     )
     reg.add_finding_rule(
@@ -678,11 +779,11 @@ def build_default_registry() -> RuleRegistry:
             severity="medium",
             description="Outbound HTTP(S) client used for payload retrieval, API calls, or exfiltration.",
             patterns=(
-                r"\b(?:curl|wget)\s+[^\s;&|]+",
-                r"\b(?:Invoke-WebRequest|iwr)\b",
-                r"\bcertutil\b[^\n]*-urlcache",
+                r"\b(?:curl|wget)\s+(?:[^\n]*?(?:https?|s?ftp|tftp)://|(?:-[sSLkoOuHdXFAxqT]\b|--(?:header|data|user|output|upload-file|proxy|insecure)\b))",
+                r"\b(?:Invoke-WebRequest|iwr)\s+(?:[^\n]*?(?:https?://|-Uri\b|-OutFile\b))",
+                r"\bcertutil\b[^\n]*(?:-urlcache|-split\s+-f)",
             ),
-            tags=("command_exec", "http", "network"),
+            tags=("command_exec", "http", "network", "T1105"),
             extract_hosts=True,
             extract_creds=True,
             extract_artifacts=True,
@@ -695,8 +796,10 @@ def build_default_registry() -> RuleRegistry:
             category="command_exec",
             severity="high",
             description="Active network port/service scanning command.",
-            patterns=(r"\b(?:nmap|masscan|rustscan|naabu)\b",),
-            tags=("command_exec", "enumeration", "scan"),
+            patterns=(
+                r"\b(?:nmap|masscan|rustscan|naabu)\s+(?:-[a-zA-Z0-9]+|(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)",
+            ),
+            tags=("command_exec", "enumeration", "scan", "T1046"),
             extract_hosts=True,
         )
     )
@@ -712,7 +815,7 @@ def build_default_registry() -> RuleRegistry:
                 r"\b(?:psexec|wmiexec|smbexec|atexec|dcomexec|secretsdump|ntlmrelayx|mssqlclient|smbclient|"
                 r"GetUserSPNs|GetNPUsers|getTGT|getST|ticketer)\.py\b",
             ),
-            tags=("command_exec", "lateral_movement", "impacket"),
+            tags=("command_exec", "lateral_movement", "impacket", "T1021.002", "T1047", "T1003.003"),
             extract_hosts=True,
             extract_creds=True,
             extract_artifacts=True,
@@ -726,9 +829,13 @@ def build_default_registry() -> RuleRegistry:
             severity="high",
             description="Raw socket, reverse shell, or tunneling utility execution.",
             patterns=(
-                r"(?:^|[;&|]\s*|\s)(?:nc|ncat|netcat|socat|chisel|ligolo|proxychains4?|plink)\s+[^\s;&|]+",
+                r"(?:^|[;&|]\s*|\s)(?:nc|ncat|netcat|socat)\s+(?:-[a-zA-Z0-9]+|(?:\d{1,3}\.){3}\d{1,3}\s+\d{1,5}|[A-Za-z0-9.-]+\s+\d{1,5}|(?:TCP|UDP|OPENSSL|EXEC|SYSTEM):)",
+                r"(?:^|[;&|]\s*|\s)(?:chisel|ligolo|proxychains4?|plink)\s+[^\s;&|]+",
             ),
-            tags=("command_exec", "reverse_shell", "tunnel"),
+            exclude_patterns=(
+                r"\b(?:nc|ncat|netcat)\s+-[a-zA-Z]*z[a-zA-Z]*\s+(?:localhost|127\.0\.0\.1)\b",
+            ),
+            tags=("command_exec", "reverse_shell", "tunnel", "T1090", "T1572"),
             extract_hosts=True,
             extract_creds=True,
             extract_artifacts=True,
@@ -749,10 +856,11 @@ def build_default_registry() -> RuleRegistry:
                 r"\bssh\s+(?:-[^\s]+\s+)*[A-Za-z0-9._-]+@[A-Za-z0-9.-]+",
                 r"\b(?:evil-winrm|xfreerdp|rdesktop|smbclient|psexec\.py|wmiexec\.py|smbexec\.py|atexec\.py)\b",
                 r"\bnet\s+use\s+\\\\[A-Za-z0-9.-]+",
+                r"\bwmic\s+/node:\S+",
+                r"\b(?:Enter-PSSession|Invoke-Command)\b[^\n]*-ComputerName\s+\S+",
                 r"Accepted\s+(?:password|publickey)\s+for\s+\S+\s+from\s+(?:\d{1,3}\.){3}\d{1,3}",
-                r"\bconnect\s+to\s+(?:\d{1,3}\.){3}\d{1,3}",
             ),
-            tags=("lateral_movement", "host_pivot"),
+            tags=("lateral_movement", "host_pivot", "T1021"),
             extract_hosts=True,
             extract_creds=True,
         )
@@ -772,16 +880,289 @@ def build_default_registry() -> RuleRegistry:
                 r"\b(?:PGPASSWORD|MYSQL_PWD|SSHPASS)\s*=\s*\S+",
                 r"\bsshpass\s+-p\s*\S+",
                 r"--password(?:=|\s+)\S+",
+                r"\b(?:mysql|mariadb|mysqldump)\b[^\n]*\s-p[^\s'\";&|]{3,}",
                 r"\bAuthorization:\s*(?:Basic|Bearer)\s+[A-Za-z0-9._~+/=-]+",
                 r"\bX-API-Key:\s*[A-Za-z0-9._-]+",
                 r"\b(?:curl|wget)\b[^\n]*(?:\s-u\s+|\s--user[=\s])\S+:\S+",
-                r"\b[A-Za-z0-9._%+-]+:[^\s@/:]{3,}@(?:[A-Za-z0-9.-]+|(?:\d{1,3}\.){3}\d{1,3})",
-                r"\b(?:password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]\s*['\"]?[^\s'\",;]{4,}",
+                r"\b(?!(?:https?|ftp|ssh|mailto):)[A-Za-z0-9._%+-]+:[^\s@/:]{3,}@(?:[A-Za-z0-9.-]+|(?:\d{1,3}\.){3}\d{1,3})",
+                r"\b(?:password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]\s*['\"]?(?!(?:\*{3,}|<REDACTED>|REDACTED|null\b|none\b|true\b|false\b|empty\b|required\b|invalid\b|incorrect\b|expired\b|changed\b|failed\b|denied\b))[^\s'\",;]{4,}",
                 r"\s-H\s+(?:[0-9a-fA-F]{32}:)?[0-9a-fA-F]{32}\b",
             ),
-            tags=("credential", "compromised_cred"),
+            tags=("credential", "compromised_cred", "T1552.001", "T1078"),
             extract_creds=True,
             extract_hosts=True,
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # Atomic Red Team & SigmaHQ: Execution / Persistence / Defense Evasion
+    # ------------------------------------------------------------------
+    reg.add_finding_rule(
+        FindingRule(
+            id="exec_windows_lolbins",
+            name="Windows LOLBin Proxy Execution",
+            category="execution",
+            severity="high",
+            description="Abuse of signed Windows binaries for remote fetch or proxy execution (Atomic Red Team / SigmaHQ).",
+            patterns=(
+                r"\bmshta(?:\.exe)?\b[^\n]*(?:https?://|javascript:|vbscript:|\.hta\b)",
+                r"\bregsvr32(?:\.exe)?\b[^\n]*(?:/i:https?://|scrobj\.dll)",
+                r"\brundll32(?:\.exe)?\b[^\n]*(?:javascript:|comsvcs\.dll|ShellExec_RunDLL|FileProtocolHandler|advpack\.dll|ieadvpack\.dll|\\Temp\\|\\Users\\Public\\)",
+                r"\bbitsadmin(?:\.exe)?\b[^\n]*(?:/transfer|/addfile)[^\n]*https?://",
+                r"\bmsiexec(?:\.exe)?\b[^\n]*/(?:i|q)\S*\s+https?://",
+                r"\bwmic(?:\.exe)?\b[^\n]*(?:process\s+call\s+create|/format:https?://)",
+                r"\b(?:cmstp|installutil|msbuild)(?:\.exe)?\b[^\n]*(?:\s/s\b|\s/ni\b|\\Temp\\|\\Users\\Public\\|\\AppData\\)",
+                r"\bforfiles(?:\.exe)?\b[^\n]*/c\s+[^\n]*(?:cmd|powershell|mshta)",
+                r"\b(?:wscript|cscript)(?:\.exe)?\b[^\n]*(?://e:(?:vbscript|jscript)|\\Temp\\|\\Users\\Public\\|\\AppData\\)",
+            ),
+            tags=("execution", "lolbin", "T1218"),
+            extract_hosts=True,
+            extract_artifacts=True,
+        )
+    )
+    reg.add_finding_rule(
+        FindingRule(
+            id="exec_powershell_suspicious",
+            name="Suspicious PowerShell Execution",
+            category="execution",
+            severity="high",
+            description="Encoded, hidden, execution-policy-bypassing, or AMSI-tampering PowerShell activity.",
+            patterns=(
+                r"\b(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\b[^\n]*(?:\s-(?:enc|encodedcommand|ec)\s+[A-Za-z0-9+/=]{12,}|\s-(?:w|windowstyle)\s+hidden\b|\s-(?:ep|executionpolicy)\s+bypass\b[^\n]*(?:-nop|-c\b|-f\b|-enc|DownloadString|IEX))",
+                r"\[(?:System\.)?Convert\]::FromBase64String\(",
+                r"\b(?:AmsiUtils|amsiInitFailed|AmsiScanBuffer)\b",
+            ),
+            tags=("execution", "powershell", "T1059.001"),
+            extract_hosts=True,
+            extract_artifacts=True,
+        )
+    )
+    reg.add_finding_rule(
+        FindingRule(
+            id="exec_web_shell_spawn",
+            name="Web Server Spawning Shell / Recon Process",
+            category="execution",
+            severity="critical",
+            description="Potential webshell RCE indicator where IIS/Apache/Nginx/PHP-FPM/Tomcat spawns a shell or utility.",
+            patterns=(
+                r"\b(?:w3wp\.exe|httpd|apache2|nginx|php-fpm|tomcat\d*|caddy)\b[^\n]{0,120}(?:cmd\.exe|powershell(?:\.exe)?|/bin/(?:ba|da|z)?sh\b|\bwhoami\b|\bcertutil\b)",
+            ),
+            tags=("execution", "webshell", "T1505.003"),
+            extract_hosts=True,
+            extract_artifacts=True,
+        )
+    )
+    reg.add_finding_rule(
+        FindingRule(
+            id="persist_scheduled_task_cron",
+            name="Scheduled Task / Cron Persistence",
+            category="persistence",
+            severity="high",
+            description="Creation or modification of scheduled tasks, cron jobs, or staged systemd units.",
+            patterns=(
+                r"\bschtasks(?:\.exe)?\s+/create\b",
+                r"\bRegister-ScheduledTask\b",
+                r"(?:echo|cat|tee)[^\n]*>>?\s*(?:/etc/crontab|/etc/cron\.[^\s]+|/var/spool/cron/\S+)",
+                r"\bsystemctl\s+enable\s+\S+[^\n]*(?:/tmp/|/dev/shm/|/var/tmp/)",
+            ),
+            tags=("persistence", "scheduled_task", "T1053"),
+            extract_artifacts=True,
+        )
+    )
+    reg.add_finding_rule(
+        FindingRule(
+            id="persist_registry_account_service",
+            name="Registry / Account / Service Persistence",
+            category="persistence",
+            severity="high",
+            description="Autostart registry edits, service creation, account creation/privilege addition, SSH key injection, or sudoers modification.",
+            patterns=(
+                r"\breg(?:\.exe)?\s+add\b[^\n]*(?:\\CurrentVersion\\Run|\\Winlogon|\\Image File Execution Options|\\Services\\)",
+                r"\bsc(?:\.exe)?\s+(?:create|config)\b[^\n]*binPath=",
+                r"\bnet(?:\.exe)?\s+user\s+\S+\s+\S+\s+/add\b",
+                r"\bnet(?:\.exe)?\s+localgroup\s+(?:\"?administrators\"?|\"?remote desktop users\"?)\s+\S+\s+/add\b",
+                r"\buseradd\b|\busermod\b[^\n]*-(?:aG|G)\s+[^\n]*(?:sudo|wheel|root|docker)\b",
+                r">>\s*\S*authorized_keys\b|NOPASSWD[^\n]*/etc/sudoers",
+            ),
+            tags=("persistence", "account_or_registry", "T1547", "T1136"),
+            extract_creds=True,
+            extract_artifacts=True,
+        )
+    )
+    reg.add_finding_rule(
+        FindingRule(
+            id="evasion_impair_defenses",
+            name="Impair Defenses / Disable Security Controls",
+            category="defense_evasion",
+            severity="critical",
+            description="Disabling Defender/AV, firewalls, SELinux, auditd, or EDR agents.",
+            patterns=(
+                r"\b(?:Set|Add)-MpPreference\b[^\n]*(?:-DisableRealtimeMonitoring|-DisableBehaviorMonitoring|-DisableIOAVProtection|-ExclusionPath|-ExclusionProcess)",
+                r"\bnetsh(?:\.exe)?\s+advfirewall\s+set\b[^\n]*state\s+off\b",
+                r"\bsc(?:\.exe)?\s+(?:stop|config|delete)\s+(?:WinDefend|Sense|Sysmon|EventLog|MpsSvc)\b",
+                r"\bsetenforce\s+0\b|\bufw\s+disable\b|\biptables\s+-F\b",
+                r"\bsystemctl\s+(?:stop|disable)\s+(?:auditd|firewalld|ufw|apparmor|falco|wazuh|ossec|falcon-sensor)\b",
+            ),
+            tags=("defense_evasion", "impair_defenses", "T1562"),
+        )
+    )
+    reg.add_finding_rule(
+        FindingRule(
+            id="evasion_log_clearing",
+            name="Log Clearing / Indicator Removal",
+            category="defense_evasion",
+            severity="critical",
+            description="Clearing Windows Event Logs, shadow copies, bash history, or Linux log files.",
+            patterns=(
+                r"\bwevtutil(?:\.exe)?\s+(?:cl|clear-log)\s+\S+",
+                r"\bClear-EventLog\b|Remove-Item\b[^\n]*ConsoleHost_history\.txt",
+                r"\bvssadmin(?:\.exe)?\s+delete\s+shadows\b|\bwbadmin\s+delete\s+catalog\b|\bbcdedit(?:\.exe)?\s+/set\b[^\n]*recoveryenabled\s+no\b",
+                r"\bhistory\s+-c\b|\bunset\s+HISTFILE\b|\bHISTSIZE=0\b",
+                r"(?:>|truncate\s+-s\s*0|shred\b|rm\s+-[rf]+)\s+[^\n]*(?:/var/log/|bash_history|zsh_history|/var/run/utmp|/var/log/wtmp|/var/log/btmp)",
+            ),
+            tags=("defense_evasion", "indicator_removal", "T1070"),
+            extract_artifacts=True,
+        )
+    )
+    reg.add_finding_rule(
+        FindingRule(
+            id="exec_shell_tty_and_staging",
+            name="Shell TTY Upgrade / Temp Staging / Decoded Exec",
+            category="execution",
+            severity="high",
+            description="Interactive TTY upgrade tricks, staging executables in /tmp or /dev/shm, or piped Base64/certutil decoding.",
+            patterns=(
+                r"\bpython[23]?\b[^\n]*-c\b[^\n]*pty\.spawn|\bscript\s+-q?c\s+(?:/bin/)?(?:ba|da|z)?sh\s+/dev/null|\bstty\s+raw\s+-echo\b",
+                r"\bchmod\s+(?:\+x|[0-7]*[1357][0-7]*)\s+(?:/tmp/|/dev/shm/|/var/tmp/)\S+",
+                r"(?:^|\d{2}:\d{2}:\d{2}\s+|[;&|]\s*)(?:/tmp/|/dev/shm/|/var/tmp/)\.?[A-Za-z0-9._-]{2,}(?:\s|$|[;&|])",
+                r"\bbase64\s+(?:-d|--decode)\b[^\n]*\|\s*(?:sudo\s+)?(?:/bin/)?(?:ba|z|k|a|da)?sh\b|\bcertutil(?:\.exe)?\s+-decode\b",
+            ),
+            tags=("execution", "staging", "T1059.004", "T1105"),
+            extract_artifacts=True,
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # Privilege Escalation (Linux / Windows / Containers)
+    # ------------------------------------------------------------------
+    reg.add_finding_rule(
+        FindingRule(
+            id="privesc_linux_suid_sudo",
+            name="Linux Privilege Escalation / Container Escape",
+            category="privilege_escalation",
+            severity="high",
+            description="sudo -l, GTFOBins sudo escapes, SUID/SGID abuse, dangerous capabilities, container escapes, or LPE exploits.",
+            patterns=(
+                r"\bsudo\s+-l\b",
+                r"\bsudo\s+(?:su\b|(?:/bin/)?(?:ba|da|z)?sh\b|python[23]?\b|perl\b|ruby\b|awk\b|find\b[^\n]*-exec|vim?\b|less\b|more\b|tar\b[^\n]*checkpoint-action|nmap\b[^\n]*--interactive|env\s+/bin/)",
+                r"\bchmod\s+(?:[ugoa]*\+s|[246][0-7]{3})\s+\S+",
+                r"\bfind\s+\S+[^\n]*-perm\s+(?:-4000|-u=s|/4000|/u=s)",
+                r"\b(?:setcap\s+cap_(?:setuid|sys_admin|dac_override)|getcap\s+-r\s+/)",
+                r"\bdocker\s+run\b[^\n]*(?:-v\s+/:/|--privileged)|\bnsenter\b[^\n]*--mount",
+                r"\b(?:pkexec\b[^\n]*pwnkit|dirtypipe|dirtycow)\b",
+            ),
+            tags=("privilege_escalation", "linux", "T1548", "T1611"),
+            extract_artifacts=True,
+        )
+    )
+    reg.add_finding_rule(
+        FindingRule(
+            id="privesc_windows_uac_token",
+            name="Windows UAC Bypass / Token Abuse",
+            category="privilege_escalation",
+            severity="high",
+            description="UAC bypasses, Potato/token-impersonation utilities, or high-privilege token abuse.",
+            patterns=(
+                r"\b(?:fodhelper|eventvwr|computerdefaults|sdclt)(?:\.exe)?\b[^\n]*(?:ms-settings|mscfile|Shell\\Open\\command)|ms-settings\\Shell\\Open\\command",
+                r"\b(?:PrintSpoofer|JuicyPotato|RoguePotato|SweetPotato|GodPotato|SigmaPotato|SharpUp|PowerUp|Invoke-AllChecks)\b",
+                r"\b(?:SeImpersonatePrivilege|SeAssignPrimaryTokenPrivilege|SeDebugPrivilege|SeTakeOwnershipPrivilege|SeRestorePrivilege)\b",
+                r"\brunas(?:\.exe)?\s+/user:\S+",
+            ),
+            tags=("privilege_escalation", "windows", "T1548.002", "T1134"),
+            extract_artifacts=True,
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # Staging & Exfiltration
+    # ------------------------------------------------------------------
+    reg.add_finding_rule(
+        FindingRule(
+            id="exfil_archive_staging",
+            name="Archive Staging / Database Dump",
+            category="exfiltration",
+            severity="medium",
+            description="Password-protected archiving, sensitive-directory tarballs, Compress-Archive staging, or redirected DB dumps.",
+            patterns=(
+                r"\b(?:7z|7za|rar|zip)\b[^\n]*(?:-p\S+|-mhe=on)\b",
+                r"\btar\b[^\n]*-[a-zA-Z]*c[a-zA-Z]*f\s+\S+[^\n]*(?:/etc|/home|/var/www|/opt|/root|/srv|\.ssh|backup|dump|\.sql)",
+                r"\bCompress-Archive\b[^\n]*(?:\\Users\\|\\Temp\\|\\Public\\)",
+                r"\b(?:mysqldump|pg_dump|pg_dumpall|mongodump)\b[^\n]*(?:>|\s-f\s+|\s-r\s+|\s--result-file)",
+            ),
+            tags=("exfiltration", "staging", "T1560"),
+            extract_artifacts=True,
+        )
+    )
+    reg.add_finding_rule(
+        FindingRule(
+            id="exfil_transfer_tools",
+            name="Data Exfiltration / Tunnel Upload",
+            category="exfiltration",
+            severity="high",
+            description="Bulk upload utilities, cloud sync/copy exfil, reverse tunneling, or DNS exfiltration tools.",
+            patterns=(
+                r"\brclone\b[^\n]*(?:copy|sync|move|mega|s3|gdrive|dropbox)",
+                r"\bcurl\b[^\n]*(?:-T\s+\S+|--upload-file|--data-binary\s+@|-F\s+['\"]?\w+=@)",
+                r"\b(?:scp|sftp|rsync)\b[^\n]*(?:/tmp/|/var/tmp/|/dev/shm/|\.zip\b|\.tar\.gz\b|\.7z\b|\.sql\b|\.dmp\b|lsass|ntds|\bsam\b)",
+                r"\b(?:mega-put|megacmd|azcopy|aws\s+s3\s+cp|gsutil\s+cp|ngrok|cloudflared\s+tunnel|bore\s+local|serveo\.net|localhost\.run)\b",
+                r"\b(?:dnscat2?|iodine|dns2tcp)\b|\b(?:nslookup|dig|host)\b[^\n]*\$\(",
+            ),
+            tags=("exfiltration", "transfer", "T1048", "T1567"),
+            extract_hosts=True,
+            extract_artifacts=True,
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # Cloud & Kubernetes
+    # ------------------------------------------------------------------
+    reg.add_finding_rule(
+        FindingRule(
+            id="cloud_metadata_k8s_creds",
+            name="Cloud Metadata / Kubernetes / CLI Secret Access",
+            category="cloud_container",
+            severity="critical",
+            description="Queries against cloud IMDS endpoints, Kubernetes service account tokens/secrets, or cloud CLI secret dumps.",
+            patterns=(
+                r"169\.254\.169\.254/(?:latest/meta-data|metadata/instance|computeMetadata)|169\.254\.170\.2|metadata\.google\.internal",
+                r"/var/run/secrets/kubernetes\.io/serviceaccount/token|\bkubectl\b[^\n]*(?:get\s+secrets?|exec\s+-it|auth\s+can-i|create\s+clusterrolebinding)",
+                r"\baws\s+(?:sts\s+get-caller-identity|iam\s+list-|secretsmanager\s+get-secret-value|ssm\s+get-parameter)|\baz\s+(?:account\s+get-access-token|keyvault\s+secret\s+show)|\bgcloud\s+auth\s+print-(?:access|identity)-token",
+            ),
+            tags=("cloud", "kubernetes", "credential_access", "T1552.005", "T1613"),
+            extract_hosts=True,
+            extract_artifacts=True,
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # Impact / Ransomware Recovery Inhibition
+    # ------------------------------------------------------------------
+    reg.add_finding_rule(
+        FindingRule(
+            id="impact_ransomware_recovery",
+            name="Recovery Inhibition / Destructive Impact",
+            category="impact",
+            severity="critical",
+            description="Deleting Volume Shadow Copies, disabling Windows recovery, wiping free space, wiping backups, or killing ESXi VMs.",
+            patterns=(
+                r"\bwmic(?:\.exe)?\s+shadowcopy\s+delete\b",
+                r"Win32_ShadowCopy[^\n]*Delete",
+                r"\bbcdedit(?:\.exe)?\s+/set\b[^\n]*(?:bootstatuspolicy\s+ignoreallfailures|recoveryenabled\s+no)",
+                r"\bcipher(?:\.exe)?\s+/w:\S*",
+                r"\bwbadmin(?:\.exe)?\s+delete\s+(?:systemstatebackup|backup|catalog)\b",
+                r"\besxcli\s+vm\s+process\s+kill\b",
+            ),
+            tags=("impact", "ransomware", "T1490", "T1486"),
         )
     )
 
@@ -851,13 +1232,111 @@ def build_default_registry() -> RuleRegistry:
             severity="critical",
             steps=(
                 SequenceStep(name="download", rule_ids=("cmd_curl_wget",)),
-                SequenceStep(name="shell_or_tunnel", rule_ids=("cmd_dev_tcp", "cmd_netcat_socat")),
+                SequenceStep(name="shell_or_tunnel", rule_ids=("cmd_dev_tcp", "cmd_reverse_shell", "cmd_netcat_socat")),
             ),
             window_seconds=1800.0,
             same_host=True,
             tags=("sequence", "staging", "reverse_shell"),
         )
     )
+    reg.add_sequence_rule(
+        SequenceRule(
+            id="seq_lolbin_to_persist_or_cred",
+            name="LOLBin / Suspicious Execution -> Persistence or Credential Dump",
+            description="Proxy/suspicious execution followed by credential dumping or persistence setup.",
+            severity="critical",
+            steps=(
+                SequenceStep(
+                    name="execution",
+                    rule_ids=("exec_windows_lolbins", "exec_powershell_suspicious", "exec_web_shell_spawn"),
+                ),
+                SequenceStep(
+                    name="persist_or_cred",
+                    rule_ids=("cred_dumping_tools", "persist_scheduled_task_cron", "persist_registry_account_service"),
+                ),
+            ),
+            window_seconds=3600.0,
+            same_host=True,
+            tags=("sequence", "execution", "persistence"),
+        )
+    )
+    reg.add_sequence_rule(
+        SequenceRule(
+            id="seq_evasion_to_dump_or_shell",
+            name="Defense Evasion -> Credential Dump / Reverse Shell",
+            description="Disabling defenses or clearing logs followed by credential dumping or reverse shell execution.",
+            severity="critical",
+            steps=(
+                SequenceStep(
+                    name="evasion",
+                    rule_ids=("evasion_impair_defenses", "evasion_log_clearing"),
+                ),
+                SequenceStep(
+                    name="dump_or_shell",
+                    rule_ids=("cred_dumping_tools", "cmd_dev_tcp", "cmd_reverse_shell"),
+                ),
+            ),
+            window_seconds=3600.0,
+            same_host=True,
+            tags=("sequence", "defense_evasion", "post_exploit"),
+        )
+    )
+    reg.add_sequence_rule(
+        SequenceRule(
+            id="seq_privesc_to_cred_or_persist",
+            name="Privilege Escalation -> Credential Access or Persistence",
+            description="Privilege escalation activity followed by credential dumping, sensitive file access, or persistence.",
+            severity="critical",
+            steps=(
+                SequenceStep(
+                    name="privesc",
+                    rule_ids=("privesc_linux_suid_sudo", "privesc_windows_uac_token"),
+                ),
+                SequenceStep(
+                    name="cred_or_persist",
+                    rule_ids=(
+                        "cred_dumping_tools",
+                        "cred_sensitive_files",
+                        "persist_scheduled_task_cron",
+                        "persist_registry_account_service",
+                    ),
+                ),
+            ),
+            window_seconds=3600.0,
+            same_host=True,
+            tags=("sequence", "privilege_escalation", "post_exploit"),
+        )
+    )
+    reg.add_sequence_rule(
+        SequenceRule(
+            id="seq_stage_to_exfil",
+            name="Secret / Archive Staging -> Exfiltration",
+            description="Credential/cloud secret access or archive staging followed by outbound upload/exfiltration.",
+            severity="critical",
+            steps=(
+                SequenceStep(
+                    name="staging",
+                    rule_ids=(
+                        "cred_dumping_tools",
+                        "cred_sensitive_files",
+                        "exfil_archive_staging",
+                        "cloud_metadata_k8s_creds",
+                    ),
+                ),
+                SequenceStep(
+                    name="exfil",
+                    rule_ids=("exfil_transfer_tools", "cmd_curl_wget"),
+                ),
+            ),
+            window_seconds=3600.0,
+            same_host=True,
+            tags=("sequence", "exfiltration", "staging"),
+        )
+    )
+
+    from .trace_rules_sigma import register_atomic_and_sigma_rules
+
+    register_atomic_and_sigma_rules(reg)
 
     return reg
 

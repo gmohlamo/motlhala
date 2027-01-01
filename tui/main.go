@@ -23,6 +23,7 @@ const (
 	cmdRefresh rpcCmdKind = iota
 	cmdListEvents
 	cmdFindPaths
+	cmdMitreBreakdown
 )
 
 type rpcCmd struct {
@@ -37,6 +38,7 @@ type rpcCmd struct {
 
 	// cmdListEvents
 	evQuery      string
+	mitreFilter  string
 	findingsOnly bool
 	keepEventID  int
 
@@ -55,6 +57,7 @@ const (
 	resEvents
 	resLeadup
 	resPaths
+	resMitreBreakdown
 )
 
 type rpcResult struct {
@@ -82,6 +85,9 @@ type rpcResult struct {
 	src   string
 	dst   string
 	paths []PathResult
+
+	// resMitreBreakdown
+	mitre MitreBreakdown
 
 	err error
 }
@@ -234,9 +240,21 @@ func (a *AppState) requestEventsRefresh(q *rpcQueues, keepEventID int) {
 			kind:         cmdListEvents,
 			seq:          a.eventRefreshSeq,
 			evQuery:      a.EventQuery,
+			mitreFilter:  a.MitreFilter,
 			findingsOnly: a.FindingsOnly,
 			keepEventID:  keepEventID,
 			limit:        defaultEventLimit,
+		})
+	}
+}
+
+func (a *AppState) requestMitreRefresh(q *rpcQueues) {
+	a.mitreSeq++
+	a.LoadingMitre = true
+	if q != nil {
+		enqueueCmd(q.cmdReqCh, rpcCmd{
+			kind: cmdMitreBreakdown,
+			seq:  a.mitreSeq,
 		})
 	}
 }
@@ -604,6 +622,14 @@ func (a *AppState) cyclePane(dir int) {
 		}
 		return
 	}
+	if a.ActiveView == ViewMitre {
+		if a.FocusPane == PaneMitreTactics {
+			a.FocusPane = PaneMitreTechs
+		} else {
+			a.FocusPane = PaneMitreTactics
+		}
+		return
+	}
 	cur := 0
 	if a.FocusPane == PaneGraph {
 		cur = 1
@@ -642,6 +668,31 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 	case KeyEnd:
 		a.jumpToEdge(q, true)
 	case KeyEnter:
+		if a.ActiveView == ViewMitre {
+			if a.FocusPane == PaneMitreTactics {
+				if a.SelectedTacticIdx <= 0 || a.SelectedTacticIdx > len(a.Mitre.Tactics) {
+					a.MitreFilter = ""
+					a.StatusMsg = "Showing all Events (MITRE filter cleared)"
+				} else {
+					a.MitreFilter = a.Mitre.Tactics[a.SelectedTacticIdx-1].Tactic
+					a.StatusMsg = "Filtered Events by ATT&CK tactic: " + a.MitreFilter
+				}
+				a.ActiveView = ViewEvents
+				a.FocusPane = PaneEventList
+				a.requestEventsRefresh(q, 0)
+				return
+			}
+			techs := a.filteredMitreTechs()
+			if len(techs) > 0 && a.SelectedTechIdx >= 0 && a.SelectedTechIdx < len(techs) {
+				tech := techs[a.SelectedTechIdx]
+				a.MitreFilter = tech.ID
+				a.StatusMsg = fmt.Sprintf("Filtered Events by %s (%s)", tech.ID, tech.Name)
+				a.ActiveView = ViewEvents
+				a.FocusPane = PaneEventList
+				a.requestEventsRefresh(q, 0)
+			}
+			return
+		}
 		if a.ActiveView == ViewEvents {
 			if a.FocusPane == PaneEventList {
 				a.FocusPane = PaneLeadup
@@ -679,6 +730,49 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			a.FocusPane = PaneNodes
 			if len(a.Nodes) == 0 && !a.LoadingList {
 				a.requestRefresh(q, 0)
+			}
+		case '3':
+			if a.ActiveView == ViewMitre {
+				a.cyclePane(1)
+			} else {
+				a.ActiveView = ViewMitre
+				a.FocusPane = PaneMitreTactics
+				if len(a.Mitre.Techniques) == 0 && !a.LoadingMitre {
+					a.requestMitreRefresh(q)
+				}
+			}
+		case 'M':
+			if a.ActiveView == ViewEvents && a.MitreFilter != "" {
+				a.MitreFilter = ""
+				a.StatusMsg = "Cleared MITRE ATT&CK filter"
+				a.requestEventsRefresh(q, 0)
+			} else {
+				a.ActiveView = ViewMitre
+				a.FocusPane = PaneMitreTactics
+				if len(a.Mitre.Techniques) == 0 && !a.LoadingMitre {
+					a.requestMitreRefresh(q)
+				}
+			}
+		case 'F':
+			if a.ActiveView == ViewMitre {
+				tac := ""
+				if a.FocusPane == PaneMitreTechs {
+					techs := a.filteredMitreTechs()
+					if len(techs) > 0 && a.SelectedTechIdx >= 0 && a.SelectedTechIdx < len(techs) {
+						tac = techs[a.SelectedTechIdx].Tactic
+					}
+				} else if a.SelectedTacticIdx > 0 && a.SelectedTacticIdx <= len(a.Mitre.Tactics) {
+					tac = a.Mitre.Tactics[a.SelectedTacticIdx-1].Tactic
+				}
+				a.MitreFilter = tac
+				if tac == "" {
+					a.StatusMsg = "Showing all Events (MITRE filter cleared)"
+				} else {
+					a.StatusMsg = "Filtered Events by ATT&CK tactic: " + tac
+				}
+				a.ActiveView = ViewEvents
+				a.FocusPane = PaneEventList
+				a.requestEventsRefresh(q, 0)
 			}
 		case 'j':
 			a.moveSelection(q, 1)
@@ -767,6 +861,7 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			a.StatusMsg = "Reloading database..."
 			a.requestEventsRefresh(q, keepEv)
 			a.requestRefresh(q, keepNode)
+			a.requestMitreRefresh(q)
 		case 'x':
 			a.openExtractModal()
 		case 'B':
@@ -961,6 +1056,20 @@ func (a *AppState) moveSelection(q *rpcQueues, delta int) {
 		a.GraphSelIdx = maxInt(0, minInt(len(a.GraphRows)-1, a.GraphSelIdx+delta))
 	case PaneInspector:
 		a.InspScroll += delta
+	case PaneMitreTactics:
+		maxIdx := len(a.Mitre.Tactics)
+		next := maxInt(0, minInt(maxIdx, a.SelectedTacticIdx+delta))
+		if next != a.SelectedTacticIdx {
+			a.SelectedTacticIdx = next
+			a.SelectedTechIdx = 0
+			a.TechScroll = 0
+		}
+	case PaneMitreTechs:
+		techs := a.filteredMitreTechs()
+		if len(techs) == 0 {
+			return
+		}
+		a.SelectedTechIdx = maxInt(0, minInt(len(techs)-1, a.SelectedTechIdx+delta))
 	}
 }
 
@@ -1014,6 +1123,26 @@ func (a *AppState) jumpToEdge(q *rpcQueues, toEnd bool) {
 		} else {
 			a.InspScroll = 0
 		}
+	case PaneMitreTactics:
+		next := 0
+		if toEnd {
+			next = len(a.Mitre.Tactics)
+		}
+		if next != a.SelectedTacticIdx {
+			a.SelectedTacticIdx = next
+			a.SelectedTechIdx = 0
+			a.TechScroll = 0
+		}
+	case PaneMitreTechs:
+		techs := a.filteredMitreTechs()
+		if len(techs) == 0 {
+			return
+		}
+		if toEnd {
+			a.SelectedTechIdx = len(techs) - 1
+		} else {
+			a.SelectedTechIdx = 0
+		}
 	}
 }
 
@@ -1064,11 +1193,14 @@ func main() {
 			}
 			return rpcResult{kind: resRefresh, seq: cmd.seq, summary: sum, nodes: nodes, keepNodeID: cmd.keepNodeID}
 		case cmdListEvents:
-			evRes, err := rpc.ListEvents(cmd.evQuery, "", cmd.findingsOnly, cmd.limit, 0)
+			evRes, err := rpc.ListEvents(cmd.evQuery, "", cmd.mitreFilter, cmd.findingsOnly, cmd.limit, 0)
 			if err != nil {
 				return rpcResult{kind: resEvents, seq: cmd.seq, err: err}
 			}
 			return rpcResult{kind: resEvents, seq: cmd.seq, evList: evRes, keepEventID: cmd.keepEventID}
+		case cmdMitreBreakdown:
+			mb, err := rpc.MitreBreakdown()
+			return rpcResult{kind: resMitreBreakdown, seq: cmd.seq, mitre: mb, err: err}
 		case cmdFindPaths:
 			paths, err := rpc.FindPaths(cmd.src, cmd.dst, cmd.maxDepth, cmd.chrono)
 			return rpcResult{kind: resPaths, src: cmd.src, dst: cmd.dst, paths: paths, err: err}
@@ -1142,9 +1274,10 @@ func main() {
 		LeadupCache:  make(map[int]*EventLeadup),
 		DetailCache:  make(map[int]*NodeDetail),
 	}
-	// Render immediately, then load Events + Summary/Graph in parallel asynchronously.
+	// Render immediately, then load Events + Summary/Graph + MITRE ATT&CK in parallel asynchronously.
 	app.requestEventsRefresh(q, 0)
 	app.requestRefresh(q, 0)
+	app.requestMitreRefresh(q)
 	w, h := term.Size()
 	_, _ = os.Stdout.WriteString(RenderScreen(app, w, h))
 
@@ -1329,6 +1462,28 @@ func main() {
 				app.InspectorTab = TabPaths
 				app.InspScroll = 0
 				app.StatusMsg = app.PathHeader
+				dirty = true
+
+			case resMitreBreakdown:
+				if res.seq != app.mitreSeq {
+					break
+				}
+				app.LoadingMitre = false
+				if res.err != nil {
+					app.StatusMsg = "Error loading MITRE ATT&CK breakdown: " + res.err.Error()
+					dirty = true
+					break
+				}
+				app.Mitre = res.mitre
+				if app.SelectedTacticIdx > len(app.Mitre.Tactics) {
+					app.SelectedTacticIdx = 0
+				}
+				techs := app.filteredMitreTechs()
+				if len(techs) == 0 {
+					app.SelectedTechIdx = 0
+				} else if app.SelectedTechIdx >= len(techs) {
+					app.SelectedTechIdx = len(techs) - 1
+				}
 				dirty = true
 			}
 		}

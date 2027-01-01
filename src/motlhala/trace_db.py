@@ -13,7 +13,7 @@ import sqlite3
 import sys
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from . import log_hunt, trace_report, trace_rules
+from . import log_hunt, mitre_attack, trace_report, trace_rules
 from .progress import ProgressReporter
 from .trace_rules import (
     SEVERITY_RANK,
@@ -44,6 +44,7 @@ _RULE_TO_REL: Dict[str, str] = {
     "cmd_psql": "DB_ACCESS",
     "cmd_mysql": "DB_ACCESS",
     "cmd_dev_tcp": "REV_SHELL_TO",
+    "cmd_reverse_shell": "REV_SHELL_TO",
     "cmd_curl_wget": "HTTP_TO",
     "cmd_nmap": "SCANNED",
     "cmd_impacket": "IMPACKET_TO",
@@ -58,6 +59,37 @@ _RULE_TO_REL: Dict[str, str] = {
     "cred_config_search": "READ_CRED",
     "cred_dumping_tools": "DUMPED_CRED",
     "cred_inline_secret": "USED_CRED",
+    "exec_windows_lolbins": "LOLBIN_EXEC",
+    "exec_powershell_suspicious": "PS_EXEC",
+    "exec_web_shell_spawn": "WEBSHELL_SPAWN",
+    "persist_scheduled_task_cron": "PERSISTED",
+    "persist_registry_account_service": "PERSISTED",
+    "evasion_impair_defenses": "IMPAIRED_DEFENSE",
+    "evasion_log_clearing": "CLEARED_LOGS",
+    "exec_shell_tty_and_staging": "SHELL_STAGE",
+    "privesc_linux_suid_sudo": "PRIVESC",
+    "privesc_windows_uac_token": "PRIVESC",
+    "exfil_archive_staging": "STAGED_ARCHIVE",
+    "exfil_transfer_tools": "EXFIL_TO",
+    "cloud_metadata_k8s_creds": "CLOUD_CREDS",
+    "impact_ransomware_recovery": "IMPACT",
+}
+
+_CATEGORY_TO_REL: Dict[str, str] = {
+    "execution": "EXECUTED",
+    "command_exec": "EXECUTED",
+    "persistence": "PERSISTED",
+    "privilege_escalation": "PRIVESC",
+    "defense_evasion": "EVADED_DEFENSE",
+    "credential_access": "CRED_ACCESS",
+    "discovery": "DISCOVERED",
+    "enumeration": "ENUMERATED",
+    "lateral_movement": "LATERAL_TO",
+    "command_and_control": "C2_CONN",
+    "collection": "COLLECTED",
+    "exfiltration": "EXFIL_TO",
+    "impact": "IMPACT",
+    "keyword": "MATCHED_KW",
 }
 
 _STAGE_TO_REL: Dict[str, str] = {
@@ -76,6 +108,37 @@ def _higher_severity(a: str, b: str) -> str:
     ra = SEVERITY_RANK.get((a or "low").lower(), 1)
     rb = SEVERITY_RANK.get((b or "low").lower(), 1)
     return a.lower() if ra >= rb else b.lower()
+
+
+def _parse_tags_json(raw: object) -> List[str]:
+    try:
+        parsed = json.loads(str(raw or "[]"))
+    except Exception:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(x).strip() for x in parsed if str(x or "").strip()]
+
+
+def _attack_fields_from_rows(rows: Sequence[Tuple[int, str, str]]) -> Dict[str, object]:
+    """Build ATT&CK dict from `(sev_rank, tags_json, category)` rows for an event."""
+    if not rows:
+        return {"mitre_techniques": "", "mitre_tactics": "", "mitre_urls": "", "mitre_attack": []}
+    ordered = sorted(rows, key=lambda r: r[0], reverse=True)
+    seen: Set[str] = set()
+    merged: List[str] = []
+    primary_cat = ordered[0][2]
+    for _, t_json, _ in ordered:
+        for tag in _parse_tags_json(t_json):
+            if tag not in seen:
+                seen.add(tag)
+                merged.append(tag)
+    return {
+        "mitre_techniques": mitre_attack.format_attack_ids(merged),
+        "mitre_tactics": mitre_attack.format_attack_tactics(merged, category=primary_cat),
+        "mitre_urls": mitre_attack.format_attack_urls(merged),
+        "mitre_attack": mitre_attack.resolve_attack_refs(merged, category=primary_cat),
+    }
 
 
 def _infer_target_node_type(label: str) -> str:
@@ -637,7 +700,7 @@ class TraceGraphDB:
                 if t_db_id is None:
                     t_db_id = chain_ev_to_trace_db_id.get(db_ev_id)
 
-                rel_type = _RULE_TO_REL.get(f.rule_id, f.category.upper())
+                rel_type = _RULE_TO_REL.get(f.rule_id) or _CATEGORY_TO_REL.get(f.category, f.category.upper())
 
                 for h in f.entities.get("hosts", []):
                     dst_type = _infer_target_node_type(h)
@@ -1071,6 +1134,7 @@ class TraceGraphDB:
         *,
         query: str = "",
         host: str = "",
+        mitre_filter: str = "",
         findings_only: bool = False,
         limit: int = 500,
         offset: int = 0,
@@ -1078,6 +1142,7 @@ class TraceGraphDB:
         """List chronological events with finding severity/rule enrichment for the TUI."""
         q_clean = (query or "").strip().lower()
         h_clean = (host or "").strip().lower()
+        mf_clean = (mitre_filter or "").strip()
         lim = max(1, min(5000, int(limit)))
         off = max(0, int(offset))
 
@@ -1088,14 +1153,42 @@ class TraceGraphDB:
         if h_clean:
             clauses.append("LOWER(e.host) = ?")
             params.append(h_clean)
+        if mf_clean:
+            if mitre_attack.is_attack_id(mf_clean):
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id AND LOWER(f.tags_json) LIKE ?)"
+                )
+                params.append(f'%"{mf_clean.lower()}"%')
+            else:
+                tech_ids = mitre_attack.technique_ids_for_tactic(mf_clean)
+                cats = mitre_attack.categories_for_tactic(mf_clean)
+                sub_parts: List[str] = []
+                sub_params: List[object] = []
+                for tid in tech_ids:
+                    sub_parts.append("LOWER(f.tags_json) LIKE ?")
+                    sub_params.append(f'%"{tid.lower()}"%')
+                if cats:
+                    cph = ",".join("?" for _ in cats)
+                    sub_parts.append(f"LOWER(f.category) IN ({cph})")
+                    sub_params.extend(c.lower() for c in cats)
+                if sub_parts:
+                    clauses.append(
+                        f"EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id AND ({' OR '.join(sub_parts)}))"
+                    )
+                    params.extend(sub_params)
+                else:
+                    clauses.append(
+                        "EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id AND LOWER(f.tags_json) LIKE ?)"
+                    )
+                    params.append(f"%{mf_clean.lower()}%")
         if q_clean:
             like = f"%{q_clean}%"
             clauses.append(
                 "(LOWER(e.text) LIKE ? OR LOWER(e.decoded_text) LIKE ? OR LOWER(e.host) LIKE ? OR LOWER(e.source) LIKE ? "
                 "OR LOWER(e.notes) LIKE ? OR EXISTS ("
-                "SELECT 1 FROM findings f WHERE f.event_id = e.id AND LOWER(f.rule_name) LIKE ?))"
+                "SELECT 1 FROM findings f WHERE f.event_id = e.id AND (LOWER(f.rule_name) LIKE ? OR LOWER(f.tags_json) LIKE ?)))"
             )
-            params.extend([like, like, like, like, like, like])
+            params.extend([like, like, like, like, like, like, like])
 
         if not clauses:
             total = int(self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
@@ -1157,11 +1250,12 @@ class TraceGraphDB:
                 event_ids,
             ).fetchall()
         }
-        # Best finding per event
+        # Best finding & ATT&CK tags per event
         best_finding: Dict[int, Dict[str, str]] = {}
+        ev_tag_rows: Dict[int, List[Tuple[int, str, str]]] = {}
         for r in self.conn.execute(
             f"""
-            SELECT event_id, LOWER(severity) AS severity, rule_name, category
+            SELECT event_id, LOWER(severity) AS severity, rule_name, category, tags_json
             FROM findings
             WHERE event_id IN ({ph})
             """,
@@ -1169,12 +1263,15 @@ class TraceGraphDB:
         ).fetchall():
             eid_k = int(r["event_id"])
             sev = str(r["severity"] or "low")
+            cat = str(r["category"] or "")
+            rank = SEVERITY_RANK.get(sev, 1)
+            ev_tag_rows.setdefault(eid_k, []).append((rank, str(r["tags_json"] or "[]"), cat))
             prev = best_finding.get(eid_k)
-            if prev is None or SEVERITY_RANK.get(sev, 1) > SEVERITY_RANK.get(prev["severity"], 0):
+            if prev is None or rank > SEVERITY_RANK.get(prev["severity"], 0):
                 best_finding[eid_k] = {
                     "severity": sev,
                     "rule_name": str(r["rule_name"] or ""),
-                    "category": str(r["category"] or ""),
+                    "category": cat,
                 }
         # Trace counts per event
         tr_counts: Dict[int, int] = {}
@@ -1214,6 +1311,7 @@ class TraceGraphDB:
             if ev is None:
                 continue
             bf = best_finding.get(eid)
+            att = _attack_fields_from_rows(ev_tag_rows.get(eid, ()))
             host_val = str(ev.get("host") or "").strip() or host_fallback.get(eid, "")
             out.append(
                 {
@@ -1231,9 +1329,120 @@ class TraceGraphDB:
                     "rule_name": bf["rule_name"] if bf else "",
                     "category": bf["category"] if bf else "",
                     "trace_count": tr_counts.get(eid, 0),
+                    **att,
                 }
             )
         return {"events": out, "total": total}
+
+    def get_mitre_breakdown(self) -> Dict[str, object]:
+        """Aggregate findings into kill-chain-ordered MITRE ATT&CK tactic & technique stats."""
+        rows = self.conn.execute(
+            """
+            SELECT f.event_id, f.category, LOWER(f.severity) AS severity, f.tags_json,
+                   COALESCE(e.host, '') AS host
+            FROM findings f
+            LEFT JOIN events e ON e.id = f.event_id
+            """
+        ).fetchall()
+
+        tech_acc: Dict[str, Dict[str, object]] = {}
+        tactic_acc: Dict[str, Dict[str, object]] = {}
+        total_mapped = 0
+
+        for r in rows:
+            ev_id = int(r["event_id"]) if r["event_id"] is not None else 0
+            cat = str(r["category"] or "")
+            sev = str(r["severity"] or "low")
+            host = str(r["host"] or "").strip()
+            tags = _parse_tags_json(r["tags_json"])
+            refs = mitre_attack.resolve_attack_refs(tags, category=cat)
+            if not refs:
+                continue
+            total_mapped += 1
+            seen_tactics: Set[str] = set()
+            for ref in refs:
+                tid = ref["id"]
+                tac = ref["tactic"] or "Other"
+                ta = tech_acc.get(tid)
+                if ta is None:
+                    ta = {
+                        "id": tid,
+                        "name": ref["name"],
+                        "tactic": tac,
+                        "url": ref["url"],
+                        "findings": 0,
+                        "event_ids": set(),
+                        "hosts": set(),
+                        "max_severity": sev,
+                    }
+                    tech_acc[tid] = ta
+                ta["findings"] = int(ta["findings"]) + 1
+                if ev_id:
+                    ta["event_ids"].add(ev_id)  # type: ignore[union-attr]
+                if host:
+                    ta["hosts"].add(host)  # type: ignore[union-attr]
+                ta["max_severity"] = _higher_severity(str(ta["max_severity"]), sev)
+
+                tc = tactic_acc.get(tac)
+                if tc is None:
+                    tc = {
+                        "tactic": tac,
+                        "findings": 0,
+                        "event_ids": set(),
+                        "tech_ids": set(),
+                        "hosts": set(),
+                        "max_severity": sev,
+                    }
+                    tactic_acc[tac] = tc
+                if tac not in seen_tactics:
+                    tc["findings"] = int(tc["findings"]) + 1
+                    seen_tactics.add(tac)
+                tc["tech_ids"].add(tid)  # type: ignore[union-attr]
+                if ev_id:
+                    tc["event_ids"].add(ev_id)  # type: ignore[union-attr]
+                if host:
+                    tc["hosts"].add(host)  # type: ignore[union-attr]
+                tc["max_severity"] = _higher_severity(str(tc["max_severity"]), sev)
+
+        tech_list: List[Dict[str, object]] = [
+            {
+                "id": str(ta["id"]),
+                "name": str(ta["name"]),
+                "tactic": str(ta["tactic"]),
+                "url": str(ta["url"]),
+                "findings": int(ta["findings"]),
+                "events": len(ta["event_ids"]),  # type: ignore[arg-type]
+                "hosts": sorted(ta["hosts"]),  # type: ignore[arg-type]
+                "max_severity": str(ta["max_severity"]),
+            }
+            for ta in tech_acc.values()
+        ]
+        tech_list.sort(
+            key=lambda item: (mitre_attack.tactic_rank(str(item["tactic"])), -int(item["findings"]), str(item["id"]))
+        )
+
+        tactic_list: List[Dict[str, object]] = [
+            {
+                "tactic": str(tc["tactic"]),
+                "findings": int(tc["findings"]),
+                "events": len(tc["event_ids"]),  # type: ignore[arg-type]
+                "techniques": len(tc["tech_ids"]),  # type: ignore[arg-type]
+                "hosts": len(tc["hosts"]),  # type: ignore[arg-type]
+                "max_severity": str(tc["max_severity"]),
+            }
+            for tc in tactic_acc.values()
+        ]
+        tactic_list.sort(
+            key=lambda item: (mitre_attack.tactic_rank(str(item["tactic"])), -int(item["findings"]), str(item["tactic"]))
+        )
+
+        return {
+            "total_findings": total_mapped,
+            "total_techniques": len(tech_list),
+            "total_tactics": len(tactic_list),
+            "tactics": tactic_list,
+            "techniques": tech_list,
+        }
 
     def get_event_leadup(
         self,
@@ -1407,18 +1616,22 @@ class TraceGraphDB:
             ).fetchall()
         }
         best_f: Dict[int, Dict[str, str]] = {}
+        ev_tag_rows: Dict[int, List[Tuple[int, str, str]]] = {}
         for r in self.conn.execute(
-            f"SELECT event_id, LOWER(severity) AS severity, rule_name, category FROM findings WHERE event_id IN ({ph})",
+            f"SELECT event_id, LOWER(severity) AS severity, rule_name, category, tags_json FROM findings WHERE event_id IN ({ph})",
             all_eids,
         ).fetchall():
             eid_k = int(r["event_id"])
             sev = str(r["severity"] or "low")
+            cat = str(r["category"] or "")
+            rank = SEVERITY_RANK.get(sev, 1)
+            ev_tag_rows.setdefault(eid_k, []).append((rank, str(r["tags_json"] or "[]"), cat))
             prev = best_f.get(eid_k)
-            if prev is None or SEVERITY_RANK.get(sev, 1) > SEVERITY_RANK.get(prev["severity"], 0):
+            if prev is None or rank > SEVERITY_RANK.get(prev["severity"], 0):
                 best_f[eid_k] = {
                     "severity": sev,
                     "rule_name": str(r["rule_name"] or ""),
-                    "category": str(r["category"] or ""),
+                    "category": cat,
                 }
         ent_map: Dict[int, List[str]] = {}
         for r in self.conn.execute(
@@ -1482,9 +1695,11 @@ class TraceGraphDB:
                     "rule_name": bf["rule_name"] if bf else "",
                     "category": bf["category"] if bf else "",
                     "entities": ", ".join(ent_map.get(eid, ())),
+                    **_attack_fields_from_rows(ev_tag_rows.get(eid, ())),
                 }
             )
         tgt_out = {k: v for k, v in tgt.items() if k != "ts_epoch"}
+        tgt_out.update(_attack_fields_from_rows(ev_tag_rows.get(tid, ())))
         return {"target": tgt_out, "linked_nodes": linked_nodes, "steps": steps}
 
     def export_extract(
@@ -1593,10 +1808,31 @@ class TraceGraphDB:
                 """,
                 trace_ids,
             ).fetchall()
+            st_eids = sorted({int(r["event_id"]) for r in step_rows if r["event_id"] is not None})
+            by_ev_rule_t: Dict[Tuple[int, str], Tuple[int, str, str]] = {}
+            by_ev_t: Dict[int, List[Tuple[int, str, str]]] = {}
+            if st_eids:
+                sph = ",".join("?" for _ in st_eids)
+                for fr in self.conn.execute(
+                    f"SELECT event_id, rule_id, LOWER(severity) AS severity, category, tags_json FROM findings WHERE event_id IN ({sph})",
+                    st_eids,
+                ).fetchall():
+                    rk = SEVERITY_RANK.get(str(fr["severity"] or "low"), 1)
+                    tup = (rk, str(fr["tags_json"] or "[]"), str(fr["category"] or ""))
+                    by_ev_rule_t[(int(fr["event_id"]), str(fr["rule_id"] or ""))] = tup
+                    by_ev_t.setdefault(int(fr["event_id"]), []).append(tup)
             for idx, r in enumerate(step_rows, 1):
                 tr = tr_map.get(int(r["trace_db_id"])) or {}
                 tcode = str(tr.get("trace_id") or f"TRACE-{r['trace_db_id']}")
                 stg = str(r["stage"] or "step")
+                ev_id_r = int(r["event_id"]) if r["event_id"] is not None else None
+                rid_r = str(r["rule_id"] or "")
+                if ev_id_r is not None and (ev_id_r, rid_r) in by_ev_rule_t:
+                    att_s = _attack_fields_from_rows([by_ev_rule_t[(ev_id_r, rid_r)]])
+                elif ev_id_r is not None:
+                    att_s = _attack_fields_from_rows(by_ev_t.get(ev_id_r, ()))
+                else:
+                    att_s = _attack_fields_from_rows(())
                 steps.append(
                     {
                         "step_index": idx,
@@ -1615,6 +1851,7 @@ class TraceGraphDB:
                         "severity": str(r["severity"] or tr.get("severity") or "info"),
                         "rule_name": str(r["rule_id"] or tr.get("title") or ""),
                         "entities": str(tr.get("target") or nrow["node_key"]),
+                        **att_s,
                     }
                 )
             doc_title = title or f"Traces for {nrow['node_key']}"
@@ -1634,14 +1871,18 @@ class TraceGraphDB:
                 clean_ids,
             ).fetchall()
             best_f: Dict[int, Dict[str, str]] = {}
+            pin_tag_rows: Dict[int, List[Tuple[int, str, str]]] = {}
             for r in self.conn.execute(
-                f"SELECT event_id, LOWER(severity) AS severity, rule_name FROM findings WHERE event_id IN ({ph})",
+                f"SELECT event_id, LOWER(severity) AS severity, rule_name, category, tags_json FROM findings WHERE event_id IN ({ph})",
                 clean_ids,
             ).fetchall():
                 eid_k = int(r["event_id"])
                 sev = str(r["severity"] or "low")
+                cat = str(r["category"] or "")
+                rank = SEVERITY_RANK.get(sev, 1)
+                pin_tag_rows.setdefault(eid_k, []).append((rank, str(r["tags_json"] or "[]"), cat))
                 prev = best_f.get(eid_k)
-                if prev is None or SEVERITY_RANK.get(sev, 1) > SEVERITY_RANK.get(prev["severity"], 0):
+                if prev is None or rank > SEVERITY_RANK.get(prev["severity"], 0):
                     best_f[eid_k] = {"severity": sev, "rule_name": str(r["rule_name"] or "")}
             ent_map: Dict[int, List[str]] = {}
             for r in self.conn.execute(
@@ -1679,6 +1920,7 @@ class TraceGraphDB:
                         "severity": bf["severity"] if bf else "info",
                         "rule_name": bf["rule_name"] if bf else "",
                         "entities": ", ".join(ent_map.get(eid_r, ())),
+                        **_attack_fields_from_rows(pin_tag_rows.get(eid_r, ())),
                     }
                 )
             doc_title = title or "Pinned Events Extract"
@@ -1962,6 +2204,7 @@ class TraceGraphDB:
             step_rows = self.conn.execute(
                 f"""
                 SELECT ts.trace_db_id, ts.step_index, ts.stage, ts.rule_id, ts.severity, ts.summary,
+                       ts.event_id,
                        ev.ts AS event_ts, SUBSTR(ev.text, 1, 500) AS event_text,
                        SUBSTR(ev.decoded_text, 1, 1000) AS event_decoded,
                        ev.host AS event_host
@@ -1972,10 +2215,31 @@ class TraceGraphDB:
                 """,
                 trace_ids,
             ).fetchall()
+            nd_eids = sorted({int(s["event_id"]) for s in step_rows if s["event_id"] is not None})
+            nd_by_ev_rule: Dict[Tuple[int, str], Tuple[int, str, str]] = {}
+            nd_by_ev: Dict[int, List[Tuple[int, str, str]]] = {}
+            if nd_eids:
+                nph = ",".join("?" for _ in nd_eids)
+                for fr in self.conn.execute(
+                    f"SELECT event_id, rule_id, LOWER(severity) AS severity, category, tags_json FROM findings WHERE event_id IN ({nph})",
+                    nd_eids,
+                ).fetchall():
+                    rk = SEVERITY_RANK.get(str(fr["severity"] or "low"), 1)
+                    tup = (rk, str(fr["tags_json"] or "[]"), str(fr["category"] or ""))
+                    nd_by_ev_rule[(int(fr["event_id"]), str(fr["rule_id"] or ""))] = tup
+                    nd_by_ev.setdefault(int(fr["event_id"]), []).append(tup)
             steps_by_tid: Dict[int, List[Dict[str, object]]] = {}
             for s in step_rows:
                 sd = dict(s)
                 tid_k = int(sd.pop("trace_db_id"))
+                ev_id_s = sd.pop("event_id", None)
+                rid_s = str(sd.get("rule_id") or "")
+                if ev_id_s is not None and (int(ev_id_s), rid_s) in nd_by_ev_rule:
+                    sd.update(_attack_fields_from_rows([nd_by_ev_rule[(int(ev_id_s), rid_s)]]))
+                elif ev_id_s is not None:
+                    sd.update(_attack_fields_from_rows(nd_by_ev.get(int(ev_id_s), ())))
+                else:
+                    sd.update(_attack_fields_from_rows(()))
                 steps_by_tid.setdefault(tid_k, []).append(sd)
             for tr in tr_rows:
                 td = dict(tr)
@@ -2203,6 +2467,15 @@ class TraceGraphDB:
                 )
             )
 
+        tags_by_ev_rule: Dict[Tuple[int, str], Tuple[str, ...]] = {}
+        tags_by_ev: Dict[int, Tuple[str, ...]] = {}
+        for f_obj in findings:
+            if f_obj.event.event_id:
+                tags_by_ev_rule[(f_obj.event.event_id, f_obj.rule_id)] = f_obj.tags
+                prev_t = tags_by_ev.get(f_obj.event.event_id, ())
+                if not prev_t and f_obj.tags:
+                    tags_by_ev[f_obj.event.event_id] = f_obj.tags
+
         chains: List[EventChain] = []
         for tr in self.conn.execute("SELECT * FROM traces ORDER BY id ASC").fetchall():
             steps = self.conn.execute(
@@ -2219,15 +2492,20 @@ class TraceGraphDB:
                     ev = TraceEvent(
                         event_id=0, ts="", ts_epoch=None, host=str(tr["host"]), source="manual", file="manual", line_no=0, text=str(st["summary"])
                     )
+                st_rid = str(st["rule_id"])
+                st_tags: Tuple[str, ...] = ()
+                if ev_id is not None:
+                    st_tags = tags_by_ev_rule.get((int(ev_id), st_rid)) or tags_by_ev.get(int(ev_id), ())
                 cnodes.append(
                     ChainNode(
                         step_index=int(st["step_index"]),
                         stage=str(st["stage"]),
                         event=ev,
                         category=str(tr["kind"]),
-                        rule_id=str(st["rule_id"]),
+                        rule_id=st_rid,
                         severity=str(st["severity"]),
                         summary=str(st["summary"]),
+                        tags=st_tags,
                     )
                 )
             chains.append(
@@ -2383,10 +2661,13 @@ def serve_rpc(db_path: str) -> int:
                     result = db.list_events(
                         query=str(params.get("query") or ""),
                         host=str(params.get("host") or ""),
+                        mitre_filter=str(params.get("mitre_filter") or ""),
                         findings_only=bool(params.get("findings_only", False)),
                         limit=int(params.get("limit", 500)),
                         offset=int(params.get("offset", 0)),
                     )
+                elif method == "mitre_breakdown":
+                    result = db.get_mitre_breakdown()
                 elif method == "event_leadup":
                     result = db.get_event_leadup(
                         int(params["event_id"]),

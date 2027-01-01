@@ -16,7 +16,7 @@ import subprocess
 import sys
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from . import csv_utils, log_hunt, payloads, trace_db, trace_report, trace_rules
+from . import csv_utils, log_hunt, mitre_attack, payloads, trace_db, trace_report, trace_rules
 from .progress import ProgressReporter, format_bytes
 from .trace_rules import (
     SEVERITY_RANK,
@@ -54,6 +54,7 @@ _RE_REMOTE_CMD_HOST = re.compile(
 )
 _RE_HOST_FLAG = re.compile(r"(?:--host[=\s]+|\s-h\s+)([A-Za-z0-9.-]+)", re.IGNORECASE)
 _RE_UNC_HOST = re.compile(r"\\\\([A-Za-z0-9.-]+)\\")
+_RE_DEV_TCP_HOST = re.compile(r"/dev/(?:tcp|udp)/([A-Za-z0-9.-]+)/\d+", re.IGNORECASE)
 
 _RE_DOMAIN_USER_PASS_HOST = re.compile(
     r"\b([A-Za-z0-9_.-]+[\\/][A-Za-z0-9_.-]+:[^\s@/:]{2,}@[A-Za-z0-9.-]+)"
@@ -69,7 +70,7 @@ _RE_AUTH_HEADER = re.compile(r"\b(Authorization:\s*(?:Basic|Bearer)\s+[A-Za-z0-9
 _RE_API_KEY_HEADER = re.compile(r"\b(X-API-Key:\s*[A-Za-z0-9._-]+)", re.IGNORECASE)
 _RE_CURL_USER = re.compile(r"\b(?:curl|wget)\b[^\n]*?\s(?:-u|--user)[=\s]+(['\"]?[^\s'\"]+:[^\s'\"]+)", re.IGNORECASE)
 _RE_KV_SECRET = re.compile(
-    r"\b((?:password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]\s*['\"]?[^\s'\",;&|]{3,})",
+    r"\b((?:password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]\s*['\"]?(?!(?:\*{3,}|<REDACTED>|REDACTED|null\b|none\b|true\b|false\b|empty\b|required\b|invalid\b|incorrect\b|expired\b|changed\b|failed\b|denied\b))[^\s'\",;&|]{3,})",
     re.IGNORECASE,
 )
 _RE_NTLM_HASH = re.compile(r"\s-H\s+((?:[0-9a-fA-F]{32}:)?[0-9a-fA-F]{32})\b")
@@ -143,7 +144,7 @@ def _is_valid_remote_host(cand: str, exclude_host: str = "") -> bool:
 def extract_hosts_from_text(text: str, *, exclude_host: str = "") -> List[str]:
     """Extract remote IPv4 addresses and hostnames referenced in a command or log line."""
     found: List[str] = []
-    for pat in (_RE_IPV4, _RE_URL_HOST, _RE_USER_AT_HOST, _RE_HOST_FLAG, _RE_UNC_HOST):
+    for pat in (_RE_IPV4, _RE_URL_HOST, _RE_USER_AT_HOST, _RE_HOST_FLAG, _RE_UNC_HOST, _RE_DEV_TCP_HOST):
         for m in pat.finditer(text):
             cand = m.group(1)
             if _is_valid_remote_host(cand, exclude_host=exclude_host):
@@ -619,7 +620,8 @@ def _compile_rule(rule: FindingRule):
     pats = [re.compile(p, flags) for p in rule.patterns]
     ex_pats = [re.compile(p, flags) for p in rule.exclude_patterns]
     kws = [k if rule.case_sensitive else k.lower() for k in rule.keywords if k]
-    return rule, pats, ex_pats, kws
+    prefilters = tuple(p if rule.case_sensitive else p.lower() for p in rule.prefilter if p)
+    return rule, pats, ex_pats, kws, prefilters
 
 
 def evaluate_findings(
@@ -656,7 +658,11 @@ def evaluate_findings(
             )
         hay = ev.searchable_text
         hay_low = hay.lower()
-        for rule, pats, ex_pats, kws in compiled:
+        for rule, pats, ex_pats, kws, prefilters in compiled:
+            if prefilters:
+                target_hay = hay if rule.case_sensitive else hay_low
+                if not any(tok in target_hay for tok in prefilters):
+                    continue
             if ex_pats and any(ep.search(hay) for ep in ex_pats):
                 continue
 
@@ -818,6 +824,7 @@ def match_sequences(
                                             summary=pf.rule_name,
                                             matched_text=pf.matched_text,
                                             entities=dict(pf.entities),
+                                            tags=pf.tags,
                                         )
                                     )
                                 chains.append(
@@ -994,6 +1001,7 @@ def trace_artifact_provenance(
                     node_rule = rep_f.rule_id
                     node_sev = rep_f.severity
                     node_ent = dict(rep_f.entities)
+                    node_tags = rep_f.tags
                 else:
                     # Promote untracked origin event into Findings so CSV shows the complete chain
                     hosts = extract_hosts_from_text(ev.searchable_text, exclude_host=ev.host)
@@ -1026,6 +1034,7 @@ def trace_artifact_provenance(
                     node_cat = new_f.category
                     node_rule = new_f.rule_id
                     node_sev = new_f.severity
+                    node_tags = new_f.tags
 
                 r_rank = SEVERITY_RANK.get(node_sev, 2)
                 if r_rank > max_sev_rank:
@@ -1053,6 +1062,7 @@ def trace_artifact_provenance(
                         summary=summary_map.get(stage, f"Activity involving {tgt}"),
                         matched_text=tgt,
                         entities=node_ent,
+                        tags=node_tags,
                     )
                 )
 
@@ -1897,7 +1907,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.list_rules:
         print("Finding Rules:")
         for r in reg.finding_rules:
-            print(f"  - {r.id:<26} [{r.category:<17}] ({r.severity:<8}) {r.name}")
+            att_ids = mitre_attack.format_attack_ids(r.tags)
+            att_sfx = f" [{att_ids}]" if att_ids else ""
+            print(f"  - {r.id:<26} [{r.category:<17}] ({r.severity:<8}) {r.name}{att_sfx}")
         print("\nSequence Rules:")
         for s in reg.sequence_rules:
             steps_s = " -> ".join(st.name for st in s.steps)
