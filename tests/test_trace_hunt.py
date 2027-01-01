@@ -844,7 +844,7 @@ class TestTraceHunt(unittest.TestCase):
             with open(typ_p, encoding="utf-8") as fh:
                 typ_txt = fh.read()
             self.assertIn("== MITRE ATT&CK Mapping", typ_txt)
-            self.assertIn('link("https://attack.mitre.org/techniques/T1218/005/")', typ_txt)
+            self.assertIn('link("https://attack.mitre.org/techniques/T1218/005/", "T1218.005")', typ_txt)
             self.assertIn("node.mitre", typ_txt)
 
             with open(json_p, encoding="utf-8") as fh:
@@ -854,6 +854,171 @@ class TestTraceHunt(unittest.TestCase):
                 any(m["id"] == "T1218.005" and m["tactic"] == "Defense Evasion" for m in f.get("mitre_attack", []))
                 for f in jdata.get("findings", [])
             ))
+
+    def test_typst_tables_and_special_chars_syntax_safety(self) -> None:
+        import shutil
+
+        def _assert_balanced_typst(src: str, label: str) -> None:
+            for bad in ("[*#*]", "[[B64 DECODED]]", '\n= "'):
+                self.assertNotIn(bad, src, f"Found broken Typst token {bad!r} in {label}")
+            stack = []
+            in_str = False
+            esc = False
+            in_comment = False
+            pairs = {")": "(", "]": "[", "}": "{"}
+            prev = ""
+            for ch in src:
+                if in_comment:
+                    if ch == "\n":
+                        in_comment = False
+                    prev = ch
+                    continue
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == '"':
+                        in_str = False
+                    prev = ch
+                    continue
+                if ch == '"':
+                    self.assertNotIn(prev, ("#", "["), f"Found illegal {prev!r}\" before string literal in {label}")
+                    in_str = True
+                elif ch in "([{":
+                    stack.append(ch)
+                elif ch in ")]}":
+                    self.assertTrue(stack and stack[-1] == pairs[ch], f"Unbalanced {ch!r} in {label}: stack={stack}")
+                    stack.pop()
+                prev = ch
+            self.assertFalse(in_str, f"Unterminated string in {label}")
+            self.assertEqual(stack, [], f"Unclosed delimiters in {label}: {stack}")
+
+        hostile = r'cmd /c echo #hash $var _under_ *star* [blk] <tag> "quote" \slash'
+        ev = trace_rules.TraceEvent(
+            event_id=1,
+            ts="2026-12-10 10:00:00",
+            ts_epoch=100.0,
+            host="web_01_prod",
+            source="edr",
+            file="a.log",
+            line_no=1,
+            text=hostile,
+            decoded_text=hostile,
+        )
+        finding = trace_rules.Finding(
+            finding_id="F0001",
+            event=ev,
+            rule_id="art_t1059_001_ps_amsi_bypass",
+            rule_name="Rule #1 _special_",
+            category="execution",
+            severity="critical",
+            matched_text="echo",
+            tags=("T1059.001", "T1562.001"),
+            entities={"hosts": ["db_01$prod"], "creds": ["svc_user:P@ss#1"], "artifacts": ["/tmp/a_b.sh"]},
+        )
+        node = trace_rules.ChainNode(
+            step_index=1,
+            stage="execute",
+            event=ev,
+            category="execution",
+            rule_id=finding.rule_id,
+            severity="critical",
+            summary=finding.rule_name,
+            matched_text="echo",
+            entities=finding.entities,
+            tags=finding.tags,
+        )
+        chain = trace_rules.EventChain(
+            chain_id="SEQ-001",
+            kind="sequence",
+            title='Chain #1 _test_ "quoted"',
+            description=hostile,
+            severity="critical",
+            host="web_01_prod",
+            target="/tmp/a_b.sh",
+            nodes=[node],
+        )
+        report = trace_rules.TraceReport(
+            title='Report #1 _test_ "quoted"',
+            inputs=["a.log"],
+            events_scanned=1,
+            findings=[finding],
+            chains=[chain],
+            additional_hosts={"db_01$prod": {"count": 1, "first_seen": "2026-12-10 10:00:00", "rules": {"rule_#1"}}},
+            compromised_creds=[{"ts": "2026-12-10 10:00:00", "host": "web_01_prod", "rule_id": "cred_1", "indicator": "user:P#ss$1"}],
+        )
+
+        diag_src = trace_report.render_typst_diagram(report)
+        _assert_balanced_typst(diag_src, "render_typst_diagram")
+        self.assertIn('#heading(level: 1, "Report #1 _test_ \\"quoted\\"")', diag_src)
+        self.assertIn('table.header(strong("Tactic"), strong("Technique"), strong("Name"), strong("Findings"))', diag_src)
+        self.assertIn('table.header(strong("Host / IP")', diag_src)
+        self.assertIn('table.header(strong("Timestamp")', diag_src)
+        self.assertIn('strong("Host / IP")', diag_src)
+        self.assertIn('link("https://attack.mitre.org/techniques/T1059/001/", "T1059.001")', diag_src)
+
+        with tempfile.TemporaryDirectory(prefix="mh_typ_fix_") as tmp:
+            ext_p = os.path.join(tmp, "extract.typ")
+            steps = [
+                {
+                    "step_index": 1,
+                    "stage": "target",
+                    "reason": "TARGET EVENT",
+                    "is_target": True,
+                    "ts": "2026-12-10 10:00:00",
+                    "host": "web_01_prod",
+                    "severity": "critical",
+                    "rule_name": "Rule #1 _special_",
+                    "entities": "host:web_01_prod",
+                    "text": hostile,
+                    "decoded_text": hostile,
+                    "mitre_attack": [
+                        {"id": "T1059.001", "url": "https://attack.mitre.org/techniques/T1059/001/"},
+                        {"id": "T1562.001", "url": "https://attack.mitre.org/techniques/T1562/001/"},
+                    ],
+                },
+                {
+                    "step_index": 2,
+                    "stage": "host",
+                    "reason": "HOST:web_01_prod",
+                    "is_target": False,
+                    "ts": "2026-12-10 10:01:00",
+                    "host": "web_01_prod",
+                    "severity": "info",
+                    "rule_name": "",
+                    "entities": "",
+                    "text": "plain event",
+                    "decoded_text": "",
+                    "mitre_attack": [],
+                },
+            ]
+            trace_report.write_extract_typst(steps, ext_p, title='Extract #1 _test_ "q"', subtitle=hostile, include_decoded=True)
+            with open(ext_p, encoding="utf-8") as fh:
+                ext_src = fh.read()
+            _assert_balanced_typst(ext_src, "write_extract_typst")
+            self.assertIn('table.header(strong("#")', ext_src)
+            self.assertIn('strong("#")', ext_src)
+            self.assertIn('#heading(level: 1, "Extract #1 _test_ \\"q\\"")', ext_src)
+            self.assertIn('text(size: 6.5pt, weight: "bold", fill: rgb("#047857"), "[B64 DECODED]")', ext_src)
+
+            if shutil.which("typst"):
+                diag_p = os.path.join(tmp, "diag.typ")
+                with open(diag_p, "w", encoding="utf-8") as fh:
+                    fh.write(diag_src)
+                style_p = os.path.join(tmp, "style.typ")
+                with open(style_p, "w", encoding="utf-8") as fh:
+                    fh.write(trace_report.dump_example_typst_style())
+                styled_p = trace_report.write_typst_diagram(report, os.path.join(tmp, "diag_styled.typ"), style_path=style_p)
+                many_steps = [
+                    {**steps[0], "step_index": idx, "ts": f"2026-12-10 10:{idx:02d}:00"}
+                    for idx in range(1, 25)
+                ]
+                mp_p = os.path.join(tmp, "multipage.typ")
+                trace_report.write_extract_typst(many_steps, mp_p, title="Multi-Page Extract", include_decoded=True)
+                for fp in (diag_p, styled_p, ext_p, mp_p):
+                    ok, msg = trace_report.compile_typst_file(fp, "pdf")
+                    self.assertTrue(ok, f"typst compile failed for {fp}: {msg}")
 
 
 

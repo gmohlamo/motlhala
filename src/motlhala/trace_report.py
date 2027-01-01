@@ -286,33 +286,35 @@ def render_typst_diagram(
             "",
             "#let chain-card(node) = {",
             "  let accent = if node.stage != \"\" { stage-color(node.stage) } else { sev-color(node.severity) }",
+            "  let body = (",
+            "    grid(columns: (auto, 1fr, auto), column-gutter: 6pt, align: horizon,",
+            "      pill(\"#\" + str(node.step) + \" \" + upper(node.stage), accent),",
+            "      text(weight: \"bold\", size: 8.6pt, node.summary),",
+            "      pill(upper(node.severity), sev-color(node.severity)),",
+            "    ),",
+            "    text(size: 7.5pt, fill: trace-theme.muted_color,",
+            "      node.ts + \"  |  host: \" + node.host + \"  |  rule: \" + node.rule + \" (\" + node.category + \")\",",
+            "    ),",
+            "  )",
+            "  if node.mitre.len() > 0 {",
+            "    body.push(block(inset: 0pt, for m in node.mitre {",
+            "      link(m.url, pill(m.id, rgb(\"#7c3aed\")))",
+            "      h(4pt)",
+            "    }))",
+            "  }",
+            "  body.push(box(width: 100%, fill: rgb(\"#eef2f6\"), radius: 3pt, inset: (x: 6pt, y: 4pt),",
+            "    text(font: trace-theme.mono_font, size: 7.2pt, node.detail),",
+            "  ))",
+            "  if node.entities != \"\" {",
+            "    body.push(text(size: 7.3pt, fill: accent.darken(20%), node.entities))",
+            "  }",
             "  rect(",
             "    width: trace-theme.card_width,",
             "    fill: trace-theme.card_fill,",
             "    radius: trace-theme.card_radius,",
             "    inset: trace-theme.card_inset,",
             "    stroke: (left: 3.5pt + accent, rest: trace-theme.card_stroke),",
-            "    align(left, stack(dir: ttb, spacing: 4pt,",
-            "      grid(columns: (auto, 1fr, auto), column-gutter: 6pt, align: horizon,",
-            "        pill(\"#\" + str(node.step) + \" \" + upper(node.stage), accent),",
-            "        text(weight: \"bold\", size: 8.6pt, node.summary),",
-            "        pill(upper(node.severity), sev-color(node.severity)),",
-            "      ),",
-            "      text(size: 7.5pt, fill: trace-theme.muted_color,",
-            "        node.ts + \"  |  host: \" + node.host + \"  |  rule: \" + node.rule + \" (\" + node.category + \")\",",
-            "      ),",
-            "      if node.mitre.len() > 0 {",
-            "        box(grid(columns: (auto,) * node.mitre.len(), column-gutter: 4pt, row-gutter: 2pt,",
-            "          ..node.mitre.map(m => link(m.url)[#pill(m.id, rgb(\"#7c3aed\"))]),",
-            "        ))",
-            "      },",
-            "      box(width: 100%, fill: rgb(\"#eef2f6\"), radius: 3pt, inset: (x: 6pt, y: 4pt),",
-            "        text(font: trace-theme.mono_font, size: 7.2pt, node.detail),",
-            "      ),",
-            "      if node.entities != \"\" {",
-            "        text(size: 7.3pt, fill: accent.darken(20%), node.entities)",
-            "      },",
-            "    )),",
+            "    align(left, stack(dir: ttb, spacing: 4pt, ..body)),",
             "  )",
             "}",
             "",
@@ -341,7 +343,7 @@ def render_typst_diagram(
             "  }",
             ")",
             "",
-            f"= {_typst_str(doc_title)}",
+            f"#heading(level: 1, {_typst_str(doc_title)})",
             f"#text(size: 8pt, fill: trace-theme.muted_color, {_typst_str('Inputs: ' + ', '.join(report.inputs))})",
             "#v(8pt)",
             "#grid(columns: (1fr, 1fr, 1fr, 1fr, 1fr), column-gutter: 6pt,",
@@ -372,16 +374,20 @@ def render_typst_diagram(
         lines.extend(
             [
                 "== MITRE ATT&CK Mapping",
-                "#table(columns: (auto, auto, 1fr, auto), inset: 5pt, stroke: 0.5pt + rgb(\"#cbd5e1\"),",
-                "  [*Tactic*], [*Technique*], [*Name*], [*Findings*],",
+                "#table(",
+                "  columns: (auto, auto, 1fr, auto),",
+                "  inset: 5pt,",
+                '  stroke: 0.5pt + rgb("#cbd5e1"),',
+                '  fill: (_, y) => if y == 0 { rgb("#e2e8f0") } else if calc.odd(y) { rgb("#f8fafc") } else { none },',
+                '  table.header(strong("Tactic"), strong("Technique"), strong("Name"), strong("Findings")),',
             ]
         )
         for mr in mitre_rows:
             lines.append(
-                f"  [{_typst_str(str(mr['tactic']))}], "
-                f"[#link({_typst_str(str(mr['url']))})[{_typst_str(str(mr['id']))}]], "
-                f"[{_typst_str(str(mr['name']))}], "
-                f"[{mr['count']}],"
+                f"  {_typst_str(str(mr['tactic']))}, "
+                f"link({_typst_str(str(mr['url']))}, {_typst_str(str(mr['id']))}), "
+                f"{_typst_str(str(mr['name']))}, "
+                f"{_typst_str(str(mr['count']))},"
             )
         lines.extend([")", ""])
 
@@ -389,14 +395,18 @@ def render_typst_diagram(
         lines.extend(
             [
                 "== Additional Observed Hosts",
-                "#table(columns: (auto, auto, auto, 1fr), inset: 5pt, stroke: 0.5pt + rgb(\"#cbd5e1\"),",
-                "  [*Host / IP*], [*Hits*], [*First Seen*], [*Observed Rules*],",
+                "#table(",
+                "  columns: (auto, auto, auto, 1fr),",
+                "  inset: 5pt,",
+                '  stroke: 0.5pt + rgb("#cbd5e1"),',
+                '  fill: (_, y) => if y == 0 { rgb("#e2e8f0") } else if calc.odd(y) { rgb("#f8fafc") } else { none },',
+                '  table.header(strong("Host / IP"), strong("Hits"), strong("First Seen"), strong("Observed Rules")),',
             ]
         )
         for h, meta in sorted(report.additional_hosts.items()):
             rules_s = ", ".join(sorted(meta.get("rules", [])))  # type: ignore[arg-type]
             lines.append(
-                f"  #{_typst_str(h)}, [{meta.get('count', 0)}], #{_typst_str(str(meta.get('first_seen') or 'undated'))}, #{_typst_str(rules_s, 100)},"
+                f"  {_typst_str(h)}, {_typst_str(str(meta.get('count', 0)))}, {_typst_str(str(meta.get('first_seen') or 'undated'))}, {_typst_str(rules_s, 100)},"
             )
         lines.extend([")", ""])
 
@@ -404,13 +414,17 @@ def render_typst_diagram(
         lines.extend(
             [
                 "== Credential Indicators",
-                "#table(columns: (auto, auto, auto, 1fr), inset: 5pt, stroke: 0.5pt + rgb(\"#cbd5e1\"),",
-                "  [*Timestamp*], [*Host*], [*Rule*], [*Indicator*],",
+                "#table(",
+                "  columns: (auto, auto, auto, 1fr),",
+                "  inset: 5pt,",
+                '  stroke: 0.5pt + rgb("#cbd5e1"),',
+                '  fill: (_, y) => if y == 0 { rgb("#e2e8f0") } else if calc.odd(y) { rgb("#f8fafc") } else { none },',
+                '  table.header(strong("Timestamp"), strong("Host"), strong("Rule"), strong("Indicator")),',
             ]
         )
         for c in report.compromised_creds[:100]:
             lines.append(
-                f"  #{_typst_str(c.get('ts') or 'undated')}, #{_typst_str(c.get('host') or '-')}, #{_typst_str(c.get('rule_id') or '-')}, #{_typst_str(c.get('indicator') or '', 120)},"
+                f"  {_typst_str(c.get('ts') or 'undated')}, {_typst_str(c.get('host') or '-')}, {_typst_str(c.get('rule_id') or '-')}, {_typst_str(c.get('indicator') or '', 120)},"
             )
         lines.extend([")", ""])
 
@@ -847,40 +861,42 @@ def write_extract_typst(
         "#let step-card(step: 1, stage: \"\", reason: \"\", ts: \"\", host: \"\", severity: \"info\", rule: \"\", entities: \"\", detail: \"\", decoded: \"\", mitre: (), is-target: false) = {",
         '  let accent = if is-target { rgb("#dc2626") } else { stage-color(stage) }',
         '  let bg = if is-target { rgb("#fef2f2") } else { rgb("#f8fafc") }',
+        "  let body = (",
+        "    grid(columns: (auto, 1fr, auto), column-gutter: 6pt, align: horizon,",
+        '      pill("#" + str(step) + " " + if is-target { "TARGET EVENT" } else { reason }, accent),',
+        '      text(weight: "bold", size: 8.2pt, if rule != "" { rule } else { "Event" }),',
+        "      pill(upper(severity), sev-color(severity)),",
+        "    ),",
+        '    text(size: 7.4pt, fill: rgb("#475569"), ts + "  |  host: " + host + if entities != "" { "  |  entities: " + entities } else { "" }),',
+        "  )",
+        "  if mitre.len() > 0 {",
+        "    body.push(block(inset: 0pt, for m in mitre {",
+        '      link(m.url, pill(m.id, rgb("#7c3aed")))',
+        "      h(4pt)",
+        "    }))",
+        "  }",
+        '  body.push(box(width: 100%, fill: rgb("#eef2f6"), radius: 3pt, inset: (x: 6pt, y: 4pt),',
+        '    text(font: "Liberation Mono", size: 7.2pt, detail),',
+        "  ))",
+        '  if decoded != "" {',
+        '    body.push(box(width: 100%, fill: rgb("#ecfdf5"), stroke: 0.5pt + rgb("#10b981"), radius: 3pt, inset: (x: 6pt, y: 4pt),',
+        "      stack(dir: ttb, spacing: 2pt,",
+        '        text(size: 6.5pt, weight: "bold", fill: rgb("#047857"), "[B64 DECODED]"),',
+        '        text(font: "Liberation Mono", size: 7.2pt, fill: rgb("#064e3b"), decoded),',
+        "      )",
+        "    ))",
+        "  }",
         "  rect(",
         "    width: 100%,",
         "    fill: bg,",
         "    radius: 4pt,",
         "    inset: 8pt,",
         '    stroke: (left: 3.5pt + accent, rest: 0.6pt + rgb("#cbd5e1")),',
-        "    align(left, stack(dir: ttb, spacing: 3.5pt,",
-        "      grid(columns: (auto, 1fr, auto), column-gutter: 6pt, align: horizon,",
-        '        pill("#" + str(step) + " " + if is-target { "TARGET EVENT" } else { reason }, accent),',
-        '        text(weight: "bold", size: 8.2pt, if rule != "" { rule } else { "Event" }),',
-        "        pill(upper(severity), sev-color(severity)),",
-        "      ),",
-        '      text(size: 7.4pt, fill: rgb("#475569"), ts + "  |  host: " + host + if entities != "" { "  |  entities: " + entities } else { "" }),',
-        "      if mitre.len() > 0 {",
-        "        box(grid(columns: (auto,) * mitre.len(), column-gutter: 4pt, row-gutter: 2pt,",
-        '          ..mitre.map(m => link(m.url)[#pill(m.id, rgb("#7c3aed"))]),',
-        "        ))",
-        "      },",
-        '      box(width: 100%, fill: rgb("#eef2f6"), radius: 3pt, inset: (x: 6pt, y: 4pt),',
-        '        text(font: "Liberation Mono", size: 7.2pt, detail),',
-        "      ),",
-        '      if decoded != "" {',
-        '        box(width: 100%, fill: rgb("#ecfdf5"), stroke: 0.5pt + rgb("#10b981"), radius: 3pt, inset: (x: 6pt, y: 4pt),',
-        '          stack(dir: ttb, spacing: 2pt,',
-        '            text(size: 6.5pt, weight: "bold", fill: rgb("#047857"))[[B64 DECODED]],',
-        '            text(font: "Liberation Mono", size: 7.2pt, fill: rgb("#064e3b"), decoded),',
-        "          )",
-        "        )",
-        "      },",
-        "    )),",
+        "    align(left, stack(dir: ttb, spacing: 3.5pt, ..body)),",
         "  )",
         "}",
         "",
-        f"= {_typst_str(title)}",
+        f"#heading(level: 1, {_typst_str(title)})",
     ]
     if subtitle:
         lines.append(f'#text(size: 8pt, fill: rgb("#475569"), {_typst_str(subtitle)})')
@@ -888,9 +904,9 @@ def write_extract_typst(
         [
             "#v(6pt)",
             "#grid(columns: (1fr, 1fr, 2fr), column-gutter: 6pt,",
-            f'  rect(width: 100%, radius: 4pt, fill: rgb("#f8fafc"), stroke: 0.6pt + rgb("#cbd5e1"), inset: 6pt)[#text(size: 7pt, fill: rgb("#64748b"))[Steps]\\ *{len(steps)}*],',
-            f'  rect(width: 100%, radius: 4pt, fill: rgb("#f8fafc"), stroke: 0.6pt + rgb("#cbd5e1"), inset: 6pt)[#text(size: 7pt, fill: rgb("#64748b"))[Hosts]\\ *{hosts_lbl}*],',
-            f'  rect(width: 100%, radius: 4pt, fill: rgb("#f8fafc"), stroke: 0.6pt + rgb("#cbd5e1"), inset: 6pt)[#text(size: 7pt, fill: rgb("#64748b"))[Time Span]\\ *{span}*],',
+            f'  rect(width: 100%, radius: 4pt, fill: rgb("#f8fafc"), stroke: 0.6pt + rgb("#cbd5e1"), inset: 6pt, stack(dir: ttb, spacing: 2pt, text(size: 7pt, fill: rgb("#64748b"), "Steps"), strong({_typst_str(str(len(steps)))}))),',
+            f'  rect(width: 100%, radius: 4pt, fill: rgb("#f8fafc"), stroke: 0.6pt + rgb("#cbd5e1"), inset: 6pt, stack(dir: ttb, spacing: 2pt, text(size: 7pt, fill: rgb("#64748b"), "Hosts"), strong({_typst_str(hosts_lbl)}))),',
+            f'  rect(width: 100%, radius: 4pt, fill: rgb("#f8fafc"), stroke: 0.6pt + rgb("#cbd5e1"), inset: 6pt, stack(dir: ttb, spacing: 2pt, text(size: 7pt, fill: rgb("#64748b"), "Time Span"), strong({_typst_str(span)}))),',
             ")",
             "",
             "== Chronological Trace",
@@ -928,15 +944,15 @@ def write_extract_typst(
             lines.append("#flow-arrow()")
 
     tbl_cols = ["auto", "auto", "auto", "auto"]
-    tbl_hdrs = ["[*#*]", "[*Timestamp*]", "[*Host*]", "[*Relation*]"]
+    tbl_hdrs = ['strong("#")', 'strong("Timestamp")', 'strong("Host")', 'strong("Relation")']
     if has_mitre:
         tbl_cols.append("auto")
-        tbl_hdrs.append("[*ATT&CK*]")
+        tbl_hdrs.append('strong("ATT&CK")')
     tbl_cols.append("1fr")
-    tbl_hdrs.append("[*Event / Command*]")
+    tbl_hdrs.append('strong("Event / Command")')
     if has_decoded:
         tbl_cols.append("1fr")
-        tbl_hdrs.append("[*Decoded Base64*]")
+        tbl_hdrs.append('strong("Decoded Base64")')
     lines.extend(
         [
             "",
@@ -947,33 +963,36 @@ def write_extract_typst(
             "  inset: 5pt,",
             '  stroke: 0.5pt + rgb("#cbd5e1"),',
             '  fill: (_, y) => if y == 0 { rgb("#e2e8f0") } else if calc.odd(y) { rgb("#f8fafc") } else { none },',
-            f"  {', '.join(tbl_hdrs)},",
+            f"  table.header({', '.join(tbl_hdrs)}),",
         ]
     )
     for i, s in enumerate(steps, 1):
         cells = [
-            f"[{s.get('step_index', i)}]",
-            f"[{_typst_str(str(s.get('ts') or 'undated'))}]",
-            f"[{_typst_str(str(s.get('host') or '-'))}]",
-            f"[{_typst_str(str(s.get('reason') or s.get('stage') or ''))}]",
+            _typst_str(str(s.get("step_index", i))),
+            _typst_str(str(s.get("ts") or "undated")),
+            _typst_str(str(s.get("host") or "-")),
+            _typst_str(str(s.get("reason") or s.get("stage") or "")),
         ]
         if has_mitre:
             att_refs = [
                 r for r in (s.get("mitre_attack") or [])
                 if isinstance(r, dict) and r.get("id") and r.get("url")
             ]
-            if att_refs:
+            if len(att_refs) == 1:
+                r = att_refs[0]
+                cells.append(f"link({_typst_str(str(r['url']))}, {_typst_str(str(r['id']))})")
+            elif len(att_refs) > 1:
                 lnk = ", ".join(
-                    f"#link({_typst_str(str(r['url']))})[{_typst_str(str(r['id']))}]"
+                    f"#link({_typst_str(str(r['url']))}, {_typst_str(str(r['id']))})"
                     for r in att_refs
                 )
                 cells.append(f"[{lnk}]")
             else:
-                cells.append('["-"]')
-        cells.append(f'[#text(font: "Liberation Mono", size: 6.8pt, {_typst_str(str(s.get("text") or ""))})]')
+                cells.append('"-"')
+        cells.append(f'text(font: "Liberation Mono", size: 6.8pt, {_typst_str(str(s.get("text") or ""))})')
         if has_decoded:
             dec_val = str(s.get("decoded_text") or "")
-            cells.append(f'[#text(font: "Liberation Mono", size: 6.8pt, fill: rgb("#065f46"), {_typst_str(dec_val)})]')
+            cells.append(f'text(font: "Liberation Mono", size: 6.8pt, fill: rgb("#065f46"), {_typst_str(dec_val)})')
         lines.append(f"  {', '.join(cells)},")
     lines.append(")")
     lines.append("")
