@@ -83,8 +83,8 @@ func TestRenderEventsAndLeadupView(t *testing.T) {
 
 	app.openExtractModal()
 	outExt := RenderScreen(app, 110, 32)
-	if !strings.Contains(outExt, "Extract Copyable Report / CSV") || !strings.Contains(outExt, "pinned") {
-		t.Fatalf("expected smart extract modal pre-filled for pinned events")
+	if !strings.Contains(outExt, "Extract Findings & Report") || !strings.Contains(outExt, "Pinned") || !strings.Contains(outExt, "motlhala_pinned.pdf") {
+		t.Fatalf("expected smart extract modal pre-filled for pinned events, got: %s", outExt)
 	}
 }
 
@@ -268,8 +268,8 @@ func TestTracesDecodedBase64ToggleAndExtractDefault(t *testing.T) {
 
 	app.ShowDecoded = true
 	app.openExtractModal()
-	if app.Modal == nil || app.Modal.Fields[0].Value != "node_traces" || app.Modal.Fields[4].Value != "y" {
-		t.Fatalf("expected extract modal to default to node_traces + Decode B64=y, got: %+v", app.Modal)
+	if app.Modal == nil || app.Modal.Kind != ModalExtract || extractScopeOptions[app.ExtractScopeIdx].key != "node_traces" || !app.ExtractIncludeDecoded || extractFormatOptions[app.ExtractFormatIdx].key != "pdf" {
+		t.Fatalf("expected extract modal to default to node_traces + pdf + IncludeDecoded=true, got: scopeIdx=%d fmtIdx=%d dec=%v", app.ExtractScopeIdx, app.ExtractFormatIdx, app.ExtractIncludeDecoded)
 	}
 
 	// Verify Lead-Up Trace also displays decoded Base64 sub-line
@@ -594,5 +594,440 @@ func TestRebuildFilesModalRenderAndToggle(t *testing.T) {
 	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: ' '}, nil)
 	if app.RebuildChecks["web01:/tmp/drop.sh"] {
 		t.Fatalf("expected Space to uncheck web01:/tmp/drop.sh")
+	}
+}
+
+func TestEventNoiseAndEditAttributesModal(t *testing.T) {
+	app := &AppState{
+		DBPath:     "case.db",
+		ActiveView: ViewEvents,
+		FocusPane:  PaneEventList,
+		Summary:    GraphSummary{Events: 1, NoiseCount: 1, HostsCount: 1, TotalHosts: 1},
+		Events: []EventListItem{
+			{
+				ID: 7, TS: "2026-12-13 09:00:00", Host: "web01", Source: "edr",
+				File: "edr.log", LineNo: 3, Text: "curl https://noisy.invalid/ping",
+				TriageStatus: "noise", Severity: "low", Notes: "healthcheck",
+			},
+		},
+		SelectedEventIdx: 0,
+	}
+
+	hiddenOut := RenderScreen(app, 120, 28)
+	if !strings.Contains(hiddenOut, "NOISE:hidden(1)") {
+		t.Fatalf("expected Events header to show NOISE:hidden(1)")
+	}
+
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'V'}, nil)
+	if !app.ShowNoise {
+		t.Fatalf("expected V to toggle ShowNoise on")
+	}
+	app.StatusMsg = ""
+	shownOut := RenderScreen(app, 120, 28)
+	for _, needle := range []string{"+NOISE(1)", "[NOISE]", "m:marker", "N:noise", "V:noise", "e:edit"} {
+		if !strings.Contains(shownOut, needle) {
+			t.Fatalf("expected Events view with noise visible to contain %q", needle)
+		}
+	}
+
+	// Open edit attributes modal directly from Events view with 'e'
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'e'}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalEditEvent || app.EditEventID != 7 {
+		t.Fatalf("expected ModalEditEvent for event #7 on 'e', got %+v", app.Modal)
+	}
+	editOut := RenderScreen(app, 120, 28)
+	for _, needle := range []string{"Edit Event #7 Attributes", "Status", "noise", "Severity", "Host", "web01", "Source", "edr", "Notes", "healthcheck"} {
+		if !strings.Contains(editOut, needle) {
+			t.Fatalf("expected Edit Event modal to contain %q", needle)
+		}
+	}
+
+	// Also open Edit modal from inside Event Detail modal via 'e'
+	app.Modal = nil
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'o'}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalEventDetail {
+		t.Fatalf("expected ModalEventDetail on 'o', got %+v", app.Modal)
+	}
+	detOut := RenderScreen(app, 120, 28)
+	if !strings.Contains(detOut, "Status: NOISE") || !strings.Contains(detOut, "N:noise  e:edit") {
+		t.Fatalf("expected Event Detail modal to display Status: NOISE and N:noise e:edit shortcuts")
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'e'}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalEditEvent {
+		t.Fatalf("expected 'e' inside Event Detail modal to open ModalEditEvent, got %+v", app.Modal)
+	}
+}
+
+func TestMitrePickerSearchScrollAndApplyFromEventDetail(t *testing.T) {
+	cat := []MitreCatalogItem{
+		{ID: "T1003.008", Name: "/etc/passwd and /etc/shadow", Tactic: "Credential Access", Category: "credential_access", URL: "https://attack.mitre.org/techniques/T1003/008/"},
+		{ID: "T1082", Name: "System Information Discovery", Tactic: "Discovery", Category: "discovery", URL: "https://attack.mitre.org/techniques/T1082/"},
+		{ID: "T1518.001", Name: "Security Software Discovery", Tactic: "Discovery", Category: "discovery", URL: "https://attack.mitre.org/techniques/T1518/001/"},
+	}
+	app := &AppState{
+		DBPath:       "case.db",
+		ActiveView:   ViewEvents,
+		FocusPane:    PaneEventList,
+		MitreCatalog: cat,
+		EventDetail: &EventDetail{
+			Event: EventListItem{
+				ID: 12, TS: "2026-12-13 09:00:00", Host: "web01", Source: "edr",
+				Text: "systemctl status falcon-sensor", Severity: "high",
+				MitreOverride: "T1518.001",
+				MitreAttack:   []MitreRef{{ID: "T1518.001", Name: "Security Software Discovery", Tactic: "Discovery", URL: "https://attack.mitre.org/techniques/T1518/001/"}},
+			},
+			Findings: []EventFindingDetail{
+				{RuleID: "cred_shadow", RuleName: "Shadow File Read", Severity: "high", Overridden: true},
+			},
+		},
+		Modal: &ModalState{Kind: ModalEventDetail, Title: "Event #12 Detail"},
+	}
+
+	// Detail modal shows [MARKER OVERRIDE] and [overridden] on original auto-finding
+	detOut := RenderScreen(app, 120, 30)
+	for _, needle := range []string{"[MARKER OVERRIDE]", "T1518.001 Security Software Discovery", "[overridden]", "m:marker"} {
+		if !strings.Contains(detOut, needle) {
+			t.Fatalf("expected Event Detail modal to contain %q", needle)
+		}
+	}
+
+	// Open searchable MITRE picker via 'm' inside Event Detail
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'm'}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalMitrePicker || !app.MitrePickerReturnDetail {
+		t.Fatalf("expected ModalMitrePicker (returnDetail=true) on 'm', got %+v", app.Modal)
+	}
+
+	// Live search for "security software" narrows to T1518.001
+	for _, r := range "security software" {
+		handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: r}, nil)
+	}
+	filt := app.filteredMitreCatalog()
+	if len(filt) != 1 || filt[0].ID != "T1518.001" {
+		t.Fatalf("expected search 'security software' -> [T1518.001], got %+v", filt)
+	}
+	pickOut := RenderScreen(app, 120, 30)
+	if !strings.Contains(pickOut, "Security Software Discovery") || !strings.Contains(pickOut, "Ctrl+X:reset auto") {
+		t.Fatalf("expected MITRE picker render to show filtered technique and reset hint")
+	}
+
+	// Clear and search "enum" -> matches Discovery techniques via enumeration alias
+	app.MitrePickerQuery = "enum"
+	enumHits := app.filteredMitreCatalog()
+	if len(enumHits) != 2 {
+		t.Fatalf("expected 'enum' alias to match 2 Discovery items, got %+v", enumHits)
+	}
+
+	// Tab toggles multi-select checkmarks
+	app.MitrePickerChecks = make(map[string]bool)
+	app.MitrePickerIdx = 0
+	handleKey(app, nil, KeyEvent{Kind: KeyTab}, nil)
+	if !app.MitrePickerChecks["T1082"] {
+		t.Fatalf("expected Tab to check T1082, got %+v", app.MitrePickerChecks)
+	}
+
+	// Esc returns to Event Detail modal
+	handleKey(app, nil, KeyEvent{Kind: KeyEsc}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalEventDetail {
+		t.Fatalf("expected Esc to return to ModalEventDetail, got %+v", app.Modal)
+	}
+}
+
+func TestVerifiedBadgeFilterAndIOCPickerOption(t *testing.T) {
+	app := &AppState{
+		DBPath:     "case.db",
+		ActiveView: ViewEvents,
+		FocusPane:  PaneEventList,
+		Summary:    GraphSummary{Events: 2, VerifiedCount: 1, HostsCount: 1, TotalHosts: 1},
+		Events: []EventListItem{
+			{ID: 1, TS: "2026-12-13 09:00:00", Host: "srv01", Text: "systemctl status falcon", Severity: "medium", Verified: true, VerifiedAt: "2027-01-02 01:00:00Z"},
+			{ID: 2, TS: "2026-12-13 09:01:00", Host: "srv01", Text: "curl https://auto.invalid", Severity: "high", Verified: false},
+		},
+		SelectedEventIdx: 0,
+	}
+
+	out := RenderScreen(app, 120, 28)
+	for _, needle := range []string{"VER:1", "[VER]"} {
+		if !strings.Contains(out, needle) {
+			t.Fatalf("expected Events view to contain %q", needle)
+		}
+	}
+
+	// 'U' toggles verified-only filter and IOC picker inherits VerifiedOnly
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'U'}, nil)
+	if !app.VerifiedOnly {
+		t.Fatalf("expected U to enable VerifiedOnly")
+	}
+	app.StatusMsg = ""
+	outU := RenderScreen(app, 120, 28)
+	if !strings.Contains(outU, "VERIFIED") {
+		t.Fatalf("expected Events header to show VERIFIED badge")
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'i'}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalIOCExtract || !app.IOCPickerVerifiedOnly {
+		t.Fatalf("expected IOC picker to inherit VerifiedOnly=true")
+	}
+	iocOut := RenderScreen(app, 120, 28)
+	if !strings.Contains(iocOut, "v:VerifiedOnly[ON]") {
+		t.Fatalf("expected IOC picker to show v:VerifiedOnly[ON]")
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'v'}, nil)
+	if app.IOCPickerVerifiedOnly {
+		t.Fatalf("expected 'v' inside IOC picker to toggle VerifiedOnly off")
+	}
+
+	// Event Detail modal displays [VERIFIED <ts>] vs [AUTOMATED]
+	app.Modal = nil
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'o'}, nil)
+	detVer := RenderScreen(app, 120, 28)
+	if !strings.Contains(detVer, "Attribution: [VERIFIED 2027-01-02 01:00:00Z]") {
+		t.Fatalf("expected Event Detail modal to display verified attribution badge")
+	}
+	app.EventDetail = &EventDetail{Event: app.Events[1]}
+	detAuto := RenderScreen(app, 120, 28)
+	if !strings.Contains(detAuto, "Attribution: [AUTOMATED]") {
+		t.Fatalf("expected Event Detail modal to display automated attribution badge")
+	}
+}
+
+func TestParseKeysDeleteAndCtrlCursorKeys(t *testing.T) {
+	burst := []byte("\x1b[3~\x01\x05\x0b\x15")
+	evs, consumed := parseKeys(burst)
+	if consumed != len(burst) {
+		t.Fatalf("expected %d bytes consumed, got %d", len(burst), consumed)
+	}
+	want := []KeyEvent{
+		{Kind: KeyDelete},
+		{Kind: KeyCtrlA},
+		{Kind: KeyCtrlE},
+		{Kind: KeyCtrlK},
+		{Kind: KeyCtrlU},
+	}
+	if len(evs) != len(want) {
+		t.Fatalf("expected %d events, got %d: %+v", len(want), len(evs), evs)
+	}
+	for i := range want {
+		if evs[i] != want[i] {
+			t.Fatalf("event %d mismatch: got %+v, want %+v", i, evs[i], want[i])
+		}
+	}
+}
+
+func TestExtractModalFormatCyclingCursorEditingAndToggles(t *testing.T) {
+	app := &AppState{
+		DBPath:     "case.db",
+		ActiveView: ViewEvents,
+		FocusPane:  PaneEventList,
+		Events: []EventListItem{
+			{ID: 42, TS: "2026-12-14 08:00:00", Host: "web01", Text: "curl http://evil"},
+		},
+		ShowDecoded:  true,
+		VerifiedOnly: true,
+	}
+	app.openExtractModal()
+	if app.ExtractScopeIdx != 0 || app.ExtractFormatIdx != 0 || app.ExtractPath != "trace_event_42.pdf" {
+		t.Fatalf("unexpected initial extract state: scope=%d fmt=%d path=%q", app.ExtractScopeIdx, app.ExtractFormatIdx, app.ExtractPath)
+	}
+	if !app.ExtractIncludeCards || !app.ExtractIncludeTable || !app.ExtractIncludeDecoded || !app.ExtractIncludeMitre || !app.ExtractIncludeNotes || !app.ExtractVerifiedOnly {
+		t.Fatalf("expected all content toggles true (inheriting ShowDecoded & VerifiedOnly)")
+	}
+
+	// Render fits cleanly on 80x24 and shows format chips + toggles
+	small := RenderScreen(app, 80, 24)
+	for _, needle := range []string{"Extract Findings & Report", "PDF", "Typst", "Markdown", "CSV", "JSON", "Copyable Evidence Table", "Verified Events Only"} {
+		if !strings.Contains(small, needle) {
+			t.Fatalf("expected extract modal to contain %q", needle)
+		}
+	}
+
+	// Cycle Format: PDF -> Typst -> Markdown -> CSV -> JSON
+	handleKey(app, nil, KeyEvent{Kind: KeyRight}, nil)
+	if app.ExtractPath != "trace_event_42.typ" {
+		t.Fatalf("expected .typ after Right, got %q", app.ExtractPath)
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: ' '}, nil)
+	if app.ExtractPath != "trace_event_42.md" {
+		t.Fatalf("expected .md after Space, got %q", app.ExtractPath)
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyRight}, nil)
+	if app.ExtractPath != "trace_event_42.csv" {
+		t.Fatalf("expected .csv, got %q", app.ExtractPath)
+	}
+	// CSV mode notes doc-only toggles
+	csvOut := RenderScreen(app, 100, 28)
+	if !strings.Contains(csvOut, "(PDF/Typst/MD)") {
+		t.Fatalf("expected doc-only hint for cards/table when CSV format selected")
+	}
+
+	// Move to Path (row 2) and test real mid-string cursor editing
+	handleKey(app, nil, KeyEvent{Kind: KeyDown}, nil)
+	if app.ExtractRowIdx != 2 {
+		t.Fatalf("expected row 2 (Path), got %d", app.ExtractRowIdx)
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyHome}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'a'}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: '_'}, nil)
+	if app.ExtractPath != "a_trace_event_42.csv" || !app.ExtractPathCustom {
+		t.Fatalf("expected prefix insert at Home, got path=%q custom=%v", app.ExtractPath, app.ExtractPathCustom)
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyDelete}, nil) // deletes 't'
+	if app.ExtractPath != "a_race_event_42.csv" {
+		t.Fatalf("expected Delete at cursor to remove 't', got %q", app.ExtractPath)
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyEnd}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyLeft}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyBackspace}, nil) // deletes 's' from .csv
+	if app.ExtractPath != "a_race_event_42.cv" {
+		t.Fatalf("expected Backspace before last char, got %q", app.ExtractPath)
+	}
+
+	// Fix back to .csv and verify switching Format preserves custom stem
+	app.ExtractPath = "custom_case.csv"
+	app.ExtractPathCursor = len([]rune(app.ExtractPath))
+	app.ExtractPathCustom = true
+	handleKey(app, nil, KeyEvent{Kind: KeyUp}, nil)    // Format row
+	handleKey(app, nil, KeyEvent{Kind: KeyRight}, nil) // JSON
+	if app.ExtractPath != "custom_case.json" {
+		t.Fatalf("expected custom stem preserved across format change, got %q", app.ExtractPath)
+	}
+	// Switching Scope does NOT overwrite custom path
+	handleKey(app, nil, KeyEvent{Kind: KeyUp}, nil)    // Scope row
+	handleKey(app, nil, KeyEvent{Kind: KeyRight}, nil) // Pinned
+	if app.ExtractPath != "custom_case.json" {
+		t.Fatalf("expected custom path preserved on scope change, got %q", app.ExtractPath)
+	}
+
+	// Toggle all 6 content checkboxes (rows 4..9)
+	app.ExtractRowIdx = 4
+	for i := 0; i < 6; i++ {
+		handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: ' '}, nil)
+		handleKey(app, nil, KeyEvent{Kind: KeyDown}, nil)
+	}
+	if app.ExtractIncludeCards || app.ExtractIncludeTable || app.ExtractIncludeDecoded || app.ExtractIncludeMitre || app.ExtractIncludeNotes || app.ExtractVerifiedOnly {
+		t.Fatalf("expected all 6 checkboxes toggled off")
+	}
+}
+
+func TestFormFieldCursorEditing(t *testing.T) {
+	app := &AppState{
+		Modal: &ModalState{
+			Kind:      ModalFilter,
+			Title:     "Filter",
+			Fields:    []FormField{{Label: "Query", Value: "ac"}},
+			ActiveIdx: 0,
+		},
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyLeft}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'b'}, nil)
+	if app.Modal.Fields[0].Value != "abc" || app.Modal.Fields[0].Cursor != 2 {
+		t.Fatalf("expected mid-string insert -> 'abc' cursor=2, got %q cursor=%d", app.Modal.Fields[0].Value, app.Modal.Fields[0].Cursor)
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyCtrlK}, nil)
+	if app.Modal.Fields[0].Value != "ab" {
+		t.Fatalf("expected Ctrl+K to truncate to 'ab', got %q", app.Modal.Fields[0].Value)
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyHome}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyDelete}, nil)
+	if app.Modal.Fields[0].Value != "b" {
+		t.Fatalf("expected Home+Delete to yield 'b', got %q", app.Modal.Fields[0].Value)
+	}
+}
+
+func TestCSVColumnsPickerSelectReorderAndPersist(t *testing.T) {
+	app := &AppState{
+		DBPath:     "case.db",
+		ActiveView: ViewEvents,
+		FocusPane:  PaneEventList,
+		Events: []EventListItem{
+			{ID: 9, TS: "2026-12-14 08:00:00", Host: "web01", Text: "curl http://evil"},
+		},
+	}
+
+	// Open Extract modal and switch to CSV -> row 10 ("Columns") appears
+	app.openExtractModal()
+	handleKey(app, nil, KeyEvent{Kind: KeyRight}, nil) // typst
+	handleKey(app, nil, KeyEvent{Kind: KeyRight}, nil) // md
+	handleKey(app, nil, KeyEvent{Kind: KeyRight}, nil) // csv
+	if extractFormatOptions[app.ExtractFormatIdx].key != "csv" {
+		t.Fatalf("expected csv format, got %q", extractFormatOptions[app.ExtractFormatIdx].key)
+	}
+	extOut := RenderScreen(app, 80, 24)
+	if !strings.Contains(extOut, "Columns") || !strings.Contains(extOut, "default cols") {
+		t.Fatalf("expected CSV Columns row in Extract modal, got: %s", extOut)
+	}
+
+	// Navigate up from Format (1) -> Scope (0) -> wrap to Columns (10), press Enter
+	handleKey(app, nil, KeyEvent{Kind: KeyUp}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyUp}, nil)
+	if app.ExtractRowIdx != 10 {
+		t.Fatalf("expected wrap to row 10 (Columns), got %d", app.ExtractRowIdx)
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyEnter}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalCSVColumns || app.CSVColPickerSchema != "extract" {
+		t.Fatalf("expected ModalCSVColumns(extract), got %+v", app.Modal)
+	}
+
+	// Uncheck all, select host & ts, reorder ts before host using 'K', save with Enter
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'n'}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyDown}, nil) // 1: relation
+	handleKey(app, nil, KeyEvent{Kind: KeyDown}, nil) // 2: ts
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: ' '}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyDown}, nil) // 3: host
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: ' '}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'K'}, nil) // move host above ts
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: ']'}, nil) // move host back below ts
+	pickOut := RenderScreen(app, 80, 24)
+	if !strings.Contains(pickOut, "CSV Columns — Select & Order") || !strings.Contains(pickOut, "Included: 2/") {
+		t.Fatalf("unexpected CSV Columns modal render: %s", pickOut)
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyEnter}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalExtract {
+		t.Fatalf("expected return to ModalExtract after saving CSV columns, got %+v", app.Modal)
+	}
+	cols, isCustom := app.selectedCSVColumns("extract")
+	if !isCustom || len(cols) != 2 || cols[0] != "ts" || cols[1] != "host" {
+		t.Fatalf("expected custom cols [ts host], got %v (custom=%v)", cols, isCustom)
+	}
+
+	// Open IOC picker, press 'c' to open CSV column picker, press Esc to cancel without modifying
+	app.Modal = nil
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'i'}, nil)
+	iocOut := RenderScreen(app, 80, 24)
+	if !strings.Contains(iocOut, "All 21 default cols") {
+		t.Fatalf("expected IOC picker to show 'All 21 default cols', got: %s", iocOut)
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'c'}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalCSVColumns || app.CSVColPickerSchema != "ioc" {
+		t.Fatalf("expected ModalCSVColumns(ioc), got %+v", app.Modal)
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'n'}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyEsc}, nil) // discard draft
+	if app.Modal == nil || app.Modal.Kind != ModalIOCExtract {
+		t.Fatalf("expected Esc to return to ModalIOCExtract")
+	}
+	_, iocCustom := app.selectedCSVColumns("ioc")
+	if iocCustom {
+		t.Fatalf("expected discarded IOC column draft not to persist")
+	}
+}
+
+func TestEditableTextWideCJKWidthAndIOC80ColFit(t *testing.T) {
+	cjk := "中文测试报告_report_name.pdf"
+	maxW := 20
+	for _, cur := range []int{0, 2, 5, 10, len([]rune(cjk))} {
+		got := renderEditableText(cjk, cur, maxW, true)
+		if w := visibleRuneLen(got); w != maxW {
+			t.Fatalf("renderEditableText(cur=%d) width mismatch: got %d, want %d (%q)", cur, w, maxW, got)
+		}
+	}
+
+	app := &AppState{
+		DBPath:     "case.db",
+		ActiveView: ViewEvents,
+		FocusPane:  PaneEventList,
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'i'}, nil)
+	out80 := RenderScreen(app, 80, 24)
+	if !strings.Contains(out80, "b:DecodeB64[") {
+		t.Fatalf("expected IOC picker opts line to fit at 80 cols with b:DecodeB64[, got: %s", out80)
 	}
 }

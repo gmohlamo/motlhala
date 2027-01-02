@@ -46,6 +46,8 @@ class TraceEvent:
     decoded_text: str = ""
     raw_keyword: str = ""
     notes: str = ""
+    verified: bool = False
+    verified_at: str = ""
 
     @property
     def searchable_text(self) -> str:

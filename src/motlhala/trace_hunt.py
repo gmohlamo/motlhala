@@ -475,6 +475,7 @@ def extract_ioc_rows(
                     "hit_count": 0,
                     "max_severity": sev,
                     "max_rank": sev_rank,
+                    "verified": bool(ev.verified),
                     "source_hosts": [],
                     "rules": [],
                     "tags": [],
@@ -487,6 +488,8 @@ def extract_ioc_rows(
                 }
                 stats[s_key] = st
             st["hit_count"] = int(st["hit_count"]) + 1
+            if ev.verified:
+                st["verified"] = True
             if ev.ts:
                 if not st["first_seen"] or ev.ts < str(st["first_seen"]):
                     st["first_seen"] = ev.ts
@@ -518,6 +521,7 @@ def extract_ioc_rows(
                     "source_host": ev.host,
                     "source": ev.source,
                     "severity": sev,
+                    "attribution": "analyst_verified" if ev.verified else "automated",
                     "rule_id": rid,
                     "rule_name": rname,
                     "mitre_tactics": att_tactics,
@@ -545,6 +549,7 @@ def extract_ioc_rows(
                     "last_seen": str(st["last_seen"] or ""),
                     "hit_count": int(st["hit_count"]),
                     "max_severity": str(st["max_severity"]),
+                    "attribution": "analyst_verified" if st.get("verified") else "automated",
                     "source_hosts": "; ".join(st["source_hosts"]),  # type: ignore[arg-type]
                     "rules": "; ".join(st["rules"]),  # type: ignore[arg-type]
                     "mitre_tactics": mitre_attack.format_attack_tactics(tags_u, category=cat_u) if tags_u else "",
@@ -1898,6 +1903,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("-o", "--csv", dest="csv_out", default=None, metavar="PATH", help="Output CSV path (default: ./motlhala_trace.csv if no output flag given).")
     parser.add_argument(
+        "--csv-columns",
+        action="append",
+        default=[],
+        metavar="COLS",
+        help="Select and order CSV export columns (comma-separated or repeatable; applies to -o/--csv and --extract). Use --list-csv-columns to inspect valid names.",
+    )
+    parser.add_argument(
+        "--list-csv-columns",
+        action="store_true",
+        help="List available CSV export columns for trace, extract, ioc, and ioc_unique schemas and exit.",
+    )
+    parser.add_argument(
         "--extract",
         action="append",
         default=[],
@@ -1950,6 +1967,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-depth", type=int, default=6, metavar="N", help="Maximum hops for --path-from/--path-to (default: 6).")
     parser.add_argument("--chronological", action="store_true", help="Enforce non-decreasing timestamps along --path-from/--path-to paths.")
     parser.add_argument("--rescan", action="store_true", help="Re-evaluate rules over all events stored in --db (preserves manual nodes/edges/events/traces/notes).")
+    parser.add_argument("--mark-noise", action="append", default=[], metavar="EVENT_IDS", help="Mark event ID(s) (comma-separated or repeatable) as noise in --db (excluded from exports/IOCs/rebuilds).")
+    parser.add_argument("--unmark-noise", action="append", default=[], metavar="EVENT_IDS", help="Restore event ID(s) from noise back to active in --db.")
+    parser.add_argument("--include-noise", action="store_true", help="Include noise-marked events in --db summaries, IOC extracts, file rebuilds, and report exports.")
+    parser.add_argument("--set-mitre", action="append", default=[], metavar="EVENT_ID=TECH_IDS", help="Override an event's MITRE ATT&CK marker in --db (e.g. 42=T1518.001, or 42= to reset to auto).")
+    parser.add_argument("--verify", action="append", default=[], metavar="EVENT_IDS", help="Mark event ID(s) as analyst-verified in --db.")
+    parser.add_argument("--unverify", action="append", default=[], metavar="EVENT_IDS", help="Clear analyst-verified flag on event ID(s) in --db.")
+    parser.add_argument("--verified-only", action="store_true", help="Include only analyst-verified events in --db IOC extracts, file rebuilds, and report exports.")
 
     # Manual authoring into --db
     parser.add_argument("--add-node", default=None, metavar="TYPE:LABEL", help="Manually add a typed node (e.g. host:dc01, cred:svc_sql, artifact:ldap.py) to --db.")
@@ -2031,6 +2055,7 @@ def _write_trace_outputs(
     json_out: Optional[str],
     title: str,
     progress: Optional[ProgressReporter] = None,
+    csv_columns: Optional[Sequence[str]] = None,
 ) -> List[str]:
     if compile_fmt and not typst_out:
         base_stem = os.path.splitext(csv_out or "motlhala_trace")[0]
@@ -2042,7 +2067,7 @@ def _write_trace_outputs(
     if csv_out:
         if progress is not None:
             progress.update(f"CSV -> {csv_out}", force=True)
-        trace_report.write_trace_csv(report, csv_out)
+        trace_report.write_trace_csv(report, csv_out, columns=csv_columns)
         written.append(f"CSV={os.path.abspath(csv_out)}")
     if typst_out:
         if progress is not None:
@@ -2230,11 +2255,59 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                 )
                 did_action = True
 
+            if args.mark_noise:
+                raw_ids = _parse_col_list(args.mark_noise)
+                noise_ids = [int(x) for x in raw_ids]
+                res_n = db.set_events_triage(noise_ids, "noise")
+                prog.clear()
+                if not args.quiet:
+                    print(f"Marked {res_n['updated']} event(s) as noise in {db.db_path}", file=sys.stderr)
+                did_action = True
+
+            if args.unmark_noise:
+                raw_ids = _parse_col_list(args.unmark_noise)
+                act_ids = [int(x) for x in raw_ids]
+                res_a = db.set_events_triage(act_ids, "active")
+                prog.clear()
+                if not args.quiet:
+                    print(f"Restored {res_a['updated']} event(s) to active in {db.db_path}", file=sys.stderr)
+                did_action = True
+
+            if args.set_mitre:
+                for spec in args.set_mitre:
+                    if "=" not in spec:
+                        raise ValueError(f"Invalid --set-mitre value {spec!r}; expected EVENT_ID=TECH_IDS (e.g. 42=T1518.001)")
+                    eid_s, tech_s = spec.split("=", 1)
+                    det_m = db.update_event_attributes(int(eid_s.strip()), mitre_override=tech_s.strip())
+                    prog.clear()
+                    if not args.quiet:
+                        ev_m = det_m["event"]  # type: ignore[index]
+                        lbl = ev_m["mitre_override"] or "auto-detected rules"  # type: ignore[index]
+                        print(f"Updated Event #{ev_m['id']} marker -> {lbl}", file=sys.stderr)  # type: ignore[index]
+                did_action = True
+
+            if args.verify:
+                v_ids = [int(x) for x in _parse_col_list(args.verify)]
+                res_v = db.set_events_verified(v_ids, True)
+                prog.clear()
+                if not args.quiet:
+                    print(f"Verified {res_v['updated']} event(s) in {db.db_path}", file=sys.stderr)
+                did_action = True
+
+            if args.unverify:
+                u_ids = [int(x) for x in _parse_col_list(args.unverify)]
+                res_u = db.set_events_verified(u_ids, False)
+                prog.clear()
+                if not args.quiet:
+                    print(f"Unverified {res_u['updated']} event(s) in {db.db_path}", file=sys.stderr)
+                did_action = True
+
             if args.graph_summary or (not did_action and not args.pivot and not args.path_from and not args.tui and not args.extract and not args.rebuild_dir and not any((args.csv_out, args.typst_out, args.md_out, args.json_out))):
                 prog.clear()
-                s = db.get_graph_summary(hosts=only_hosts)
+                s = db.get_graph_summary(hosts=only_hosts, include_noise=args.include_noise)
                 print(f"Case Graph: {s['db_path']}")
-                print(f"  Events: {s['events']} | Findings: {s['findings']} | Traces: {s['traces']}")
+                noise_sfx = f" (noise hidden: {s['noise_count']})" if s.get("noise_count") and not args.include_noise else ""
+                print(f"  Events: {s['events']}{noise_sfx} | Findings: {s['findings']} | Traces: {s['traces']}")
                 print(f"  Nodes:  {s['nodes']} (manual: {s['manual_nodes']}) | Edges: {s['edges']} (manual: {s['manual_edges']})")
                 if s["node_types"]:
                     parts = ", ".join(f"{k}={v}" for k, v in s["node_types"].items())  # type: ignore[union-attr]
@@ -2275,7 +2348,8 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                 did_action = True
 
             if any((args.csv_out, args.typst_out, args.md_out, args.json_out, args.compile_fmt)):
-                rep_exp = db.export_report(title=args.title, hosts=only_hosts)
+                csv_cols = _parse_col_list(args.csv_columns) or None
+                rep_exp = db.export_report(title=args.title, hosts=only_hosts, include_noise=args.include_noise, verified_only=args.verified_only)
                 written = _write_trace_outputs(
                     rep_exp,
                     csv_out=args.csv_out,
@@ -2286,6 +2360,7 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                     json_out=args.json_out,
                     title=args.title,
                     progress=prog,
+                    csv_columns=csv_cols,
                 )
                 if written and args.quiet:
                     pass
@@ -2293,6 +2368,7 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
 
             if args.extract:
                 ioc_types = parse_ioc_types(args.extract)
+                csv_cols = _parse_col_list(args.csv_columns) or None
                 ioc_out = args.extract_out or "motlhala_iocs.csv"
                 res_ioc = db.export_iocs_csv(
                     ioc_types,
@@ -2303,6 +2379,9 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                     hosts=only_hosts,
                     redact_creds=args.redact_creds,
                     include_decoded=not args.no_decode_b64,
+                    include_noise=args.include_noise,
+                    verified_only=args.verified_only,
+                    csv_columns=csv_cols,
                 )
                 prog.clear()
                 if not args.quiet:
@@ -2313,7 +2392,7 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                 did_action = True
 
             if args.rebuild_dir:
-                res_rb = db.export_rebuilt_files(args.rebuild_dir, hosts=only_hosts)
+                res_rb = db.export_rebuilt_files(args.rebuild_dir, hosts=only_hosts, include_noise=args.include_noise, verified_only=args.verified_only)
                 prog.clear()
                 if not args.quiet:
                     print(
@@ -2359,6 +2438,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     if args.print_typst_style:
         sys.stdout.write(trace_report.dump_example_typst_style())
+        return 0
+    if args.list_csv_columns:
+        for schema_name in ("trace", "extract", "ioc", "ioc_unique"):
+            cols = trace_report.CSV_COLUMN_SCHEMAS[schema_name]
+            print(f"{schema_name}:")
+            print(f"  {', '.join(cols)}")
         return 0
 
     if args.utc and args.output_tz is not None:
@@ -2436,6 +2521,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     only_hosts = _parse_col_list(args.only_hosts)
     event_cols = _parse_col_list(args.event_cols)
+    csv_cols = _parse_col_list(args.csv_columns) or None
     csv_out = args.csv_out
     if not any((csv_out, args.typst_out, args.md_out, args.json_out)) and not extract_types and not args.rebuild_dir:
         csv_out = "motlhala_trace.csv"
@@ -2490,6 +2576,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 json_out=args.json_out,
                 title=args.title,
                 progress=prog,
+                csv_columns=csv_cols,
             )
             if extract_types:
                 ioc_out = args.extract_out or "motlhala_iocs.csv"
@@ -2507,6 +2594,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     ioc_out,
                     unique=args.extract_unique,
                     include_decoded=not args.no_decode_b64,
+                    columns=csv_cols,
                 )
                 written.append(f"IOCs({cnt_ioc})={os.path.abspath(ioc_out)}")
             if args.rebuild_dir:

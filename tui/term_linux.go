@@ -23,9 +23,14 @@ const (
 	KeyShiftTab
 	KeyEsc
 	KeyBackspace
+	KeyDelete
+	KeyCtrlA
 	KeyCtrlC
-	KeyCtrlU
 	KeyCtrlD
+	KeyCtrlE
+	KeyCtrlK
+	KeyCtrlU
+	KeyCtrlX
 	KeyPgUp
 	KeyPgDn
 	KeyHome
@@ -135,6 +140,8 @@ func parseCSITilde(params []byte) KeyKind {
 	switch n {
 	case 1, 7:
 		return KeyHome
+	case 3:
+		return KeyDelete
 	case 4, 8:
 		return KeyEnd
 	case 5:
@@ -155,14 +162,26 @@ func parseKeys(buf []byte) ([]KeyEvent, int) {
 	for i < n {
 		b := buf[i]
 		switch b {
+		case 1:
+			events = append(events, KeyEvent{Kind: KeyCtrlA})
+			i++
 		case 3:
 			events = append(events, KeyEvent{Kind: KeyCtrlC})
 			i++
 		case 4:
 			events = append(events, KeyEvent{Kind: KeyCtrlD})
 			i++
+		case 5:
+			events = append(events, KeyEvent{Kind: KeyCtrlE})
+			i++
+		case 11:
+			events = append(events, KeyEvent{Kind: KeyCtrlK})
+			i++
 		case 21:
 			events = append(events, KeyEvent{Kind: KeyCtrlU})
+			i++
+		case 24:
+			events = append(events, KeyEvent{Kind: KeyCtrlX})
 			i++
 		case '\r', '\n':
 			events = append(events, KeyEvent{Kind: KeyEnter})

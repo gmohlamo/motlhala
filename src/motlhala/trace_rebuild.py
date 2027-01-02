@@ -138,6 +138,41 @@ _RE_TEE_STAGE = re.compile(
     re.IGNORECASE,
 )
 _RE_TRAILING_DEV_NULL = re.compile(r"\s+\d*>\s*(?:/dev/null|&\d+)\s*$")
+_RE_CSV_KV_SPLIT = re.compile(r"\s+\|\s+(?=[A-Za-z_][A-Za-z0-9_.-]*=)")
+_RE_LEADING_KV = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*=")
+_RE_LEADING_CMD_PREFIX = re.compile(r"^(?:COMMAND|CMD)\s*[:=]\s*", re.IGNORECASE)
+_RE_LEADING_SUDO = re.compile(
+    r"^sudo(?:\s+-[A-Za-z]+(?:\s+\S+)?)*\s+(?=(?:/(?:usr/)?bin/)?(?:echo|printf|base64|sh|bash|dash|zsh|tee|eval)\b)",
+    re.IGNORECASE,
+)
+_RE_EMBEDDED_SHELL_START = re.compile(
+    r"\b(?:echo|printf|base64|bash|sh|dash|zsh|eval)\b",
+    re.IGNORECASE,
+)
+_RE_STARTS_SHELL_KW = re.compile(
+    r"^(?:(?:/(?:usr/)?bin/)?(?:echo|printf|base64|sh|bash|dash|zsh|eval)\b|\()",
+    re.IGNORECASE,
+)
+# Lightweight embedded regex fallbacks for JSON/CEF/multi-command lines with trailing metadata
+_RE_FB_B64_PIPE = re.compile(
+    r"\b(?:echo|printf)(?:\s+-[enE]+|\s+--|\s+['\"]%[sb]\\?n?['\"])*\s+(['\"]?)([A-Za-z0-9+/=_\s-]{8,})\1\s*\|\s*(?:base64\s+(?:-[a-zA-Z]*[dD][a-zA-Z]*|--decode)|openssl\s+(?:enc\s+)?(?:-base64|-a)\b[^\n|]*-d)(?:\s+-[a-zA-Z]+)*\s*(?:(>>?)\s*(['\"]?)([^\s'\"`;&|<>]+)\4|\|\s*(?:sudo\s+)?tee\s+(-a\s+)?(['\"]?)([^\s'\"`;&|<>]+)\7)",
+    re.IGNORECASE,
+)
+_RE_FB_B64_HERESTR = re.compile(
+    r"\bbase64\s+(?:-[a-zA-Z]*[dD][a-zA-Z]*|--decode)\s*<<<\s*(['\"]?)([A-Za-z0-9+/=_-]{8,})\1\s*(>>?)\s*(['\"]?)([^\s'\"`;&|<>]+)\4",
+    re.IGNORECASE,
+)
+_RE_FB_HEX_PIPE = re.compile(
+    r"\b(?:echo|printf)(?:\s+-[enE]+|\s+--|\s+['\"]%[sb]\\?n?['\"])*\s+(['\"]?)([0-9a-fA-F\s]{4,})\1\s*\|\s*xxd\s+-r(?:\s+-p)?\s*(>>?)\s*(['\"]?)([^\s'\"`;&|<>]+)\4",
+    re.IGNORECASE,
+)
+_RE_FB_ECHO_TEE = re.compile(
+    r"\b(echo|printf)((?:\s+-[enE]+)*)(?:\s+--)?"
+    r"(?:\s+['\"]%([sb])(\\n)?['\"])?\s+"
+    r"(?:'([^']*)'|\"((?:\\.|[^\"])*)\"|([^\s|;&<>]+))"
+    r"(?:\s*\|\s*(?:sudo\s+)?tee\s+(-a\s+)?(['\"]?)([^\s'\"`;&|<>]+)\9|\s*(>>?)\s*(['\"]?)([^\s'\"`;&|<>]+)\12)",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -891,6 +926,77 @@ def _eval_stdout_with_method(cmd_text: str, depth: int = 0) -> Optional[Tuple[by
     return None
 
 
+def _strip_wrapper_punct(path: str) -> str:
+    """Trim unbalanced trailing wrapper chars (e.g. JSON/CSV quotes/braces) from redirect targets."""
+    p = (path or "").strip()
+    pairs = {")": "(", "]": "[", "}": "{"}
+    while p:
+        last = p[-1]
+        if last in ("'", '"', ",", ";"):
+            if last in ("'", '"') and p.startswith(last) and len(p) > 1:
+                break
+            p = p[:-1]
+            continue
+        if last in pairs and p.count(last) > p.count(pairs[last]):
+            p = p[:-1]
+            continue
+        break
+    return p
+
+
+def _strip_arbitrary_prefix(line: str, ref_ts: str = "") -> str:
+    s = _strip_log_prefix(line.strip(), ref_ts)
+    s = _RE_LEADING_KV.sub("", s).strip()
+    s = _RE_LEADING_CMD_PREFIX.sub("", s).strip()
+    return s
+
+
+def _unwrap_candidate_commands(raw_text: str, ev_ts: str) -> List[str]:
+    """Unwrap CSV `k=v | k2=v2` columns, syslog/sudo/CMD prefixes, and embedded shell commands."""
+    raw = (raw_text or "").strip()
+    if not raw:
+        return []
+    segments = _RE_CSV_KV_SPLIT.split(raw)
+    if len(segments) == 1:
+        segments = [raw]
+    out: List[str] = []
+    seen: Set[str] = set()
+
+    def _push(cand: str) -> None:
+        c = cand.strip()
+        if c and c not in seen:
+            seen.add(c)
+            out.append(c)
+
+    for seg in segments:
+        cleaned = _strip_arbitrary_prefix(seg, ev_ts)
+        cleaned = _RE_LEADING_SUDO.sub("", cleaned).strip()
+        # Unwrap JSON-string values like {"cmd": "echo ... > /tmp/x"} by also yielding inner text
+        if cleaned:
+            _push(cleaned)
+        if cleaned and not _RE_STARTS_SHELL_KW.match(cleaned):
+            m_emb = _RE_EMBEDDED_SHELL_START.search(cleaned)
+            if m_emb:
+                _push(cleaned[m_emb.start() :])
+        # Also handle JSON-encoded string literals inside a segment (`"cmd": "echo ... > /tmp/x"`)
+        if '\\"' in seg or '"cmd"' in seg.lower() or '"command"' in seg.lower():
+            for jm in re.finditer(r'"((?:\\.|[^"\\])+)"', seg):
+                val = jm.group(1)
+                if not _RE_EMBEDDED_SHELL_START.search(val):
+                    continue
+                try:
+                    unesc = json.loads(f'"{val}"')
+                except Exception:
+                    unesc = val.replace('\\"', '"').replace("\\\\", "\\")
+                unesc_c = _RE_LEADING_SUDO.sub("", _strip_arbitrary_prefix(unesc, ev_ts)).strip()
+                _push(unesc_c)
+                if unesc_c and not _RE_STARTS_SHELL_KW.match(unesc_c):
+                    m_emb2 = _RE_EMBEDDED_SHELL_START.search(unesc_c)
+                    if m_emb2:
+                        _push(unesc_c[m_emb2.start() :])
+    return out
+
+
 def _split_trailing_redirect(stmt: str) -> Optional[Tuple[str, str, str, bool]]:
     """Split a shell statement ending in `> path`, `>> path`, or `| [sudo] tee [-a] path`."""
     s = _RE_TRAILING_DEV_NULL.sub("", stmt.strip()).strip()
@@ -903,7 +1009,7 @@ def _split_trailing_redirect(stmt: str) -> Optional[Tuple[str, str, str, bool]]:
         tm = _RE_TEE_STAGE.match(stages[-1])
         if tm:
             flags = (tm.group(1) or "").lower()
-            path = tm.group(3)
+            path = _strip_wrapper_punct(tm.group(3))
             if _is_valid_target_path(path):
                 op = "append" if "a" in flags else "write"
                 return " | ".join(stages[:-1]), op, path, True
@@ -977,7 +1083,7 @@ def _split_trailing_redirect(stmt: str) -> Optional[Tuple[str, str, str, bool]]:
     toks = _split_shell_words(rhs)
     if not toks:
         return None
-    path = toks[0][0]
+    path = _strip_wrapper_punct(toks[0][0])
     if not _is_valid_target_path(path):
         return None
     return lhs, op, path, False
@@ -1192,78 +1298,78 @@ def reconstruct_files(
         )
 
         if not has_active_heredoc_in_text and not matched_block_ps:
-            stmts = _split_shell_statements(raw_text)
-            for stmt in stmts:
-                if not stmt or stmt.startswith("#"):
-                    continue
-                if ev.ts and stmt.startswith(ev.ts):
-                    stmt = _strip_log_prefix(stmt, ev.ts)
-                # Strip shell-line prompt prefixes only if no direct match yet
-                handled = False
+            cands = _unwrap_candidate_commands(raw_text, ev.ts)
+            for cand in cands:
+                stmts = _split_shell_statements(cand)
+                for stmt in stmts:
+                    if not stmt or stmt.startswith("#"):
+                        continue
+                    stmt = _RE_LEADING_SUDO.sub("", _strip_arbitrary_prefix(stmt, ev.ts)).strip()
+                    handled = False
 
-                # PowerShell single-line checks
-                for pm in _RE_PS_WRITE_B64.finditer(stmt):
-                    path = pm.group(2)
-                    dec = _decode_b64_safe(pm.group(4))
-                    if dec is not None and _is_valid_target_path(path):
-                        _apply_write(
-                            ev.host, path, dec, "write", "ps_b64_write", ev,
-                            ev_emitted=ev_emitted, layer_emitted=layer_emitted,
-                        )
-                        handled = True
-                for pm in _RE_PS_CONTENT_PV.finditer(stmt):
-                    cmdlet, path, body = pm.group(1).lower(), pm.group(3), pm.group(5)
-                    op = "append" if cmdlet == "add-content" else "write"
-                    if _is_valid_target_path(path):
-                        _apply_write(
-                            ev.host, path, (body + "\n").encode("utf-8", errors="replace"), op, "ps_write", ev,
-                            ev_emitted=ev_emitted, layer_emitted=layer_emitted,
-                        )
-                        handled = True
-                for pm in _RE_PS_CONTENT_VP.finditer(stmt):
-                    cmdlet, body, path = pm.group(1).lower(), pm.group(3), pm.group(5)
-                    op = "append" if cmdlet == "add-content" else "write"
-                    if _is_valid_target_path(path):
-                        _apply_write(
-                            ev.host, path, (body + "\n").encode("utf-8", errors="replace"), op, "ps_write", ev,
-                            ev_emitted=ev_emitted, layer_emitted=layer_emitted,
-                        )
-                        handled = True
-                for pm in _RE_PS_PIPE_CONTENT.finditer(stmt):
-                    body, cmdlet, path = pm.group(2), pm.group(3).lower(), pm.group(5)
-                    op = "append" if cmdlet == "add-content" else "write"
-                    if _is_valid_target_path(path):
-                        _apply_write(
-                            ev.host, path, (body + "\n").encode("utf-8", errors="replace"), op, "ps_write", ev,
-                            ev_emitted=ev_emitted, layer_emitted=layer_emitted,
-                        )
-                        handled = True
-                if handled:
-                    continue
+                    # PowerShell single-line checks
+                    for pm in _RE_PS_WRITE_B64.finditer(stmt):
+                        path = pm.group(2)
+                        dec = _decode_b64_safe(pm.group(4))
+                        if dec is not None and _is_valid_target_path(path):
+                            _apply_write(
+                                ev.host, path, dec, "write", "ps_b64_write", ev,
+                                ev_emitted=ev_emitted, layer_emitted=layer_emitted,
+                            )
+                            handled = True
+                    for pm in _RE_PS_CONTENT_PV.finditer(stmt):
+                        cmdlet, path, body = pm.group(1).lower(), pm.group(3), pm.group(5)
+                        op = "append" if cmdlet == "add-content" else "write"
+                        if _is_valid_target_path(path):
+                            _apply_write(
+                                ev.host, path, (body + "\n").encode("utf-8", errors="replace"), op, "ps_write", ev,
+                                ev_emitted=ev_emitted, layer_emitted=layer_emitted,
+                            )
+                            handled = True
+                    for pm in _RE_PS_CONTENT_VP.finditer(stmt):
+                        cmdlet, body, path = pm.group(1).lower(), pm.group(3), pm.group(5)
+                        op = "append" if cmdlet == "add-content" else "write"
+                        if _is_valid_target_path(path):
+                            _apply_write(
+                                ev.host, path, (body + "\n").encode("utf-8", errors="replace"), op, "ps_write", ev,
+                                ev_emitted=ev_emitted, layer_emitted=layer_emitted,
+                            )
+                            handled = True
+                    for pm in _RE_PS_PIPE_CONTENT.finditer(stmt):
+                        body, cmdlet, path = pm.group(2), pm.group(3).lower(), pm.group(5)
+                        op = "append" if cmdlet == "add-content" else "write"
+                        if _is_valid_target_path(path):
+                            _apply_write(
+                                ev.host, path, (body + "\n").encode("utf-8", errors="replace"), op, "ps_write", ev,
+                                ev_emitted=ev_emitted, layer_emitted=layer_emitted,
+                            )
+                            handled = True
+                    if handled:
+                        continue
 
-                # Generalized shell redirect / tee sink (handles chained decoders, nested sh, echo, printf)
-                redir = _split_trailing_redirect(stmt)
-                if redir is not None:
-                    lhs, op, path, is_tee = redir
-                    eval_res = _eval_stdout_with_method(lhs, depth=0)
-                    if eval_res is not None:
-                        data, meth = eval_res
-                        if is_tee and meth in ("echo", "printf"):
-                            meth = "tee"
-                        _apply_write(
-                            ev.host, path, data, op, meth, ev,
-                            ev_emitted=ev_emitted, layer_emitted=layer_emitted,
-                        )
+                    # Generalized shell redirect / tee sink (handles chained decoders, nested sh, echo, printf)
+                    redir = _split_trailing_redirect(stmt)
+                    if redir is not None:
+                        lhs, op, path, is_tee = redir
+                        eval_res = _eval_stdout_with_method(lhs, depth=0)
+                        if eval_res is not None:
+                            data, meth = eval_res
+                            if is_tee and meth in ("echo", "printf"):
+                                meth = "tee"
+                            _apply_write(
+                                ev.host, path, data, op, meth, ev,
+                                ev_emitted=ev_emitted, layer_emitted=layer_emitted,
+                            )
+                            if ev_emitted is not None:
+                                # Prevent duplicate writes across unwrapped candidate variants of the same stmt
+                                break
         else:
             # Line-by-line scan preserving multi-line heredoc state
             for line_idx, ln in enumerate(raw_lines):
                 pend = pending_heredocs.get(pend_key)
                 if pend is not None:
-                    stripped = ln.strip()
-                    body_ln = ln
-                    if ev.ts and ln.startswith(ev.ts):
-                        body_ln = _strip_log_prefix(ln, ev.ts)
-                        stripped = body_ln.strip()
+                    body_ln = _strip_arbitrary_prefix(ln, ev.ts)
+                    stripped = body_ln.strip()
                     is_delim = stripped == str(pend["delim"])
                     can_continue = True
                     if line_idx == 0 and not is_delim:
@@ -1295,55 +1401,116 @@ def reconstruct_files(
                         continue
 
                 # 1. Heredoc opening line
-                hm = _RE_HEREDOC_A.search(ln)
+                hdr_ln = _strip_arbitrary_prefix(ln, ev.ts)
+                hm = _RE_HEREDOC_A.search(hdr_ln)
                 if hm:
-                    delim, redir_tok, path = hm.group(2), hm.group(3).strip(), hm.group(5)
+                    delim, redir_tok, path = hm.group(2), hm.group(3).strip(), _strip_wrapper_punct(hm.group(5))
                     if _is_valid_target_path(path):
                         op = "append" if redir_tok in (">>", "-a") else "write"
                         pending_heredocs[pend_key] = {"delim": delim, "path": path, "op": op, "lines": [], "ev": ev, "last_line_no": ev.line_no}
                         continue
-                hm = _RE_HEREDOC_B.search(ln)
+                hm = _RE_HEREDOC_B.search(hdr_ln)
                 if hm:
-                    redir_tok, path, delim = hm.group(1).strip(), hm.group(3), hm.group(5)
+                    redir_tok, path, delim = hm.group(1).strip(), _strip_wrapper_punct(hm.group(3)), hm.group(5)
                     if _is_valid_target_path(path):
                         op = "append" if redir_tok in (">>", "-a") else "write"
                         pending_heredocs[pend_key] = {"delim": delim, "path": path, "op": op, "lines": [], "ev": ev, "last_line_no": ev.line_no}
                         continue
-                hm = _RE_HEREDOC_TEE_A.search(ln)
+                hm = _RE_HEREDOC_TEE_A.search(hdr_ln)
                 if hm:
-                    path, delim = hm.group(2), hm.group(4)
+                    path, delim = _strip_wrapper_punct(hm.group(2)), hm.group(4)
                     if _is_valid_target_path(path):
                         pending_heredocs[pend_key] = {"delim": delim, "path": path, "op": "write", "lines": [], "ev": ev, "last_line_no": ev.line_no}
                         continue
-                hm = _RE_HEREDOC_TEE_B.search(ln)
+                hm = _RE_HEREDOC_TEE_B.search(hdr_ln)
                 if hm:
-                    delim, path = hm.group(2), hm.group(4)
+                    delim, path = hm.group(2), _strip_wrapper_punct(hm.group(4))
                     if _is_valid_target_path(path):
                         pending_heredocs[pend_key] = {"delim": delim, "path": path, "op": "write", "lines": [], "ev": ev, "last_line_no": ev.line_no}
                         continue
 
                 # 2. Inline non-heredoc commands on lines surrounding a heredoc
-                cmd_ln = _strip_log_prefix(ln, ev.ts) if (ev.ts and ln.startswith(ev.ts)) else ln
-                for pm in _RE_PS_WRITE_B64.finditer(cmd_ln):
-                    path = pm.group(2)
-                    dec = _decode_b64_safe(pm.group(4))
-                    if dec is not None and _is_valid_target_path(path):
-                        _apply_write(
-                            ev.host, path, dec, "write", "ps_b64_write", ev,
-                            ev_emitted=ev_emitted, layer_emitted=layer_emitted,
-                        )
-                redir = _split_trailing_redirect(cmd_ln)
-                if redir is not None:
-                    lhs, op, path, is_tee = redir
-                    eval_res = _eval_stdout_with_method(lhs, depth=0)
-                    if eval_res is not None:
-                        data, meth = eval_res
-                        if is_tee and meth in ("echo", "printf"):
-                            meth = "tee"
-                        _apply_write(
-                            ev.host, path, data, op, meth, ev,
-                            ev_emitted=ev_emitted, layer_emitted=layer_emitted,
-                        )
+                for cmd_ln in _unwrap_candidate_commands(ln, ev.ts):
+                    for pm in _RE_PS_WRITE_B64.finditer(cmd_ln):
+                        path = pm.group(2)
+                        dec = _decode_b64_safe(pm.group(4))
+                        if dec is not None and _is_valid_target_path(path):
+                            _apply_write(
+                                ev.host, path, dec, "write", "ps_b64_write", ev,
+                                ev_emitted=ev_emitted, layer_emitted=layer_emitted,
+                            )
+                    redir = _split_trailing_redirect(cmd_ln)
+                    if redir is not None:
+                        lhs, op, path, is_tee = redir
+                        eval_res = _eval_stdout_with_method(lhs, depth=0)
+                        if eval_res is not None:
+                            data, meth = eval_res
+                            if is_tee and meth in ("echo", "printf"):
+                                meth = "tee"
+                            _apply_write(
+                                ev.host, path, data, op, meth, ev,
+                                ev_emitted=ev_emitted, layer_emitted=layer_emitted,
+                            )
+
+        # Embedded regex fallback pass ONLY when the primary structured parser found nothing in this layer
+        # (prevents single-stage fallback regexes from mis-decoding multi-stage `| base64 -d | sh` or `$(...)` commands).
+        if not layer_emitted:
+            fb_seen: Set[Tuple[str, str, str, bytes]] = set(ev_emitted) if ev_emitted is not None else set()
+            fb_texts = [raw_text]
+            for ln in raw_lines:
+                if '\\"' in ln:
+                    for jm in re.finditer(r'"((?:\\.|[^"\\])+)"', ln):
+                        val = jm.group(1)
+                        if _RE_EMBEDDED_SHELL_START.search(val):
+                            try:
+                                fb_texts.append(json.loads(f'"{val}"'))
+                            except Exception:
+                                fb_texts.append(val.replace('\\"', '"').replace("\\\\", "\\"))
+            for fbt in fb_texts:
+                for fln in fbt.splitlines():
+                    for bm in _RE_FB_B64_PIPE.finditer(fln):
+                        dec = _decode_b64_safe(bm.group(2))
+                        if bm.group(5):
+                            op, path = ("append" if bm.group(3) == ">>" else "write"), _strip_wrapper_punct(bm.group(5))
+                        else:
+                            op, path = ("append" if bm.group(6) else "write"), _strip_wrapper_punct(bm.group(8))
+                        if dec is not None and _is_valid_target_path(path):
+                            _apply_write(ev.host, path, dec, op, "base64_decode", ev, ev_emitted=fb_seen, layer_emitted=layer_emitted)
+                            fb_seen.add(((ev.host or "").strip() or "unknown", path, op, dec))
+                    for bm in _RE_FB_B64_HERESTR.finditer(fln):
+                        dec = _decode_b64_safe(bm.group(2))
+                        op, path = ("append" if bm.group(3) == ">>" else "write"), _strip_wrapper_punct(bm.group(5))
+                        if dec is not None and _is_valid_target_path(path):
+                            _apply_write(ev.host, path, dec, op, "base64_decode", ev, ev_emitted=fb_seen, layer_emitted=layer_emitted)
+                            fb_seen.add(((ev.host or "").strip() or "unknown", path, op, dec))
+                    for xm in _RE_FB_HEX_PIPE.finditer(fln):
+                        hx = re.sub(r"\s+", "", xm.group(2))
+                        op, path = ("append" if xm.group(3) == ">>" else "write"), _strip_wrapper_punct(xm.group(5))
+                        if len(hx) >= 4 and len(hx) % 2 == 0 and _is_valid_target_path(path):
+                            try:
+                                raw_x = bytes.fromhex(hx)
+                                _apply_write(ev.host, path, raw_x, op, "hex_decode", ev, ev_emitted=fb_seen, layer_emitted=layer_emitted)
+                                fb_seen.add(((ev.host or "").strip() or "unknown", path, op, raw_x))
+                            except ValueError:
+                                pass
+                    for em in _RE_FB_ECHO_TEE.finditer(fln):
+                        cmd = em.group(1).lower()
+                        flags = (em.group(2) or "").lower()
+                        fmt_spec, fmt_nl = em.group(3), em.group(4)
+                        sq, dq, uq = em.group(5), em.group(6), em.group(7)
+                        raw_payload = sq if sq is not None else (dq if dq is not None else (uq or ""))
+                        if sq is None and "$(" in raw_payload:
+                            continue
+                        if em.group(10):
+                            op, path, meth = ("append" if em.group(8) else "write"), _strip_wrapper_punct(em.group(10)), "tee"
+                        else:
+                            op, path, meth = ("append" if em.group(11) == ">>" else "write"), _strip_wrapper_punct(em.group(13)), cmd
+                        if not _is_valid_target_path(path):
+                            continue
+                        fmt_arg = (f"%{fmt_spec}" + (fmt_nl or "")) if fmt_spec else None
+                        payload_b = _eval_echo_or_printf(cmd, flags, fmt_arg, raw_payload)
+                        _apply_write(ev.host, path, payload_b, op, meth, ev, ev_emitted=fb_seen, layer_emitted=layer_emitted)
+                        fb_seen.add(((ev.host or "").strip() or "unknown", path, op, payload_b))
 
         # Do not let a heredoc opened inside a decoded payload leak into subsequent events
         if is_decoded and pend_key in pending_heredocs:

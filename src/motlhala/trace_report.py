@@ -23,6 +23,7 @@ CSV_COLUMNS: Tuple[str, ...] = (
     "rule_id",
     "rule_name",
     "severity",
+    "attribution",
     "mitre_tactics",
     "mitre_techniques",
     "mitre_urls",
@@ -69,40 +70,84 @@ def _mermaid_label(text: str, max_len: int = 90) -> str:
     return s.replace('"', "'").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def write_trace_csv(report: TraceReport, out_path: str) -> int:
+def resolve_csv_columns(
+    available: Sequence[str],
+    columns: Optional[Sequence[str] | str] = None,
+) -> Tuple[str, ...]:
+    """Validate, deduplicate, and order CSV columns against `available` (case-insensitive)."""
+    if columns is None:
+        return tuple(available)
+    raw_items: List[str] = []
+    if isinstance(columns, str):
+        raw_items.extend(part.strip() for part in columns.split(",") if part.strip())
+    else:
+        for item in columns:
+            raw_items.extend(part.strip() for part in str(item).split(",") if part.strip())
+    if not raw_items:
+        return tuple(available)
+
+    canon_map = {col.lower(): col for col in available}
+    resolved: List[str] = []
+    unknown: List[str] = []
+    seen: set[str] = set()
+    for name in raw_items:
+        key = name.lower()
+        if key not in canon_map:
+            if name not in unknown:
+                unknown.append(name)
+            continue
+        canon = canon_map[key]
+        if canon not in seen:
+            seen.add(canon)
+            resolved.append(canon)
+    if unknown:
+        raise ValueError(
+            f"Unknown CSV column(s): {', '.join(unknown)}. Valid columns: {', '.join(available)}"
+        )
+    return tuple(resolved)
+
+
+def write_trace_csv(
+    report: TraceReport,
+    out_path: str,
+    *,
+    columns: Optional[Sequence[str] | str] = None,
+    include_mitre: bool = True,
+) -> int:
     """Write flat findings CSV compatible with `motlhala log --load` and `motlhala excel`."""
+    cols = resolve_csv_columns(CSV_COLUMNS, columns)
     abs_out = os.path.abspath(out_path)
     parent = os.path.dirname(abs_out)
     if parent:
         os.makedirs(parent, exist_ok=True)
     with open(abs_out, "w", encoding="utf-8", newline="") as fh:
         writer = csv.writer(fh)
-        writer.writerow(CSV_COLUMNS)
+        writer.writerow(cols)
         for f in report.findings:
-            writer.writerow(
-                [
-                    f.finding_id,
-                    f.event.ts,
-                    f.event.host,
-                    f.event.source,
-                    f.category,
-                    f.rule_id,
-                    f.rule_name,
-                    f.severity,
-                    mitre_attack.format_attack_tactics(f.tags, category=f.category),
-                    mitre_attack.format_attack_labeled(f.tags, category=f.category),
-                    mitre_attack.format_attack_urls(f.tags),
-                    _join_list(f.chain_ids),
-                    _join_list(f.chain_roles),
-                    _join_list(f.entities.get("hosts", [])),
-                    _join_list(f.entities.get("creds", [])),
-                    _join_list(f.entities.get("artifacts", [])),
-                    f.matched_text,
-                    f.event.text,
-                    f.event.file,
-                    f.event.line_no,
-                ]
-            )
+            row_map: Dict[str, object] = {
+                "finding_id": f.finding_id,
+                "ts": f.event.ts,
+                "hostname": f.event.host,
+                "source": f.event.source,
+                "category": f.category,
+                "rule_id": f.rule_id,
+                "rule_name": f.rule_name,
+                "severity": f.severity,
+                "attribution": "analyst_verified" if f.event.verified else "automated",
+                "mitre_tactics": mitre_attack.format_attack_tactics(f.tags, category=f.category) if include_mitre else "",
+                "mitre_techniques": mitre_attack.format_attack_labeled(f.tags, category=f.category) if include_mitre else "",
+                "mitre_urls": mitre_attack.format_attack_urls(f.tags) if include_mitre else "",
+                "chain_ids": _join_list(f.chain_ids),
+                "chain_roles": _join_list(f.chain_roles),
+                "hosts_extracted": _join_list(f.entities.get("hosts", [])),
+                "creds_extracted": _join_list(f.entities.get("creds", [])),
+                "artifacts_extracted": _join_list(f.entities.get("artifacts", [])),
+                "match": f.matched_text,
+                "line": f.event.text,
+                "file": f.event.file,
+                "line_no": f.event.line_no,
+            }
+            writer.writerow([row_map[c] for c in cols])
     return len(report.findings)
 
 
@@ -147,7 +192,13 @@ def dump_example_typst_style() -> str:
 '''
 
 
-def _chain_to_typst_call(chain: EventChain) -> str:
+def _chain_to_typst_call(
+    chain: EventChain,
+    *,
+    include_mitre: bool = True,
+    include_decoded: bool = True,
+    include_notes: bool = True,
+) -> str:
     node_items: List[str] = []
     for n in chain.nodes:
         ent_parts: List[str] = []
@@ -156,11 +207,13 @@ def _chain_to_typst_call(chain: EventChain) -> str:
             if vals:
                 ent_parts.append(f"{k}: {', '.join(vals[:5])}")
         ent_str = " | ".join(ent_parts)
-        att_refs = mitre_attack.resolve_attack_refs(n.tags, category=n.category)
+        att_refs = mitre_attack.resolve_attack_refs(n.tags, category=n.category) if include_mitre else []
         mitre_items = ", ".join(
             f"(id: {_typst_str(r['id'])}, url: {_typst_str(r['url'])})" for r in att_refs
         )
         mitre_tuple = f"({mitre_items},)" if len(att_refs) == 1 else f"({mitre_items})"
+        dec_val = n.event.decoded_text if include_decoded else ""
+        note_val = n.event.notes if include_notes else ""
         node_items.append(
             "    (\n"
             f"      step: {n.step_index},\n"
@@ -172,7 +225,10 @@ def _chain_to_typst_call(chain: EventChain) -> str:
             f"      severity: {_typst_str(n.severity)},\n"
             f"      summary: {_typst_str(n.summary, 140)},\n"
             f"      detail: {_typst_str(n.event.text, 220)},\n"
+            f"      decoded: {_typst_str(dec_val, 300)},\n"
+            f"      notes: {_typst_str(note_val, 220)},\n"
             f"      entities: {_typst_str(ent_str, 180)},\n"
+            f"      verified: {'true' if n.event.verified else 'false'},\n"
             f"      mitre: {mitre_tuple},\n"
             "    ),"
         )
@@ -198,6 +254,11 @@ def render_typst_diagram(
     *,
     style_path: Optional[str] = None,
     title: Optional[str] = None,
+    include_cards: bool = True,
+    include_table: bool = True,
+    include_mitre: bool = True,
+    include_notes: bool = True,
+    include_decoded: bool = True,
 ) -> str:
     """Render a pure native Typst event-chain diagram with overridable `trace-theme` styling."""
     doc_title = title or report.title
@@ -306,15 +367,31 @@ def render_typst_diagram(
             "      wrap-long(node.ts + \"  |  host: \" + node.host + \"  |  rule: \" + node.rule + \" (\" + node.category + \")\"),",
             "    ),",
             "  )",
-            "  if node.mitre.len() > 0 {",
-            "    body.push(block(inset: 0pt, for m in node.mitre {",
-            "      link(m.url, pill(m.id, rgb(\"#7c3aed\")))",
-            "      h(4pt)",
+            "  if node.mitre.len() > 0 or node.verified {",
+            "    body.push(block(inset: 0pt, {",
+            "      if node.verified { pill(\"VERIFIED\", rgb(\"#059669\")); h(4pt) }",
+            "      for m in node.mitre { link(m.url, pill(m.id, rgb(\"#7c3aed\"))); h(4pt) }",
             "    }))",
             "  }",
             "  body.push(block(breakable: true, width: 100%, fill: rgb(\"#eef2f6\"), radius: 3pt, inset: (x: 6pt, y: 4pt),",
             "    wrap-code(node.detail),",
             "  ))",
+            "  if node.decoded != \"\" {",
+            "    body.push(block(breakable: true, width: 100%, fill: rgb(\"#ecfdf5\"), stroke: 0.5pt + rgb(\"#10b981\"), radius: 3pt, inset: (x: 6pt, y: 4pt),",
+            "      stack(dir: ttb, spacing: 2pt,",
+            "        text(size: 6.5pt, weight: \"bold\", fill: rgb(\"#047857\"), \"[B64 DECODED]\"),",
+            "        wrap-code(node.decoded),",
+            "      )",
+            "    ))",
+            "  }",
+            "  if node.notes != \"\" {",
+            "    body.push(block(breakable: true, width: 100%, fill: rgb(\"#f5f3ff\"), stroke: 0.5pt + rgb(\"#7c3aed\"), radius: 3pt, inset: (x: 6pt, y: 4pt),",
+            "      stack(dir: ttb, spacing: 2pt,",
+            "        text(size: 6.5pt, weight: \"bold\", fill: rgb(\"#6d28d9\"), \"[NOTE]\"),",
+            "        text(size: 7.2pt, fill: rgb(\"#4c1d95\"), wrap-long(node.notes)),",
+            "      )",
+            "    ))",
+            "  }",
             "  if node.entities != \"\" {",
             "    body.push(text(size: 7.3pt, fill: accent.darken(20%), wrap-long(node.entities)))",
             "  }",
@@ -368,20 +445,30 @@ def render_typst_diagram(
         ]
     )
 
-    if report.chains:
-        lines.append("== Event Chains & Provenance")
-        lines.append("")
-        for ch in report.chains:
-            lines.append(_chain_to_typst_call(ch))
-    else:
-        lines.append("== Event Chains & Provenance")
-        lines.append("No multi-step event chains or provenance traces were matched.")
-        lines.append("")
+    if include_cards:
+        if report.chains:
+            lines.append("== Event Chains & Provenance")
+            lines.append("")
+            for ch in report.chains:
+                lines.append(
+                    _chain_to_typst_call(
+                        ch,
+                        include_mitre=include_mitre,
+                        include_decoded=include_decoded,
+                        include_notes=include_notes,
+                    )
+                )
+        else:
+            lines.append("== Event Chains & Provenance")
+            lines.append("No multi-step event chains or provenance traces were matched.")
+            lines.append("")
 
-    mitre_rows = mitre_attack.summarize_attack_coverage(
-        [(f.tags, f.category) for f in report.findings]
+    mitre_rows = (
+        mitre_attack.summarize_attack_coverage([(f.tags, f.category) for f in report.findings])
+        if include_mitre
+        else []
     )
-    if mitre_rows:
+    if include_mitre and mitre_rows:
         lines.extend(
             [
                 "== MITRE ATT&CK Mapping",
@@ -403,7 +490,7 @@ def render_typst_diagram(
             )
         lines.extend([")", ""])
 
-    if report.additional_hosts:
+    if include_table and report.additional_hosts:
         lines.extend(
             [
                 "== Additional Observed Hosts",
@@ -423,7 +510,7 @@ def render_typst_diagram(
             )
         lines.extend([")", ""])
 
-    if report.compromised_creds:
+    if include_table and report.compromised_creds:
         lines.extend(
             [
                 "== Credential Indicators",
@@ -442,6 +529,10 @@ def render_typst_diagram(
             )
         lines.extend([")", ""])
 
+    if not include_cards and not include_table and not (include_mitre and mitre_rows):
+        lines.append("_Summary only — timeline cards and evidence tables were excluded._")
+        lines.append("")
+
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -451,6 +542,11 @@ def write_typst_diagram(
     *,
     style_path: Optional[str] = None,
     title: Optional[str] = None,
+    include_cards: bool = True,
+    include_table: bool = True,
+    include_mitre: bool = True,
+    include_notes: bool = True,
+    include_decoded: bool = True,
 ) -> str:
     """Write the Typst diagram source file to disk."""
     abs_out = os.path.abspath(out_path)
@@ -460,26 +556,46 @@ def write_typst_diagram(
     eff_style = style_path
     if style_path:
         eff_style = os.path.relpath(os.path.abspath(style_path), start=parent or os.getcwd())
-    content = render_typst_diagram(report, style_path=eff_style, title=title)
+    content = render_typst_diagram(
+        report,
+        style_path=eff_style,
+        title=title,
+        include_cards=include_cards,
+        include_table=include_table,
+        include_mitre=include_mitre,
+        include_notes=include_notes,
+        include_decoded=include_decoded,
+    )
     with open(abs_out, "w", encoding="utf-8") as fh:
         fh.write(content)
     return abs_out
 
 
-def compile_typst_file(typ_path: str, out_format: str = "pdf") -> Tuple[bool, str]:
+def compile_typst_file(
+    typ_path: str,
+    out_format: str = "pdf",
+    *,
+    out_path: Optional[str] = None,
+) -> Tuple[bool, str]:
     """Compile a generated .typ file to PDF/SVG/PNG when `typst` is installed."""
     abs_typ = os.path.abspath(typ_path)
     ext = (out_format or "pdf").lstrip(".").lower()
-    stem, _ = os.path.splitext(abs_typ)
-    out_file = f"{stem}.{ext}"
+    if out_path:
+        out_file = os.path.abspath(out_path)
+        parent = os.path.dirname(out_file)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+    else:
+        stem, _ = os.path.splitext(abs_typ)
+        out_file = f"{stem}.{ext}"
     typst_bin = shutil.which("typst")
     if not typst_bin:
         return (
             False,
-            f"typst binary not found in PATH; install Typst and run: typst compile {abs_typ} {out_file}",
+            f"typst binary not found in PATH; install Typst and run: typst compile --format {ext} {abs_typ} {out_file}",
         )
     proc = subprocess.run(
-        [typst_bin, "compile", abs_typ, out_file],
+        [typst_bin, "compile", "--format", ext, abs_typ, out_file],
         capture_output=True,
         text=True,
     )
@@ -489,7 +605,16 @@ def compile_typst_file(typ_path: str, out_format: str = "pdf") -> Tuple[bool, st
     return True, out_file
 
 
-def render_markdown_report(report: TraceReport, *, title: Optional[str] = None) -> str:
+def render_markdown_report(
+    report: TraceReport,
+    *,
+    title: Optional[str] = None,
+    include_cards: bool = True,
+    include_table: bool = True,
+    include_mitre: bool = True,
+    include_notes: bool = True,
+    include_decoded: bool = True,
+) -> str:
     """Render a Markdown report with summary tables, hosts, creds, Mermaid chains, and findings."""
     doc_title = title or report.title
     sev_counts = Counter(f.severity for f in report.findings)
@@ -525,10 +650,12 @@ def render_markdown_report(report: TraceReport, *, title: Optional[str] = None) 
                 lines.append(f"| `{cat}` | {cnt:,} |")
             lines.append("")
 
-    mitre_rows = mitre_attack.summarize_attack_coverage(
-        [(f.tags, f.category) for f in report.findings]
+    mitre_rows = (
+        mitre_attack.summarize_attack_coverage([(f.tags, f.category) for f in report.findings])
+        if include_mitre
+        else []
     )
-    if mitre_rows:
+    if include_mitre and mitre_rows:
         lines.extend(
             [
                 "## MITRE ATT&CK Mapping",
@@ -546,7 +673,7 @@ def render_markdown_report(report: TraceReport, *, title: Optional[str] = None) 
             )
         lines.append("")
 
-    if report.additional_hosts:
+    if include_table and report.additional_hosts:
         lines.extend(
             [
                 "## Additional Observed Hosts",
@@ -565,7 +692,7 @@ def render_markdown_report(report: TraceReport, *, title: Optional[str] = None) 
             )
         lines.append("")
 
-    if report.compromised_creds:
+    if include_table and report.compromised_creds:
         lines.extend(
             [
                 "## Compromised Credential Indicators",
@@ -582,62 +709,114 @@ def render_markdown_report(report: TraceReport, *, title: Optional[str] = None) 
             )
         lines.append("")
 
-    lines.extend(["## Event Chains & Provenance", ""])
-    if not report.chains:
-        lines.extend(["_No event chains or provenance traces matched._", ""])
-    for ch in report.chains:
-        tgt_part = f" | Target: `{ch.target}`" if ch.target else ""
-        lines.extend(
-            [
-                f"### [{ch.chain_id}] {ch.title}",
-                "",
-                f"- **Kind**: `{ch.kind}` | **Severity**: `{ch.severity}` | **Host**: `{ch.host or 'multi-host'}`{tgt_part}",
-            ]
-        )
-        if ch.description:
-            lines.append(f"- **Summary**: {ch.description}")
-        lines.extend(
-            [
-                "",
-                "| Step | Stage | Timestamp | Host | Rule | MITRE ATT&CK | Detail |",
-                "| ---: | --- | --- | --- | --- | --- | --- |",
-            ]
-        )
-        for n in ch.nodes:
-            att_md = mitre_attack.format_attack_markdown(n.tags) or "-"
-            lines.append(
-                f"| {n.step_index} | `{_md_cell(n.stage)}` | {_md_cell(n.event.ts or 'undated')} | "
-                f"{_md_cell(n.event.host or '-')} | `{_md_cell(n.rule_id)}` | {att_md} | {_md_cell(n.event.text, 120)} |"
+    if include_cards or include_table:
+        lines.extend(["## Event Chains & Provenance", ""])
+        if not report.chains:
+            lines.extend(["_No event chains or provenance traces matched._", ""])
+        for ch in report.chains:
+            tgt_part = f" | Target: `{ch.target}`" if ch.target else ""
+            lines.extend(
+                [
+                    f"### [{ch.chain_id}] {ch.title}",
+                    "",
+                    f"- **Kind**: `{ch.kind}` | **Severity**: `{ch.severity}` | **Host**: `{ch.host or 'multi-host'}`{tgt_part}",
+                ]
             )
-        lines.extend(["", "```mermaid", "flowchart TD"])
-        prev_id = ""
-        for idx, n in enumerate(ch.nodes, 1):
-            nid = f"N{idx}"
-            lbl = _mermaid_label(f"{idx}. [{n.stage}] {n.event.ts or 'undated'} | {n.event.text}", 92)
-            lines.append(f'    {nid}["{lbl}"]')
-            if prev_id:
-                lines.append(f"    {prev_id} --> {nid}")
-            prev_id = nid
-        lines.extend(["```", ""])
+            if ch.description:
+                lines.append(f"- **Summary**: {ch.description}")
+            if include_table:
+                hdr_c = ["Step", "Stage", "Timestamp", "Host", "Rule"]
+                sep_c = ["---:", "---", "---", "---", "---"]
+                if include_mitre:
+                    hdr_c.append("MITRE ATT&CK")
+                    sep_c.append("---")
+                hdr_c.append("Detail")
+                sep_c.append("---")
+                if include_notes and any(n.event.notes for n in ch.nodes):
+                    hdr_c.append("Notes")
+                    sep_c.append("---")
+                lines.extend(
+                    [
+                        "",
+                        "| " + " | ".join(hdr_c) + " |",
+                        "| " + " | ".join(sep_c) + " |",
+                    ]
+                )
+                has_ch_notes = include_notes and any(n.event.notes for n in ch.nodes)
+                for n in ch.nodes:
+                    ver_md = " `VERIFIED`" if n.event.verified else ""
+                    row_c = [
+                        str(n.step_index),
+                        f"`{_md_cell(n.stage)}`{ver_md}",
+                        _md_cell(n.event.ts or "undated"),
+                        _md_cell(n.event.host or "-"),
+                        f"`{_md_cell(n.rule_id)}`",
+                    ]
+                    if include_mitre:
+                        row_c.append(mitre_attack.format_attack_markdown(n.tags) or "-")
+                    det_txt = _md_cell(n.event.text, 120)
+                    if include_decoded and n.event.decoded_text:
+                        det_txt += f" [B64: `{_md_cell(n.event.decoded_text, 100)}`]"
+                    row_c.append(det_txt)
+                    if has_ch_notes:
+                        row_c.append(_md_cell(n.event.notes or "-", 80))
+                    lines.append("| " + " | ".join(row_c) + " |")
+            if include_cards:
+                lines.extend(["", "```mermaid", "flowchart TD"])
+                prev_id = ""
+                for idx, n in enumerate(ch.nodes, 1):
+                    nid = f"N{idx}"
+                    lbl = _mermaid_label(f"{idx}. [{n.stage}] {n.event.ts or 'undated'} | {n.event.text}", 92)
+                    lines.append(f'    {nid}["{lbl}"]')
+                    if prev_id:
+                        lines.append(f"    {prev_id} --> {nid}")
+                    prev_id = nid
+                lines.extend(["```", ""])
+            else:
+                lines.append("")
 
-    lines.extend(["## Detailed Findings", ""])
-    if not report.findings:
-        lines.extend(["_No findings matched._", ""])
-    else:
-        lines.extend(
-            [
-                "| ID | Timestamp | Host | Category | Severity | Rule | MITRE ATT&CK | Chains | Event |",
-                "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
-            ]
-        )
-        for f in report.findings:
-            att_md = mitre_attack.format_attack_markdown(f.tags) or "-"
-            lines.append(
-                f"| `{f.finding_id}` | {_md_cell(f.event.ts or 'undated')} | {_md_cell(f.event.host or '-')} | "
-                f"`{f.category}` | `{f.severity}` | `{f.rule_id}` | {att_md} | "
-                f"{_md_cell(_join_list(f.chain_ids) or '-')} | {_md_cell(f.event.text, 120)} |"
+    if include_table:
+        lines.extend(["## Detailed Findings", ""])
+        if not report.findings:
+            lines.extend(["_No findings matched._", ""])
+        else:
+            f_hdr = ["ID", "Timestamp", "Host", "Category", "Severity", "Rule"]
+            f_sep = ["---", "---", "---", "---", "---", "---"]
+            if include_mitre:
+                f_hdr.append("MITRE ATT&CK")
+                f_sep.append("---")
+            f_hdr.extend(["Chains", "Event"])
+            f_sep.extend(["---", "---"])
+            has_f_notes = include_notes and any(f.event.notes for f in report.findings)
+            if has_f_notes:
+                f_hdr.append("Notes")
+                f_sep.append("---")
+            lines.extend(
+                [
+                    "| " + " | ".join(f_hdr) + " |",
+                    "| " + " | ".join(f_sep) + " |",
+                ]
             )
-        lines.append("")
+            for f in report.findings:
+                ver_md = " `VERIFIED`" if f.event.verified else ""
+                row_f = [
+                    f"`{f.finding_id}`{ver_md}",
+                    _md_cell(f.event.ts or "undated"),
+                    _md_cell(f.event.host or "-"),
+                    f"`{f.category}`",
+                    f"`{f.severity}`",
+                    f"`{f.rule_id}`",
+                ]
+                if include_mitre:
+                    row_f.append(mitre_attack.format_attack_markdown(f.tags) or "-")
+                ev_txt = _md_cell(f.event.text, 120)
+                if include_decoded and f.event.decoded_text:
+                    ev_txt += f" [B64: `{_md_cell(f.event.decoded_text, 100)}`]"
+                row_f.extend([_md_cell(_join_list(f.chain_ids) or "-"), ev_txt])
+                if has_f_notes:
+                    row_f.append(_md_cell(f.event.notes or "-", 80))
+                lines.append("| " + " | ".join(row_f) + " |")
+            lines.append("")
 
     if report.errors:
         lines.extend(["## Input Errors", ""])
@@ -648,23 +827,110 @@ def render_markdown_report(report: TraceReport, *, title: Optional[str] = None) 
     return "\n".join(lines).rstrip() + "\n"
 
 
-def write_markdown_report(report: TraceReport, out_path: str, *, title: Optional[str] = None) -> str:
+def write_markdown_report(
+    report: TraceReport,
+    out_path: str,
+    *,
+    title: Optional[str] = None,
+    include_cards: bool = True,
+    include_table: bool = True,
+    include_mitre: bool = True,
+    include_notes: bool = True,
+    include_decoded: bool = True,
+) -> str:
     """Write Markdown report to disk."""
     abs_out = os.path.abspath(out_path)
     parent = os.path.dirname(abs_out)
     if parent:
         os.makedirs(parent, exist_ok=True)
     with open(abs_out, "w", encoding="utf-8") as fh:
-        fh.write(render_markdown_report(report, title=title))
+        fh.write(
+            render_markdown_report(
+                report,
+                title=title,
+                include_cards=include_cards,
+                include_table=include_table,
+                include_mitre=include_mitre,
+                include_notes=include_notes,
+                include_decoded=include_decoded,
+            )
+        )
     return abs_out
 
 
-def write_trace_json(report: TraceReport, out_path: str) -> str:
+def write_trace_json(
+    report: TraceReport,
+    out_path: str,
+    *,
+    include_mitre: bool = True,
+) -> str:
     """Write structured JSON trace report to disk."""
     abs_out = os.path.abspath(out_path)
     parent = os.path.dirname(abs_out)
     if parent:
         os.makedirs(parent, exist_ok=True)
+    chains_out: List[Dict[str, object]] = []
+    for ch in report.chains:
+        nodes_out: List[Dict[str, object]] = []
+        for n in ch.nodes:
+            nd: Dict[str, object] = {
+                "step_index": n.step_index,
+                "stage": n.stage,
+                "event_id": n.event.event_id,
+                "ts": n.event.ts,
+                "host": n.event.host,
+                "category": n.category,
+                "rule_id": n.rule_id,
+                "severity": n.severity,
+                "summary": n.summary,
+                "matched_text": n.matched_text,
+                "line": n.event.text,
+                "file": n.event.file,
+                "line_no": n.event.line_no,
+                "entities": n.entities,
+            }
+            if include_mitre:
+                nd["mitre_attack"] = mitre_attack.resolve_attack_refs(n.tags, category=n.category)
+            nodes_out.append(nd)
+        chains_out.append(
+            {
+                "chain_id": ch.chain_id,
+                "kind": ch.kind,
+                "title": ch.title,
+                "description": ch.description,
+                "severity": ch.severity,
+                "host": ch.host,
+                "target": ch.target,
+                "tags": list(ch.tags),
+                "nodes": nodes_out,
+            }
+        )
+    findings_out: List[Dict[str, object]] = []
+    for f in report.findings:
+        fd: Dict[str, object] = {
+            "finding_id": f.finding_id,
+            "event_id": f.event.event_id,
+            "ts": f.event.ts,
+            "host": f.event.host,
+            "source": f.event.source,
+            "category": f.category,
+            "rule_id": f.rule_id,
+            "rule_name": f.rule_name,
+            "severity": f.severity,
+            "verified": bool(f.event.verified),
+            "verified_at": f.event.verified_at,
+            "matched_text": f.matched_text,
+            "tags": list(f.tags),
+            "entities": f.entities,
+            "chain_ids": f.chain_ids,
+            "chain_roles": f.chain_roles,
+            "line": f.event.text,
+            "file": f.event.file,
+            "line_no": f.event.line_no,
+        }
+        if include_mitre:
+            fd["mitre_attack"] = mitre_attack.resolve_attack_refs(f.tags, category=f.category)
+        findings_out.append(fd)
     payload: Dict[str, object] = {
         "title": report.title,
         "inputs": report.inputs,
@@ -675,9 +941,6 @@ def write_trace_json(report: TraceReport, out_path: str) -> str:
             "additional_hosts": len(report.additional_hosts),
             "compromised_creds": len(report.compromised_creds),
         },
-        "mitre_summary": mitre_attack.summarize_attack_coverage(
-            [(f.tags, f.category) for f in report.findings]
-        ),
         "additional_hosts": {
             h: {
                 "count": meta.get("count", 0),
@@ -688,64 +951,14 @@ def write_trace_json(report: TraceReport, out_path: str) -> str:
             for h, meta in sorted(report.additional_hosts.items())
         },
         "compromised_creds": report.compromised_creds,
-        "chains": [
-            {
-                "chain_id": ch.chain_id,
-                "kind": ch.kind,
-                "title": ch.title,
-                "description": ch.description,
-                "severity": ch.severity,
-                "host": ch.host,
-                "target": ch.target,
-                "tags": list(ch.tags),
-                "nodes": [
-                    {
-                        "step_index": n.step_index,
-                        "stage": n.stage,
-                        "event_id": n.event.event_id,
-                        "ts": n.event.ts,
-                        "host": n.event.host,
-                        "category": n.category,
-                        "rule_id": n.rule_id,
-                        "severity": n.severity,
-                        "summary": n.summary,
-                        "matched_text": n.matched_text,
-                        "mitre_attack": mitre_attack.resolve_attack_refs(n.tags, category=n.category),
-                        "line": n.event.text,
-                        "file": n.event.file,
-                        "line_no": n.event.line_no,
-                        "entities": n.entities,
-                    }
-                    for n in ch.nodes
-                ],
-            }
-            for ch in report.chains
-        ],
-        "findings": [
-            {
-                "finding_id": f.finding_id,
-                "event_id": f.event.event_id,
-                "ts": f.event.ts,
-                "host": f.event.host,
-                "source": f.event.source,
-                "category": f.category,
-                "rule_id": f.rule_id,
-                "rule_name": f.rule_name,
-                "severity": f.severity,
-                "matched_text": f.matched_text,
-                "tags": list(f.tags),
-                "mitre_attack": mitre_attack.resolve_attack_refs(f.tags, category=f.category),
-                "entities": f.entities,
-                "chain_ids": f.chain_ids,
-                "chain_roles": f.chain_roles,
-                "line": f.event.text,
-                "file": f.event.file,
-                "line_no": f.event.line_no,
-            }
-            for f in report.findings
-        ],
+        "chains": chains_out,
+        "findings": findings_out,
         "errors": [{"path": p, "error": e} for p, e in report.errors],
     }
+    if include_mitre:
+        payload["mitre_summary"] = mitre_attack.summarize_attack_coverage(
+            [(f.tags, f.category) for f in report.findings]
+        )
     with open(abs_out, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=2, ensure_ascii=False)
     return abs_out
@@ -762,6 +975,7 @@ EXTRACT_CSV_COLUMNS: Tuple[str, ...] = (
     "host",
     "source",
     "severity",
+    "attribution",
     "rule",
     "mitre_tactics",
     "mitre_techniques",
@@ -780,38 +994,40 @@ def write_extract_csv(
     out_path: str,
     *,
     include_decoded: bool = True,
+    include_mitre: bool = True,
+    include_notes: bool = True,
+    columns: Optional[Sequence[str] | str] = None,
 ) -> int:
     """Write a clean RFC-4180 CSV of trace/pinned events with full untruncated event_text and decoded Base64."""
+    cols = resolve_csv_columns(EXTRACT_CSV_COLUMNS, columns)
     abs_out = os.path.abspath(out_path)
     parent = os.path.dirname(abs_out)
     if parent:
         os.makedirs(parent, exist_ok=True)
     with open(abs_out, "w", encoding="utf-8", newline="") as fh:
         writer = csv.writer(fh)
-        writer.writerow(EXTRACT_CSV_COLUMNS)
+        writer.writerow(cols)
         for idx, s in enumerate(steps, 1):
-            rel = str(s.get("reason") or s.get("stage") or "")
-            dec = str(s.get("decoded_text") or "") if include_decoded else ""
-            writer.writerow(
-                [
-                    s.get("step_index", idx),
-                    rel,
-                    str(s.get("ts") or ""),
-                    str(s.get("host") or ""),
-                    str(s.get("source") or ""),
-                    str(s.get("severity") or "info"),
-                    str(s.get("rule_name") or ""),
-                    str(s.get("mitre_tactics") or ""),
-                    str(s.get("mitre_techniques") or ""),
-                    str(s.get("mitre_urls") or ""),
-                    str(s.get("entities") or ""),
-                    str(s.get("text") or ""),
-                    dec,
-                    str(s.get("file") or ""),
-                    s.get("line_no", ""),
-                    str(s.get("notes") or ""),
-                ]
-            )
+            row_map: Dict[str, object] = {
+                "step": s.get("step_index", idx),
+                "relation": str(s.get("reason") or s.get("stage") or ""),
+                "ts": str(s.get("ts") or ""),
+                "host": str(s.get("host") or ""),
+                "source": str(s.get("source") or ""),
+                "severity": str(s.get("severity") or "info"),
+                "attribution": "analyst_verified" if s.get("verified") else "automated",
+                "rule": str(s.get("rule_name") or ""),
+                "mitre_tactics": str(s.get("mitre_tactics") or "") if include_mitre else "",
+                "mitre_techniques": str(s.get("mitre_techniques") or "") if include_mitre else "",
+                "mitre_urls": str(s.get("mitre_urls") or "") if include_mitre else "",
+                "entities": str(s.get("entities") or ""),
+                "event_text": str(s.get("text") or ""),
+                "decoded_text": str(s.get("decoded_text") or "") if include_decoded else "",
+                "file": str(s.get("file") or ""),
+                "line_no": s.get("line_no", ""),
+                "notes": str(s.get("notes") or "") if include_notes else "",
+            }
+            writer.writerow([row_map[c] for c in cols])
     return len(steps)
 
 
@@ -822,6 +1038,10 @@ def write_extract_typst(
     title: str = "Motlhala Event Trace Extract",
     subtitle: str = "",
     include_decoded: bool = True,
+    include_cards: bool = True,
+    include_table: bool = True,
+    include_mitre: bool = True,
+    include_notes: bool = True,
 ) -> str:
     """Write a pure-native Typst (.typ) report with visual timeline cards and a copyable evidence table."""
     abs_out = os.path.abspath(out_path)
@@ -830,7 +1050,10 @@ def write_extract_typst(
         os.makedirs(parent, exist_ok=True)
 
     has_decoded = include_decoded and any(str(s.get("decoded_text") or "").strip() for s in steps)
-    has_mitre = any(s.get("mitre_attack") or str(s.get("mitre_techniques") or "").strip() for s in steps)
+    has_mitre = include_mitre and any(
+        s.get("mitre_attack") or str(s.get("mitre_techniques") or "").strip() for s in steps
+    )
+    has_notes = include_notes and any(str(s.get("notes") or "").strip() for s in steps)
     hosts = sorted({str(s.get("host") or "") for s in steps if str(s.get("host") or "").strip()})
     dated = [str(s.get("ts") or "") for s in steps if str(s.get("ts") or "").strip()]
     span = f"{dated[0]} .. {dated[-1]}" if dated else "undated"
@@ -880,7 +1103,7 @@ def write_extract_typst(
         '  place(top + left, polygon(fill: rgb("#64748b"), (6.5pt, 8pt), (13.5pt, 8pt), (10pt, 14pt)))',
         "}))",
         "",
-        "#let step-card(step: 1, stage: \"\", reason: \"\", ts: \"\", host: \"\", severity: \"info\", rule: \"\", entities: \"\", detail: \"\", decoded: \"\", mitre: (), is-target: false) = {",
+        "#let step-card(step: 1, stage: \"\", reason: \"\", ts: \"\", host: \"\", severity: \"info\", rule: \"\", entities: \"\", detail: \"\", decoded: \"\", notes: \"\", mitre: (), verified: false, is-target: false) = {",
         '  let accent = if is-target { rgb("#dc2626") } else { stage-color(stage) }',
         '  let bg = if is-target { rgb("#fef2f2") } else { rgb("#f8fafc") }',
         "  let body = (",
@@ -891,10 +1114,10 @@ def write_extract_typst(
         "    ),",
         '    text(size: 7.4pt, fill: rgb("#475569"), wrap-long(ts + "  |  host: " + host + if entities != "" { "  |  entities: " + entities } else { "" })),',
         "  )",
-        "  if mitre.len() > 0 {",
-        "    body.push(block(inset: 0pt, for m in mitre {",
-        '      link(m.url, pill(m.id, rgb("#7c3aed")))',
-        "      h(4pt)",
+        "  if mitre.len() > 0 or verified {",
+        "    body.push(block(inset: 0pt, {",
+        '      if verified { pill("VERIFIED", rgb("#059669")); h(4pt) }',
+        '      for m in mitre { link(m.url, pill(m.id, rgb("#7c3aed"))); h(4pt) }',
         "    }))",
         "  }",
         '  body.push(block(breakable: true, width: 100%, fill: rgb("#eef2f6"), radius: 3pt, inset: (x: 6pt, y: 4pt),',
@@ -905,6 +1128,14 @@ def write_extract_typst(
         "      stack(dir: ttb, spacing: 2pt,",
         '        text(size: 6.5pt, weight: "bold", fill: rgb("#047857"), "[B64 DECODED]"),',
         '        wrap-code(decoded, size: 7pt, fill: rgb("#064e3b")),',
+        "      )",
+        "    ))",
+        "  }",
+        '  if notes != "" {',
+        '    body.push(block(breakable: true, width: 100%, fill: rgb("#f5f3ff"), stroke: 0.5pt + rgb("#7c3aed"), radius: 3pt, inset: (x: 6pt, y: 4pt),',
+        "      stack(dir: ttb, spacing: 2pt,",
+        '        text(size: 6.5pt, weight: "bold", fill: rgb("#6d28d9"), "[NOTE]"),',
+        '        text(size: 7.2pt, fill: rgb("#4c1d95"), wrap-long(notes)),',
         "      )",
         "    ))",
         "  }",
@@ -932,94 +1163,113 @@ def write_extract_typst(
             f'  rect(width: 100%, radius: 4pt, fill: rgb("#f8fafc"), stroke: 0.6pt + rgb("#cbd5e1"), inset: 6pt, stack(dir: ttb, spacing: 2pt, text(size: 7pt, fill: rgb("#64748b"), "Time Span"), strong({_typst_str(span)}))),',
             ")",
             "",
-            "== Chronological Trace",
-            "",
         ]
     )
-    for i, s in enumerate(steps):
-        is_tgt = bool(s.get("is_target"))
-        dec_val = str(s.get("decoded_text") or "") if include_decoded else ""
-        att_refs = s.get("mitre_attack") or []
-        mitre_items = ", ".join(
-            f"(id: {_typst_str(str(r.get('id') or ''))}, url: {_typst_str(str(r.get('url') or ''))})"
-            for r in att_refs
-            if isinstance(r, dict) and r.get("id") and r.get("url")
-        )
-        valid_att_cnt = sum(1 for r in att_refs if isinstance(r, dict) and r.get("id") and r.get("url"))
-        mitre_tuple = f"({mitre_items},)" if valid_att_cnt == 1 else f"({mitre_items})"
-        lines.append(
-            "#step-card("
-            f"step: {s.get('step_index', i + 1)}, "
-            f"stage: {_typst_str(str(s.get('stage') or ''))}, "
-            f"reason: {_typst_str(str(s.get('reason') or s.get('stage') or ''))}, "
-            f"ts: {_typst_str(str(s.get('ts') or 'undated'))}, "
-            f"host: {_typst_str(str(s.get('host') or '-'))}, "
-            f"severity: {_typst_str(str(s.get('severity') or 'info'))}, "
-            f"rule: {_typst_str(str(s.get('rule_name') or ''), 120)}, "
-            f"entities: {_typst_str(str(s.get('entities') or ''), 140)}, "
-            f"detail: {_typst_str(str(s.get('text') or ''))}, "
-            f"decoded: {_typst_str(dec_val)}, "
-            f"mitre: {mitre_tuple}, "
-            f"is-target: {'true' if is_tgt else 'false'}"
-            ")"
-        )
-        if i < len(steps) - 1:
-            lines.append("#flow-arrow()")
-
-    tbl_cols = ["2.2em", "11%", "9%", "11%"]
-    tbl_hdrs = ['strong("#")', 'strong("Timestamp")', 'strong("Host")', 'strong("Relation")']
-    if has_mitre:
-        tbl_cols.append("9%")
-        tbl_hdrs.append('strong("ATT&CK")')
-    tbl_cols.append("1.35fr" if has_decoded else "1fr")
-    tbl_hdrs.append('strong("Event / Command")')
-    if has_decoded:
-        tbl_cols.append("1fr")
-        tbl_hdrs.append('strong("Decoded Base64")')
-    lines.extend(
-        [
-            "",
-            "== Copyable Evidence Table",
-            "",
-            "#table(",
-            f"  columns: ({', '.join(tbl_cols)}),",
-            "  align: top,",
-            "  inset: (x: 4pt, y: 4pt),",
-            '  stroke: 0.5pt + rgb("#cbd5e1"),',
-            '  fill: (_, y) => if y == 0 { rgb("#e2e8f0") } else if calc.odd(y) { rgb("#f8fafc") } else { none },',
-            f"  table.header({', '.join(tbl_hdrs)}),",
-        ]
-    )
-    for i, s in enumerate(steps, 1):
-        cells = [
-            _typst_str(str(s.get("step_index", i))),
-            _typst_str(str(s.get("ts") or "undated")),
-            f"wrap-long({_typst_str(str(s.get('host') or '-'))})",
-            f"wrap-long({_typst_str(str(s.get('reason') or s.get('stage') or ''))})",
-        ]
-        if has_mitre:
-            att_refs = [
-                r for r in (s.get("mitre_attack") or [])
-                if isinstance(r, dict) and r.get("id") and r.get("url")
-            ]
-            if len(att_refs) == 1:
-                r = att_refs[0]
-                cells.append(f"link({_typst_str(str(r['url']))}, {_typst_str(str(r['id']))})")
-            elif len(att_refs) > 1:
-                lnk = "#linebreak()".join(
-                    f"#link({_typst_str(str(r['url']))}, {_typst_str(str(r['id']))})"
+    if include_cards:
+        lines.extend(["== Chronological Trace", ""])
+        for i, s in enumerate(steps):
+            is_tgt = bool(s.get("is_target"))
+            dec_val = str(s.get("decoded_text") or "") if include_decoded else ""
+            note_val = str(s.get("notes") or "") if include_notes else ""
+            if include_mitre:
+                att_refs = s.get("mitre_attack") or []
+                mitre_items = ", ".join(
+                    f"(id: {_typst_str(str(r.get('id') or ''))}, url: {_typst_str(str(r.get('url') or ''))})"
                     for r in att_refs
+                    if isinstance(r, dict) and r.get("id") and r.get("url")
                 )
-                cells.append(f"[{lnk}]")
+                valid_att_cnt = sum(
+                    1 for r in att_refs if isinstance(r, dict) and r.get("id") and r.get("url")
+                )
+                mitre_tuple = f"({mitre_items},)" if valid_att_cnt == 1 else f"({mitre_items})"
             else:
-                cells.append('"-"')
-        cells.append(f"wrap-code({_typst_str(str(s.get('text') or ''))})")
+                mitre_tuple = "()"
+            lines.append(
+                "#step-card("
+                f"step: {s.get('step_index', i + 1)}, "
+                f"stage: {_typst_str(str(s.get('stage') or ''))}, "
+                f"reason: {_typst_str(str(s.get('reason') or s.get('stage') or ''))}, "
+                f"ts: {_typst_str(str(s.get('ts') or 'undated'))}, "
+                f"host: {_typst_str(str(s.get('host') or '-'))}, "
+                f"severity: {_typst_str(str(s.get('severity') or 'info'))}, "
+                f"rule: {_typst_str(str(s.get('rule_name') or ''), 120)}, "
+                f"entities: {_typst_str(str(s.get('entities') or ''), 140)}, "
+                f"detail: {_typst_str(str(s.get('text') or ''))}, "
+                f"decoded: {_typst_str(dec_val)}, "
+                f"notes: {_typst_str(note_val)}, "
+                f"mitre: {mitre_tuple}, "
+                f"verified: {'true' if s.get('verified') else 'false'}, "
+                f"is-target: {'true' if is_tgt else 'false'}"
+                ")"
+            )
+            if i < len(steps) - 1:
+                lines.append("#flow-arrow()")
+
+    if include_table:
+        tbl_cols = ["2.2em", "11%", "9%", "11%"]
+        tbl_hdrs = ['strong("#")', 'strong("Timestamp")', 'strong("Host")', 'strong("Relation")']
+        if has_mitre:
+            tbl_cols.append("9%")
+            tbl_hdrs.append('strong("ATT&CK")')
+        tbl_cols.append("1.35fr" if has_decoded else "1fr")
+        tbl_hdrs.append('strong("Event / Command")')
         if has_decoded:
-            dec_val = str(s.get("decoded_text") or "")
-            cells.append(f'wrap-code({_typst_str(dec_val)}, fill: rgb("#065f46"))')
-        lines.append(f"  {', '.join(cells)},")
-    lines.append(")")
-    lines.append("")
+            tbl_cols.append("1fr")
+            tbl_hdrs.append('strong("Decoded Base64")')
+        if has_notes:
+            tbl_cols.append("12%")
+            tbl_hdrs.append('strong("Notes")')
+        lines.extend(
+            [
+                "",
+                "== Copyable Evidence Table",
+                "",
+                "#table(",
+                f"  columns: ({', '.join(tbl_cols)}),",
+                "  align: top,",
+                "  inset: (x: 4pt, y: 4pt),",
+                '  stroke: 0.5pt + rgb("#cbd5e1"),',
+                '  fill: (_, y) => if y == 0 { rgb("#e2e8f0") } else if calc.odd(y) { rgb("#f8fafc") } else { none },',
+                f"  table.header({', '.join(tbl_hdrs)}),",
+            ]
+        )
+        for i, s in enumerate(steps, 1):
+            cells = [
+                _typst_str(str(s.get("step_index", i))),
+                _typst_str(str(s.get("ts") or "undated")),
+                f"wrap-long({_typst_str(str(s.get('host') or '-'))})",
+                f"wrap-long({_typst_str(str(s.get('reason') or s.get('stage') or ''))})",
+            ]
+            if has_mitre:
+                att_refs = [
+                    r for r in (s.get("mitre_attack") or [])
+                    if isinstance(r, dict) and r.get("id") and r.get("url")
+                ]
+                if len(att_refs) == 1:
+                    r = att_refs[0]
+                    cells.append(f"link({_typst_str(str(r['url']))}, {_typst_str(str(r['id']))})")
+                elif len(att_refs) > 1:
+                    lnk = "#linebreak()".join(
+                        f"#link({_typst_str(str(r['url']))}, {_typst_str(str(r['id']))})"
+                        for r in att_refs
+                    )
+                    cells.append(f"[{lnk}]")
+                else:
+                    cells.append('"-"')
+            cells.append(f"wrap-code({_typst_str(str(s.get('text') or ''))})")
+            if has_decoded:
+                dec_val = str(s.get("decoded_text") or "")
+                cells.append(f'wrap-code({_typst_str(dec_val)}, fill: rgb("#065f46"))')
+            if has_notes:
+                note_val = str(s.get("notes") or "")
+                cells.append(f'wrap-long({_typst_str(note_val)})')
+            lines.append(f"  {', '.join(cells)},")
+        lines.append(")")
+        lines.append("")
+
+    if not include_cards and not include_table:
+        lines.append("_Summary only — timeline cards and evidence table were excluded._")
+        lines.append("")
 
     with open(abs_out, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines))
@@ -1033,52 +1283,102 @@ def write_extract_markdown(
     title: str = "Motlhala Event Trace Extract",
     subtitle: str = "",
     include_decoded: bool = True,
+    include_cards: bool = True,
+    include_table: bool = True,
+    include_mitre: bool = True,
+    include_notes: bool = True,
 ) -> str:
-    """Write a copy-friendly Markdown table report of trace/pinned events."""
+    """Write a copy-friendly Markdown report of trace/pinned events."""
     abs_out = os.path.abspath(out_path)
     parent = os.path.dirname(abs_out)
     if parent:
         os.makedirs(parent, exist_ok=True)
     has_decoded = include_decoded and any(str(s.get("decoded_text") or "").strip() for s in steps)
-    has_mitre = any(s.get("mitre_attack") or str(s.get("mitre_techniques") or "").strip() for s in steps)
+    has_mitre = include_mitre and any(
+        s.get("mitre_attack") or str(s.get("mitre_techniques") or "").strip() for s in steps
+    )
+    has_notes = include_notes and any(str(s.get("notes") or "").strip() for s in steps)
     lines: List[str] = [f"# {title}", ""]
     if subtitle:
         lines.extend([subtitle, ""])
-    hdr_cols = ["#", "Timestamp", "Host", "Relation", "Severity"]
-    sep_cols = ["---:", "---", "---", "---", "---"]
-    if has_mitre:
-        hdr_cols.append("ATT&CK")
-        sep_cols.append("---")
-    hdr_cols.append("Event / Command")
-    sep_cols.append("---")
-    if has_decoded:
-        hdr_cols.append("Decoded Base64")
-        sep_cols.append("---")
-    lines.append("| " + " | ".join(hdr_cols) + " |")
-    lines.append("| " + " | ".join(sep_cols) + " |")
-    for i, s in enumerate(steps, 1):
-        row = [
-            str(s.get("step_index", i)),
-            _md_cell(str(s.get("ts") or "undated"), 40),
-            _md_cell(str(s.get("host") or "-"), 40),
-            _md_cell(str(s.get("reason") or s.get("stage") or ""), 48),
-            _md_cell(str(s.get("severity") or "info"), 16),
-        ]
+    if include_cards and not include_table:
+        lines.extend(["## Chronological Trace", ""])
+        for i, s in enumerate(steps, 1):
+            step_no = s.get("step_index", i)
+            reason = str(s.get("reason") or s.get("stage") or "Event")
+            if s.get("is_target"):
+                reason = "TARGET EVENT"
+            ver_md = " `VERIFIED`" if s.get("verified") else ""
+            lines.extend([f"### #{step_no} — {reason}{ver_md}", ""])
+            meta = (
+                f"- **Time**: `{s.get('ts') or 'undated'}` | "
+                f"**Host**: `{s.get('host') or '-'}` | "
+                f"**Severity**: `{s.get('severity') or 'info'}`"
+            )
+            if s.get("rule_name"):
+                meta += f" | **Rule**: {s.get('rule_name')}"
+            lines.append(meta)
+            if include_mitre:
+                att_refs = [
+                    r for r in (s.get("mitre_attack") or [])
+                    if isinstance(r, dict) and r.get("id") and r.get("url")
+                ]
+                if att_refs:
+                    links = " ".join(f"[`{r['id']}`]({r['url']})" for r in att_refs)
+                    lines.append(f"- **MITRE ATT&CK**: {links}")
+                elif str(s.get("mitre_techniques") or "").strip():
+                    lines.append(f"- **MITRE ATT&CK**: `{s.get('mitre_techniques')}`")
+            lines.extend(["", "```text", str(s.get("text") or ""), "```", ""])
+            if include_decoded and str(s.get("decoded_text") or "").strip():
+                lines.extend(["**Decoded Base64:**", "", "```text", str(s.get("decoded_text") or ""), "```", ""])
+            if include_notes and str(s.get("notes") or "").strip():
+                lines.extend([f"> **Note:** {str(s.get('notes') or '')}", ""])
+    elif include_table:
+        hdr_cols = ["#", "Timestamp", "Host", "Relation", "Severity"]
+        sep_cols = ["---:", "---", "---", "---", "---"]
         if has_mitre:
-            att_refs = [
-                r for r in (s.get("mitre_attack") or [])
-                if isinstance(r, dict) and r.get("id") and r.get("url")
-            ]
-            if att_refs:
-                row.append(" ".join(f"[`{r['id']}`]({r['url']})" for r in att_refs))
-            else:
-                row.append(_md_cell(str(s.get("mitre_techniques") or "-"), 48))
-        row.append(f"`{_md_cell(str(s.get('text') or ''), 400)}`")
+            hdr_cols.append("ATT&CK")
+            sep_cols.append("---")
+        hdr_cols.append("Event / Command")
+        sep_cols.append("---")
         if has_decoded:
-            dec_val = str(s.get("decoded_text") or "")
-            row.append(f"`{_md_cell(dec_val, 400)}`" if dec_val else "-")
-        lines.append("| " + " | ".join(row) + " |")
-    lines.append("")
+            hdr_cols.append("Decoded Base64")
+            sep_cols.append("---")
+        if has_notes:
+            hdr_cols.append("Notes")
+            sep_cols.append("---")
+        lines.append("| " + " | ".join(hdr_cols) + " |")
+        lines.append("| " + " | ".join(sep_cols) + " |")
+        for i, s in enumerate(steps, 1):
+            rel_md = _md_cell(str(s.get("reason") or s.get("stage") or ""), 48)
+            if s.get("verified"):
+                rel_md += " **[VERIFIED]**"
+            row = [
+                str(s.get("step_index", i)),
+                _md_cell(str(s.get("ts") or "undated"), 40),
+                _md_cell(str(s.get("host") or "-"), 40),
+                rel_md,
+                _md_cell(str(s.get("severity") or "info"), 16),
+            ]
+            if has_mitre:
+                att_refs = [
+                    r for r in (s.get("mitre_attack") or [])
+                    if isinstance(r, dict) and r.get("id") and r.get("url")
+                ]
+                if att_refs:
+                    row.append(" ".join(f"[`{r['id']}`]({r['url']})" for r in att_refs))
+                else:
+                    row.append(_md_cell(str(s.get("mitre_techniques") or "-"), 48))
+            row.append(f"`{_md_cell(str(s.get('text') or ''), 400)}`")
+            if has_decoded:
+                dec_val = str(s.get("decoded_text") or "")
+                row.append(f"`{_md_cell(dec_val, 400)}`" if dec_val else "-")
+            if has_notes:
+                row.append(_md_cell(str(s.get("notes") or "-"), 120))
+            lines.append("| " + " | ".join(row) + " |")
+        lines.append("")
+    else:
+        lines.extend([f"_Summary only ({len(steps)} step(s)) — timeline cards and evidence table were excluded._", ""])
     with open(abs_out, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines))
     return abs_out
@@ -1091,18 +1391,27 @@ def write_extract_json(
     title: str = "Motlhala Event Trace Extract",
     subtitle: str = "",
     include_decoded: bool = True,
+    include_mitre: bool = True,
+    include_notes: bool = True,
 ) -> str:
     """Write a structured JSON extract of trace/pinned events."""
     abs_out = os.path.abspath(out_path)
     parent = os.path.dirname(abs_out)
     if parent:
         os.makedirs(parent, exist_ok=True)
+    omit_keys: set[str] = set()
+    if not include_decoded:
+        omit_keys.add("decoded_text")
+    if not include_mitre:
+        omit_keys.update({"mitre_tactics", "mitre_techniques", "mitre_urls", "mitre_attack"})
+    if not include_notes:
+        omit_keys.add("notes")
     out_steps: List[Dict[str, object]] = []
     for s in steps:
-        if include_decoded:
-            out_steps.append(dict(s))
+        if omit_keys:
+            out_steps.append({k: v for k, v in s.items() if k not in omit_keys})
         else:
-            out_steps.append({k: v for k, v in s.items() if k != "decoded_text"})
+            out_steps.append(dict(s))
     payload = {"title": title, "subtitle": subtitle, "count": len(out_steps), "steps": out_steps}
     with open(abs_out, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=2, ensure_ascii=False)
@@ -1121,6 +1430,7 @@ IOC_CSV_COLUMNS: Tuple[str, ...] = (
     "source_host",
     "source",
     "severity",
+    "attribution",
     "rule_id",
     "rule_name",
     "mitre_tactics",
@@ -1144,6 +1454,7 @@ IOC_UNIQUE_CSV_COLUMNS: Tuple[str, ...] = (
     "last_seen",
     "hit_count",
     "max_severity",
+    "attribution",
     "source_hosts",
     "rules",
     "mitre_tactics",
@@ -1157,70 +1468,78 @@ IOC_UNIQUE_CSV_COLUMNS: Tuple[str, ...] = (
 )
 
 
+CSV_COLUMN_SCHEMAS: Dict[str, Tuple[str, ...]] = {
+    "trace": CSV_COLUMNS,
+    "case": CSV_COLUMNS,
+    "extract": EXTRACT_CSV_COLUMNS,
+    "ioc": IOC_CSV_COLUMNS,
+    "ioc_unique": IOC_UNIQUE_CSV_COLUMNS,
+}
+
+
 def write_iocs_csv(
     rows: Sequence[Dict[str, object]],
     out_path: str,
     *,
     unique: bool = False,
     include_decoded: bool = True,
+    columns: Optional[Sequence[str] | str] = None,
 ) -> int:
     """Write selective IOC rows (chronological occurrences or unique rollup) to RFC-4180 CSV."""
+    base_cols = IOC_UNIQUE_CSV_COLUMNS if unique else IOC_CSV_COLUMNS
+    cols = resolve_csv_columns(base_cols, columns)
     abs_out = os.path.abspath(out_path)
     parent = os.path.dirname(abs_out)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    cols = IOC_UNIQUE_CSV_COLUMNS if unique else IOC_CSV_COLUMNS
     with open(abs_out, "w", encoding="utf-8", newline="") as fh:
         writer = csv.writer(fh)
         writer.writerow(cols)
         for r in rows:
             if unique:
-                dec = str(r.get("sample_decoded") or "") if include_decoded else ""
-                writer.writerow(
-                    [
-                        str(r.get("ioc_type") or ""),
-                        str(r.get("ioc_value") or ""),
-                        str(r.get("ip_scope") or ""),
-                        str(r.get("first_seen") or ""),
-                        str(r.get("last_seen") or ""),
-                        r.get("hit_count", 0),
-                        str(r.get("max_severity") or "info"),
-                        str(r.get("source_hosts") or ""),
-                        str(r.get("rules") or ""),
-                        str(r.get("mitre_tactics") or ""),
-                        str(r.get("mitre_techniques") or ""),
-                        str(r.get("mitre_urls") or ""),
-                        str(r.get("chain_ids") or ""),
-                        str(r.get("sample_event") or ""),
-                        dec,
-                        str(r.get("sample_file") or ""),
-                        r.get("sample_line_no", ""),
-                    ]
-                )
+                row_map: Dict[str, object] = {
+                    "ioc_type": str(r.get("ioc_type") or ""),
+                    "ioc_value": str(r.get("ioc_value") or ""),
+                    "ip_scope": str(r.get("ip_scope") or ""),
+                    "first_seen": str(r.get("first_seen") or ""),
+                    "last_seen": str(r.get("last_seen") or ""),
+                    "hit_count": r.get("hit_count", 0),
+                    "max_severity": str(r.get("max_severity") or "info"),
+                    "attribution": str(r.get("attribution") or "automated"),
+                    "source_hosts": str(r.get("source_hosts") or ""),
+                    "rules": str(r.get("rules") or ""),
+                    "mitre_tactics": str(r.get("mitre_tactics") or ""),
+                    "mitre_techniques": str(r.get("mitre_techniques") or ""),
+                    "mitre_urls": str(r.get("mitre_urls") or ""),
+                    "chain_ids": str(r.get("chain_ids") or ""),
+                    "sample_event": str(r.get("sample_event") or ""),
+                    "sample_decoded": str(r.get("sample_decoded") or "") if include_decoded else "",
+                    "sample_file": str(r.get("sample_file") or ""),
+                    "sample_line_no": r.get("sample_line_no", ""),
+                }
             else:
-                dec = str(r.get("decoded_text") or "") if include_decoded else ""
-                writer.writerow(
-                    [
-                        str(r.get("ts") or ""),
-                        str(r.get("ioc_type") or ""),
-                        str(r.get("ioc_value") or ""),
-                        str(r.get("ip_scope") or ""),
-                        str(r.get("source_host") or ""),
-                        str(r.get("source") or ""),
-                        str(r.get("severity") or "info"),
-                        str(r.get("rule_id") or ""),
-                        str(r.get("rule_name") or ""),
-                        str(r.get("mitre_tactics") or ""),
-                        str(r.get("mitre_techniques") or ""),
-                        str(r.get("mitre_urls") or ""),
-                        str(r.get("chain_ids") or ""),
-                        str(r.get("first_seen") or ""),
-                        str(r.get("last_seen") or ""),
-                        r.get("hit_count", 1),
-                        str(r.get("event_text") or ""),
-                        dec,
-                        str(r.get("file") or ""),
-                        r.get("line_no", ""),
-                    ]
-                )
+                row_map = {
+                    "ts": str(r.get("ts") or ""),
+                    "ioc_type": str(r.get("ioc_type") or ""),
+                    "ioc_value": str(r.get("ioc_value") or ""),
+                    "ip_scope": str(r.get("ip_scope") or ""),
+                    "source_host": str(r.get("source_host") or ""),
+                    "source": str(r.get("source") or ""),
+                    "severity": str(r.get("severity") or "info"),
+                    "attribution": str(r.get("attribution") or "automated"),
+                    "rule_id": str(r.get("rule_id") or ""),
+                    "rule_name": str(r.get("rule_name") or ""),
+                    "mitre_tactics": str(r.get("mitre_tactics") or ""),
+                    "mitre_techniques": str(r.get("mitre_techniques") or ""),
+                    "mitre_urls": str(r.get("mitre_urls") or ""),
+                    "chain_ids": str(r.get("chain_ids") or ""),
+                    "first_seen": str(r.get("first_seen") or ""),
+                    "last_seen": str(r.get("last_seen") or ""),
+                    "hit_count": r.get("hit_count", 1),
+                    "event_text": str(r.get("event_text") or ""),
+                    "decoded_text": str(r.get("decoded_text") or "") if include_decoded else "",
+                    "file": str(r.get("file") or ""),
+                    "line_no": r.get("line_no", ""),
+                }
+            writer.writerow([row_map[c] for c in cols])
     return len(rows)

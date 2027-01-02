@@ -11,6 +11,7 @@ import os
 import re
 import sqlite3
 import sys
+import tempfile
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from . import log_hunt, mitre_attack, trace_rebuild, trace_report, trace_rules
@@ -163,6 +164,63 @@ def _attack_fields_from_rows(rows: Sequence[Tuple[int, str, str]]) -> Dict[str, 
     }
 
 
+def _override_marker_fields(mitre_override: str) -> Optional[Dict[str, object]]:
+    """Build active marker fields when an event has a manual MITRE ATT&CK override."""
+    ids = mitre_attack.extract_attack_ids((mitre_override or "").split(","))
+    if not ids:
+        return None
+    refs = mitre_attack.resolve_attack_refs(ids)
+    primary = refs[0] if refs else {"id": ids[0], "name": ids[0], "tactic": "Other", "url": mitre_attack.technique_url(ids[0])}
+    return {
+        "ids": ids,
+        "rule_name": str(primary["name"]),
+        "category": mitre_attack.tactic_to_category(str(primary["tactic"])),
+        "mitre_techniques": mitre_attack.format_attack_ids(ids),
+        "mitre_tactics": mitre_attack.format_attack_tactics(ids),
+        "mitre_urls": mitre_attack.format_attack_urls(ids),
+        "mitre_attack": refs,
+    }
+
+
+def _build_override_finding(
+    ev: TraceEvent,
+    ov: Dict[str, object],
+    existing_findings: Sequence[Finding],
+    *,
+    severity_override: str = "",
+) -> Finding:
+    """Replace auto-detected findings on an event with a synthetic finding reflecting its manual marker."""
+    merged_entities: Dict[str, List[str]] = {}
+    max_sev = "medium"
+    max_rank = SEVERITY_RANK.get("medium", 2)
+    for f in existing_findings:
+        r = SEVERITY_RANK.get((f.severity or "").lower(), 0)
+        if r > max_rank:
+            max_rank = r
+            max_sev = f.severity.lower()
+        for k, vals in (f.entities or {}).items():
+            if not isinstance(vals, list):
+                continue
+            dst = merged_entities.setdefault(k, [])
+            for v in vals:
+                if v not in dst:
+                    dst.append(v)
+    eff_sev = (severity_override or "").strip().lower() or max_sev
+    return Finding(
+        finding_id=f"M{ev.event_id:04d}",
+        event=ev,
+        rule_id="manual_mitre",
+        rule_name=str(ov["rule_name"]),
+        category=str(ov["category"]),
+        severity=eff_sev,
+        matched_text=str(ov["rule_name"]),
+        tags=tuple(ov["ids"]),  # type: ignore[arg-type]
+        entities=merged_entities,
+        chain_ids=[],
+        chain_roles=[],
+    )
+
+
 def _infer_target_node_type(label: str) -> str:
     s = label.strip()
     try:
@@ -271,7 +329,12 @@ class TraceGraphDB:
                 text TEXT NOT NULL,
                 decoded_text TEXT NOT NULL DEFAULT '',
                 manual INTEGER NOT NULL DEFAULT 0,
-                notes TEXT NOT NULL DEFAULT ''
+                notes TEXT NOT NULL DEFAULT '',
+                triage_status TEXT NOT NULL DEFAULT 'active',
+                severity_override TEXT NOT NULL DEFAULT '',
+                mitre_override TEXT NOT NULL DEFAULT '',
+                verified INTEGER NOT NULL DEFAULT 0,
+                verified_at TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS nodes (
@@ -380,6 +443,24 @@ class TraceGraphDB:
             CREATE INDEX IF NOT EXISTS idx_node_events_ev ON node_events(event_id);
             """
         )
+        # Backwards-compatible migration for existing SQLite case DBs
+        ev_cols = {
+            str(r[1])
+            for r in self.conn.execute("PRAGMA table_info(events)").fetchall()
+        }
+        if "triage_status" not in ev_cols:
+            self.conn.execute("ALTER TABLE events ADD COLUMN triage_status TEXT NOT NULL DEFAULT 'active'")
+        if "severity_override" not in ev_cols:
+            self.conn.execute("ALTER TABLE events ADD COLUMN severity_override TEXT NOT NULL DEFAULT ''")
+        if "mitre_override" not in ev_cols:
+            self.conn.execute("ALTER TABLE events ADD COLUMN mitre_override TEXT NOT NULL DEFAULT ''")
+        if "verified" not in ev_cols:
+            self.conn.execute("ALTER TABLE events ADD COLUMN verified INTEGER NOT NULL DEFAULT 0")
+        if "verified_at" not in ev_cols:
+            self.conn.execute("ALTER TABLE events ADD COLUMN verified_at TEXT NOT NULL DEFAULT ''")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_events_triage ON events(triage_status)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_events_mitre_ov ON events(mitre_override)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_events_verified ON events(verified)")
         try:
             self.conn.execute(
                 """
@@ -1082,10 +1163,146 @@ class TraceGraphDB:
     # BloodHound-Style Queries
     # ------------------------------------------------------------------
 
-    def list_hosts(self) -> List[Dict[str, object]]:
+    VALID_TRIAGE_STATUSES: Tuple[str, ...] = ("active", "noise", "suspicious", "confirmed")
+    VALID_SEVERITY_OVERRIDES: Tuple[str, ...] = ("", "info", "low", "medium", "high", "critical")
+
+    def update_event_attributes(
+        self,
+        event_id: int,
+        *,
+        triage_status: Optional[str] = None,
+        severity_override: Optional[str] = None,
+        mitre_override: Optional[str] = None,
+        verified: Optional[bool] = None,
+        notes: Optional[str] = None,
+        host: Optional[str] = None,
+        source: Optional[str] = None,
+    ) -> Dict[str, object]:
+        """Update analyst-editable attributes on an event (persisted across rescans)."""
+        eid = int(event_id)
+        existing = self.conn.execute("SELECT id FROM events WHERE id = ?", (eid,)).fetchone()
+        if existing is None:
+            raise ValueError(f"Event #{eid} not found")
+
+        updates: List[str] = []
+        params: List[object] = []
+        fts_dirty = False
+        auto_verify: Optional[bool] = None
+
+        if triage_status is not None:
+            st = triage_status.strip().lower() or "active"
+            if st not in self.VALID_TRIAGE_STATUSES:
+                raise ValueError(
+                    f"Invalid triage_status {triage_status!r}; choose from: {', '.join(self.VALID_TRIAGE_STATUSES)}"
+                )
+            updates.append("triage_status = ?")
+            params.append(st)
+            if st == "confirmed":
+                auto_verify = True
+
+        if severity_override is not None:
+            sev = severity_override.strip().lower()
+            if sev not in self.VALID_SEVERITY_OVERRIDES:
+                raise ValueError(
+                    f"Invalid severity_override {severity_override!r}; choose from: (blank), info, low, medium, high, critical"
+                )
+            updates.append("severity_override = ?")
+            params.append(sev)
+            if sev:
+                auto_verify = True
+
+        if mitre_override is not None:
+            raw_m = mitre_override.strip()
+            if not raw_m:
+                updates.append("mitre_override = ?")
+                params.append("")
+                if auto_verify is None:
+                    auto_verify = False
+            else:
+                parsed_ids = mitre_attack.parse_attack_override(raw_m)
+                updates.append("mitre_override = ?")
+                params.append(",".join(parsed_ids))
+                auto_verify = True
+
+        eff_verified = verified if verified is not None else auto_verify
+        if eff_verified is not None:
+            ts_now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ") if eff_verified else ""
+            updates.append("verified = ?")
+            params.append(1 if eff_verified else 0)
+            updates.append("verified_at = ?")
+            params.append(ts_now)
+
+        if notes is not None:
+            updates.append("notes = ?")
+            params.append(str(notes))
+            fts_dirty = True
+
+        if host is not None:
+            updates.append("host = ?")
+            params.append(str(host).strip())
+            fts_dirty = True
+
+        if source is not None:
+            updates.append("source = ?")
+            params.append(str(source).strip())
+            fts_dirty = True
+
+        if updates:
+            params.append(eid)
+            with self.conn:
+                self.conn.execute(f"UPDATE events SET {', '.join(updates)} WHERE id = ?", params)
+                if fts_dirty:
+                    self._rebuild_fts()
+
+        det = self.get_event_detail(eid)
+        if det is None:
+            raise ValueError(f"Event #{eid} not found")
+        return det
+
+    def set_events_triage(self, event_ids: Sequence[int], triage_status: str) -> Dict[str, object]:
+        """Bulk-update triage_status (e.g. mark/unmark noise) for one or more event IDs."""
+        st = (triage_status or "active").strip().lower()
+        if st not in self.VALID_TRIAGE_STATUSES:
+            raise ValueError(
+                f"Invalid triage_status {triage_status!r}; choose from: {', '.join(self.VALID_TRIAGE_STATUSES)}"
+            )
+        clean_ids = sorted({int(x) for x in event_ids if int(x) > 0})
+        updated = 0
+        if clean_ids:
+            with self.conn:
+                for start in range(0, len(clean_ids), 900):
+                    chunk = clean_ids[start : start + 900]
+                    ph = ",".join("?" for _ in chunk)
+                    cur = self.conn.execute(
+                        f"UPDATE events SET triage_status = ? WHERE id IN ({ph})",
+                        [st, *chunk],
+                    )
+                    updated += max(0, int(cur.rowcount or 0))
+        return {"updated": updated, "triage_status": st}
+
+    def set_events_verified(self, event_ids: Sequence[int], verified: bool) -> Dict[str, object]:
+        """Bulk-update analyst verification flag (verified + verified_at UTC timestamp)."""
+        flag = 1 if verified else 0
+        ts_val = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ") if flag else ""
+        clean_ids = sorted({int(x) for x in event_ids if int(x) > 0})
+        updated = 0
+        if clean_ids:
+            with self.conn:
+                for start in range(0, len(clean_ids), 900):
+                    chunk = clean_ids[start : start + 900]
+                    ph = ",".join("?" for _ in chunk)
+                    cur = self.conn.execute(
+                        f"UPDATE events SET verified = ?, verified_at = ? WHERE id IN ({ph})",
+                        [flag, ts_val, *chunk],
+                    )
+                    updated += max(0, int(cur.rowcount or 0))
+        return {"updated": updated, "verified": bool(flag), "verified_at": ts_val}
+
+    def list_hosts(self, *, include_noise: bool = False) -> List[Dict[str, object]]:
         """Return all observed hostnames in the DB with event/finding/severity counts."""
+        noise_sql = "" if include_noise else "AND e.triage_status != 'noise'"
         rows = self.conn.execute(
-            """
+            f"""
             SELECT e.host AS host,
                    COUNT(DISTINCT e.id) AS events,
                    COUNT(f.id) AS findings,
@@ -1095,7 +1312,7 @@ class TraceGraphDB:
                    MAX(CASE WHEN e.ts != '' THEN e.ts ELSE NULL END) AS last_seen
             FROM events e
             LEFT JOIN findings f ON f.event_id = e.id
-            WHERE e.host != ''
+            WHERE e.host != '' {noise_sql}
             GROUP BY e.host
             ORDER BY findings DESC, events DESC, LOWER(e.host) ASC
             """
@@ -1113,10 +1330,12 @@ class TraceGraphDB:
             for r in rows
         ]
 
-    def get_graph_summary(self, *, hosts: Sequence[str] = ()) -> Dict[str, object]:
+    def get_graph_summary(self, *, hosts: Sequence[str] = (), include_noise: bool = False) -> Dict[str, object]:
         host_filter = _normalize_hosts(hosts=hosts)
+        noise_ev_sql = "" if include_noise else "AND triage_status != 'noise'"
+        noise_e_sql = "" if include_noise else "AND e.triage_status != 'noise'"
         total_hosts = int(
-            self.conn.execute("SELECT COUNT(DISTINCT host) FROM events WHERE host != ''").fetchone()[0]
+            self.conn.execute(f"SELECT COUNT(DISTINCT host) FROM events WHERE host != '' {noise_ev_sql}").fetchone()[0]
         )
         counts_by_type = {
             str(r["node_type"]): int(r["cnt"])
@@ -1127,12 +1346,24 @@ class TraceGraphDB:
         sev_counts: Dict[str, int] = {"critical": 0, "high": 0, "medium": 0, "low": 0}
         if host_filter:
             hph = ",".join("?" for _ in host_filter)
+            noise_count = int(
+                self.conn.execute(
+                    f"SELECT COUNT(*) FROM events WHERE triage_status = 'noise' AND LOWER(host) IN ({hph})",
+                    host_filter,
+                ).fetchone()[0]
+            )
+            verified_count = int(
+                self.conn.execute(
+                    f"SELECT COUNT(*) FROM events WHERE verified = 1 AND LOWER(host) IN ({hph}) {noise_ev_sql}",
+                    host_filter,
+                ).fetchone()[0]
+            )
             for r in self.conn.execute(
                 f"""
                 SELECT LOWER(f.severity) AS sev, COUNT(*) AS cnt
                 FROM findings f
                 JOIN events e ON e.id = f.event_id
-                WHERE LOWER(e.host) IN ({hph})
+                WHERE LOWER(e.host) IN ({hph}) {noise_e_sql}
                 GROUP BY LOWER(f.severity)
                 """,
                 host_filter,
@@ -1141,32 +1372,53 @@ class TraceGraphDB:
                 if k in sev_counts:
                     sev_counts[k] = int(r["cnt"])
             ev_count = int(
-                self.conn.execute(f"SELECT COUNT(*) FROM events WHERE LOWER(host) IN ({hph})", host_filter).fetchone()[0]
+                self.conn.execute(
+                    f"SELECT COUNT(*) FROM events WHERE LOWER(host) IN ({hph}) {noise_ev_sql}", host_filter
+                ).fetchone()[0]
             )
             f_count = sum(sev_counts.values())
             hosts_count = int(
-                self.conn.execute(f"SELECT COUNT(DISTINCT host) FROM events WHERE host != '' AND LOWER(host) IN ({hph})", host_filter).fetchone()[0]
+                self.conn.execute(
+                    f"SELECT COUNT(DISTINCT host) FROM events WHERE host != '' AND LOWER(host) IN ({hph}) {noise_ev_sql}",
+                    host_filter,
+                ).fetchone()[0]
             )
             t_row = self.conn.execute(
-                f"SELECT MIN(ts_epoch) AS min_ep, MAX(ts_epoch) AS max_ep FROM events WHERE ts_epoch IS NOT NULL AND LOWER(host) IN ({hph})",
+                f"SELECT MIN(ts_epoch) AS min_ep, MAX(ts_epoch) AS max_ep FROM events WHERE ts_epoch IS NOT NULL AND LOWER(host) IN ({hph}) {noise_ev_sql}",
                 host_filter,
             ).fetchone()
-            ev_where = f"AND LOWER(host) IN ({hph})"
+            ev_where = f"AND LOWER(host) IN ({hph}) {noise_ev_sql}"
             ev_params: List[object] = list(host_filter)
         else:
+            noise_count = int(
+                self.conn.execute("SELECT COUNT(*) FROM events WHERE triage_status = 'noise'").fetchone()[0]
+            )
+            verified_count = int(
+                self.conn.execute(f"SELECT COUNT(*) FROM events WHERE verified = 1 {noise_ev_sql}").fetchone()[0]
+            )
             for r in self.conn.execute(
-                "SELECT LOWER(severity) AS sev, COUNT(*) AS cnt FROM findings GROUP BY LOWER(severity)"
+                f"""
+                SELECT LOWER(f.severity) AS sev, COUNT(*) AS cnt
+                FROM findings f
+                JOIN events e ON e.id = f.event_id
+                WHERE 1=1 {noise_e_sql}
+                GROUP BY LOWER(f.severity)
+                """
             ).fetchall():
                 k = str(r["sev"])
                 if k in sev_counts:
                     sev_counts[k] = int(r["cnt"])
-            ev_count = int(self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
-            f_count = int(self.conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0])
+            ev_count = int(self.conn.execute(f"SELECT COUNT(*) FROM events WHERE 1=1 {noise_ev_sql}").fetchone()[0])
+            f_count = int(
+                self.conn.execute(
+                    f"SELECT COUNT(*) FROM findings f JOIN events e ON e.id = f.event_id WHERE 1=1 {noise_e_sql}"
+                ).fetchone()[0]
+            )
             hosts_count = total_hosts
             t_row = self.conn.execute(
-                "SELECT MIN(ts_epoch) AS min_ep, MAX(ts_epoch) AS max_ep FROM events WHERE ts_epoch IS NOT NULL"
+                f"SELECT MIN(ts_epoch) AS min_ep, MAX(ts_epoch) AS max_ep FROM events WHERE ts_epoch IS NOT NULL {noise_ev_sql}"
             ).fetchone()
-            ev_where = ""
+            ev_where = noise_ev_sql
             ev_params = []
         sparkline: List[int] = [0] * 24
         time_start = ""
@@ -1207,6 +1459,8 @@ class TraceGraphDB:
         return {
             "db_path": self.db_path,
             "events": ev_count,
+            "noise_count": noise_count,
+            "verified_count": verified_count,
             "findings": f_count,
             "nodes": int(self.conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]),
             "edges": int(self.conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0]),
@@ -1230,6 +1484,8 @@ class TraceGraphDB:
         hosts: Sequence[str] = (),
         mitre_filter: str = "",
         findings_only: bool = False,
+        include_noise: bool = False,
+        verified_only: bool = False,
         limit: int = 500,
         offset: int = 0,
     ) -> Dict[str, object]:
@@ -1242,8 +1498,12 @@ class TraceGraphDB:
 
         clauses: List[str] = []
         params: List[object] = []
+        if not include_noise:
+            clauses.append("e.triage_status != 'noise'")
+        if verified_only:
+            clauses.append("e.verified = 1")
         if findings_only:
-            clauses.append("EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id)")
+            clauses.append("(e.mitre_override != '' OR EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id))")
         if host_filter:
             hph = ",".join("?" for _ in host_filter)
             clauses.append(f"LOWER(e.host) IN ({hph})")
@@ -1251,15 +1511,20 @@ class TraceGraphDB:
         if mf_clean:
             if mitre_attack.is_attack_id(mf_clean):
                 clauses.append(
-                    "EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id AND LOWER(f.tags_json) LIKE ?)"
+                    "((e.mitre_override != '' AND LOWER(',' || e.mitre_override || ',') LIKE ?) "
+                    "OR (e.mitre_override = '' AND EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id AND LOWER(f.tags_json) LIKE ?)))"
                 )
-                params.append(f'%"{mf_clean.lower()}"%')
+                params.extend([f"%,{mf_clean.lower()},%", f'%"{mf_clean.lower()}"%'])
             else:
                 tech_ids = mitre_attack.technique_ids_for_tactic(mf_clean)
                 cats = mitre_attack.categories_for_tactic(mf_clean)
+                ov_parts: List[str] = []
+                ov_params: List[object] = []
                 sub_parts: List[str] = []
                 sub_params: List[object] = []
                 for tid in tech_ids:
+                    ov_parts.append("LOWER(',' || e.mitre_override || ',') LIKE ?")
+                    ov_params.append(f"%,{tid.lower()},%")
                     sub_parts.append("LOWER(f.tags_json) LIKE ?")
                     sub_params.append(f'%"{tid.lower()}"%')
                 if cats:
@@ -1267,15 +1532,19 @@ class TraceGraphDB:
                     sub_parts.append(f"LOWER(f.category) IN ({cph})")
                     sub_params.extend(c.lower() for c in cats)
                 if sub_parts:
+                    ov_clause = f"({' OR '.join(ov_parts)})" if ov_parts else "0"
                     clauses.append(
-                        f"EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id AND ({' OR '.join(sub_parts)}))"
+                        f"((e.mitre_override != '' AND {ov_clause}) OR "
+                        f"(e.mitre_override = '' AND EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id AND ({' OR '.join(sub_parts)}))))"
                     )
+                    params.extend(ov_params)
                     params.extend(sub_params)
                 else:
                     clauses.append(
-                        "EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id AND LOWER(f.tags_json) LIKE ?)"
+                        "((e.mitre_override != '' AND LOWER(e.mitre_override) LIKE ?) OR "
+                        "(e.mitre_override = '' AND EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id AND LOWER(f.tags_json) LIKE ?)))"
                     )
-                    params.append(f"%{mf_clean.lower()}%")
+                    params.extend([f"%{mf_clean.lower()}%", f"%{mf_clean.lower()}%"])
         if q_clean:
             like = f"%{q_clean}%"
             clauses.append(
@@ -1338,7 +1607,7 @@ class TraceGraphDB:
                 SELECT id, ts, host, source, file, line_no,
                        SUBSTR(text, 1, 500) AS text,
                        SUBSTR(decoded_text, 1, 500) AS decoded_text,
-                       notes, manual
+                       notes, manual, triage_status, severity_override, mitre_override, verified, verified_at
                 FROM events
                 WHERE id IN ({ph})
                 """,
@@ -1407,7 +1676,27 @@ class TraceGraphDB:
                 continue
             bf = best_finding.get(eid)
             att = _attack_fields_from_rows(ev_tag_rows.get(eid, ()))
+            mitre_ov_raw = str(ev.get("mitre_override") or "")
+            ov = _override_marker_fields(mitre_ov_raw)
             host_val = str(ev.get("host") or "").strip() or host_fallback.get(eid, "")
+            sev_ov = str(ev.get("severity_override") or "").strip().lower()
+            if sev_ov:
+                sev_val = sev_ov
+            elif bf:
+                sev_val = bf["severity"]
+            elif ov is not None:
+                sev_val = "medium"
+            else:
+                sev_val = "info"
+            rule_name_val = str(ov["rule_name"]) if ov is not None else (bf["rule_name"] if bf else "")
+            cat_val = str(ov["category"]) if ov is not None else (bf["category"] if bf else "")
+            if ov is not None:
+                att = {
+                    "mitre_techniques": ov["mitre_techniques"],
+                    "mitre_tactics": ov["mitre_tactics"],
+                    "mitre_urls": ov["mitre_urls"],
+                    "mitre_attack": ov["mitre_attack"],
+                }
             out.append(
                 {
                     "id": eid,
@@ -1420,54 +1709,74 @@ class TraceGraphDB:
                     "decoded_text": str(ev.get("decoded_text") or ""),
                     "notes": str(ev.get("notes") or ""),
                     "manual": int(ev.get("manual") or 0),
-                    "severity": bf["severity"] if bf else "info",
-                    "rule_name": bf["rule_name"] if bf else "",
-                    "category": bf["category"] if bf else "",
+                    "triage_status": str(ev.get("triage_status") or "active"),
+                    "severity_override": sev_ov,
+                    "mitre_override": mitre_ov_raw,
+                    "verified": bool(ev.get("verified")),
+                    "verified_at": str(ev.get("verified_at") or ""),
+                    "severity": sev_val,
+                    "rule_name": rule_name_val,
+                    "category": cat_val,
                     "trace_count": tr_counts.get(eid, 0),
                     **att,
                 }
             )
         return {"events": out, "total": total}
 
-    def get_mitre_breakdown(self, *, hosts: Sequence[str] = ()) -> Dict[str, object]:
-        """Aggregate findings into kill-chain-ordered MITRE ATT&CK tactic & technique stats."""
+    def get_mitre_breakdown(self, *, hosts: Sequence[str] = (), include_noise: bool = False) -> Dict[str, object]:
+        """Aggregate findings (and manual marker overrides) into kill-chain-ordered MITRE ATT&CK stats."""
         host_filter = _normalize_hosts(hosts=hosts)
+        noise_e_sql = "" if include_noise else "AND e.triage_status != 'noise'"
         if host_filter:
             hph = ",".join("?" for _ in host_filter)
+            ov_rows = self.conn.execute(
+                f"""
+                SELECT e.id AS event_id, COALESCE(e.host, '') AS host, e.mitre_override, e.severity_override, e.verified
+                FROM events e
+                WHERE e.mitre_override != '' AND LOWER(e.host) IN ({hph}) {noise_e_sql}
+                """,
+                host_filter,
+            ).fetchall()
             rows = self.conn.execute(
                 f"""
                 SELECT f.event_id, f.category, LOWER(f.severity) AS severity, f.tags_json,
-                       COALESCE(e.host, '') AS host
+                       COALESCE(e.host, '') AS host, COALESCE(e.verified, 0) AS verified
                 FROM findings f
                 JOIN events e ON e.id = f.event_id
-                WHERE LOWER(e.host) IN ({hph})
+                WHERE e.mitre_override = '' AND LOWER(e.host) IN ({hph}) {noise_e_sql}
                 """,
                 host_filter,
             ).fetchall()
         else:
-            rows = self.conn.execute(
+            ov_rows = self.conn.execute(
+                f"""
+                SELECT e.id AS event_id, COALESCE(e.host, '') AS host, e.mitre_override, e.severity_override, e.verified
+                FROM events e
+                WHERE e.mitre_override != '' {noise_e_sql}
                 """
+            ).fetchall()
+            rows = self.conn.execute(
+                f"""
                 SELECT f.event_id, f.category, LOWER(f.severity) AS severity, f.tags_json,
-                       COALESCE(e.host, '') AS host
+                       COALESCE(e.host, '') AS host, COALESCE(e.verified, 0) AS verified
                 FROM findings f
-                LEFT JOIN events e ON e.id = f.event_id
+                JOIN events e ON e.id = f.event_id
+                WHERE e.mitre_override = '' {noise_e_sql}
                 """
             ).fetchall()
 
         tech_acc: Dict[str, Dict[str, object]] = {}
         tactic_acc: Dict[str, Dict[str, object]] = {}
         total_mapped = 0
+        total_verified_eids: Set[int] = set()
 
-        for r in rows:
-            ev_id = int(r["event_id"]) if r["event_id"] is not None else 0
-            cat = str(r["category"] or "")
-            sev = str(r["severity"] or "low")
-            host = str(r["host"] or "").strip()
-            tags = _parse_tags_json(r["tags_json"])
-            refs = mitre_attack.resolve_attack_refs(tags, category=cat)
+        def _acc_refs(ev_id: int, host: str, sev: str, refs: List[Dict[str, str]], is_verified: bool = False) -> None:
+            nonlocal total_mapped
             if not refs:
-                continue
+                return
             total_mapped += 1
+            if is_verified and ev_id:
+                total_verified_eids.add(ev_id)
             seen_tactics: Set[str] = set()
             for ref in refs:
                 tid = ref["id"]
@@ -1481,6 +1790,7 @@ class TraceGraphDB:
                         "url": ref["url"],
                         "findings": 0,
                         "event_ids": set(),
+                        "verified_event_ids": set(),
                         "hosts": set(),
                         "max_severity": sev,
                     }
@@ -1488,6 +1798,8 @@ class TraceGraphDB:
                 ta["findings"] = int(ta["findings"]) + 1
                 if ev_id:
                     ta["event_ids"].add(ev_id)  # type: ignore[union-attr]
+                    if is_verified:
+                        ta["verified_event_ids"].add(ev_id)  # type: ignore[union-attr]
                 if host:
                     ta["hosts"].add(host)  # type: ignore[union-attr]
                 ta["max_severity"] = _higher_severity(str(ta["max_severity"]), sev)
@@ -1498,6 +1810,7 @@ class TraceGraphDB:
                         "tactic": tac,
                         "findings": 0,
                         "event_ids": set(),
+                        "verified_event_ids": set(),
                         "tech_ids": set(),
                         "hosts": set(),
                         "max_severity": sev,
@@ -1509,9 +1822,32 @@ class TraceGraphDB:
                 tc["tech_ids"].add(tid)  # type: ignore[union-attr]
                 if ev_id:
                     tc["event_ids"].add(ev_id)  # type: ignore[union-attr]
+                    if is_verified:
+                        tc["verified_event_ids"].add(ev_id)  # type: ignore[union-attr]
                 if host:
                     tc["hosts"].add(host)  # type: ignore[union-attr]
                 tc["max_severity"] = _higher_severity(str(tc["max_severity"]), sev)
+
+        overridden_eids: Set[int] = set()
+        for ovr in ov_rows:
+            eid_o = int(ovr["event_id"])
+            ov = _override_marker_fields(str(ovr["mitre_override"] or ""))
+            if ov is None:
+                continue
+            overridden_eids.add(eid_o)
+            sev_o = str(ovr["severity_override"] or "").strip().lower() or "medium"
+            _acc_refs(eid_o, str(ovr["host"] or "").strip(), sev_o, list(ov["mitre_attack"]), is_verified=bool(ovr["verified"]))  # type: ignore[arg-type]
+
+        for r in rows:
+            ev_id = int(r["event_id"]) if r["event_id"] is not None else 0
+            if ev_id in overridden_eids:
+                continue
+            cat = str(r["category"] or "")
+            sev = str(r["severity"] or "low")
+            host = str(r["host"] or "").strip()
+            tags = _parse_tags_json(r["tags_json"])
+            refs = mitre_attack.resolve_attack_refs(tags, category=cat)
+            _acc_refs(ev_id, host, sev, refs, is_verified=bool(r["verified"]))
 
         tech_list: List[Dict[str, object]] = [
             {
@@ -1521,6 +1857,7 @@ class TraceGraphDB:
                 "url": str(ta["url"]),
                 "findings": int(ta["findings"]),
                 "events": len(ta["event_ids"]),  # type: ignore[arg-type]
+                "verified_events": len(ta["verified_event_ids"]),  # type: ignore[arg-type]
                 "hosts": sorted(ta["hosts"]),  # type: ignore[arg-type]
                 "max_severity": str(ta["max_severity"]),
             }
@@ -1535,6 +1872,7 @@ class TraceGraphDB:
                 "tactic": str(tc["tactic"]),
                 "findings": int(tc["findings"]),
                 "events": len(tc["event_ids"]),  # type: ignore[arg-type]
+                "verified_events": len(tc["verified_event_ids"]),  # type: ignore[arg-type]
                 "techniques": len(tc["tech_ids"]),  # type: ignore[arg-type]
                 "hosts": len(tc["hosts"]),  # type: ignore[arg-type]
                 "max_severity": str(tc["max_severity"]),
@@ -1547,6 +1885,7 @@ class TraceGraphDB:
 
         return {
             "total_findings": total_mapped,
+            "total_verified": len(total_verified_eids),
             "total_techniques": len(tech_list),
             "total_tactics": len(tactic_list),
             "tactics": tactic_list,
@@ -1559,12 +1898,15 @@ class TraceGraphDB:
         *,
         lookback_seconds: float = 86400.0,
         max_steps: int = 80,
+        include_noise: bool = False,
     ) -> Optional[Dict[str, object]]:
         """Build a chronological trace of events leading up to event_id (Trace > Entity > Host)."""
         tgt_row = self.conn.execute(
-            "SELECT id, ts, ts_epoch, host, source, file, line_no, SUBSTR(text, 1, 600) AS text, SUBSTR(decoded_text, 1, 600) AS decoded_text, notes, manual FROM events WHERE id = ?",
+            "SELECT id, ts, ts_epoch, host, source, file, line_no, SUBSTR(text, 1, 600) AS text, SUBSTR(decoded_text, 1, 600) AS decoded_text, notes, manual, triage_status, severity_override, mitre_override, verified, verified_at FROM events WHERE id = ?",
             (int(event_id),),
         ).fetchone()
+        noise_ev_sql = "" if include_noise else "AND triage_status != 'noise'"
+        noise_ev_alias = "" if include_noise else "AND ev.triage_status != 'noise'"
         if tgt_row is None:
             return None
         tgt = dict(tgt_row)
@@ -1606,7 +1948,7 @@ class TraceGraphDB:
                 SELECT ts.trace_db_id, ts.step_index, ts.stage, ts.event_id, ev.ts_epoch
                 FROM trace_steps ts
                 LEFT JOIN events ev ON ev.id = ts.event_id
-                WHERE ts.trace_db_id IN ({tph}) AND ts.event_id IS NOT NULL
+                WHERE ts.trace_db_id IN ({tph}) AND ts.event_id IS NOT NULL {noise_ev_alias}
                 ORDER BY ts.trace_db_id ASC, ts.step_index ASC
                 """,
                 trace_db_ids,
@@ -1655,11 +1997,11 @@ class TraceGraphDB:
             if tgt_ep is not None:
                 min_ep = tgt_ep - lb if lb > 0 else -1e18
                 cand_rows = self.conn.execute(
-                    """
+                    f"""
                     SELECT DISTINCT ne.event_id
                     FROM node_events ne
                     JOIN events ev ON ev.id = ne.event_id
-                    WHERE ne.node_id = ? AND ne.event_id != ?
+                    WHERE ne.node_id = ? AND ne.event_id != ? {noise_ev_alias}
                       AND ev.ts_epoch IS NOT NULL AND ev.ts_epoch <= ? AND ev.ts_epoch >= ?
                     ORDER BY ev.ts_epoch DESC, ne.event_id DESC
                     LIMIT 40
@@ -1668,10 +2010,11 @@ class TraceGraphDB:
                 ).fetchall()
             else:
                 cand_rows = self.conn.execute(
-                    """
+                    f"""
                     SELECT DISTINCT ne.event_id
                     FROM node_events ne
-                    WHERE ne.node_id = ? AND ne.event_id < ?
+                    JOIN events ev ON ev.id = ne.event_id
+                    WHERE ne.node_id = ? AND ne.event_id < ? {noise_ev_alias}
                     ORDER BY ne.event_id DESC
                     LIMIT 40
                     """,
@@ -1685,9 +2028,9 @@ class TraceGraphDB:
             if tgt_ep is not None:
                 min_ep = tgt_ep - lb if lb > 0 else -1e18
                 host_rows = self.conn.execute(
-                    """
+                    f"""
                     SELECT id FROM events
-                    WHERE host = ? AND id != ? AND ts_epoch IS NOT NULL
+                    WHERE host = ? AND id != ? AND ts_epoch IS NOT NULL {noise_ev_sql}
                       AND ts_epoch <= ? AND ts_epoch >= ?
                     ORDER BY ts_epoch DESC, id DESC
                     LIMIT 25
@@ -1696,9 +2039,9 @@ class TraceGraphDB:
                 ).fetchall()
             else:
                 host_rows = self.conn.execute(
-                    """
+                    f"""
                     SELECT id FROM events
-                    WHERE host = ? AND id < ?
+                    WHERE host = ? AND id < ? {noise_ev_sql}
                     ORDER BY id DESC
                     LIMIT 25
                     """,
@@ -1717,7 +2060,7 @@ class TraceGraphDB:
                 SELECT id, ts, ts_epoch, host, source, file, line_no,
                        SUBSTR(text, 1, 600) AS text,
                        SUBSTR(decoded_text, 1, 600) AS decoded_text,
-                       notes, manual
+                       notes, manual, triage_status, severity_override, mitre_override, verified, verified_at
                 FROM events
                 WHERE id IN ({ph})
                 """,
@@ -1782,8 +2125,22 @@ class TraceGraphDB:
             ev = ev_rows[eid]
             prio, stg, reason = picked[eid]
             bf = best_f.get(eid)
-            if prio == 3 and bf and bf["rule_name"]:
-                reason = f"FINDING:{bf['rule_name'][:24]}"
+            mitre_ov_raw = str(ev.get("mitre_override") or "")
+            ov = _override_marker_fields(mitre_ov_raw)
+            rname_s = str(ov["rule_name"]) if ov is not None else (bf["rule_name"] if bf else "")
+            cat_s = str(ov["category"]) if ov is not None else (bf["category"] if bf else "")
+            att_s = (
+                {
+                    "mitre_techniques": ov["mitre_techniques"],
+                    "mitre_tactics": ov["mitre_tactics"],
+                    "mitre_urls": ov["mitre_urls"],
+                    "mitre_attack": ov["mitre_attack"],
+                }
+                if ov is not None
+                else _attack_fields_from_rows(ev_tag_rows.get(eid, ()))
+            )
+            if prio == 3 and rname_s:
+                reason = f"FINDING:{rname_s[:24]}"
             steps.append(
                 {
                     "step_index": idx,
@@ -1800,26 +2157,48 @@ class TraceGraphDB:
                     "text": str(ev.get("text") or ""),
                     "decoded_text": str(ev.get("decoded_text") or ""),
                     "notes": str(ev.get("notes") or ""),
-                    "severity": bf["severity"] if bf else "info",
-                    "rule_name": bf["rule_name"] if bf else "",
-                    "category": bf["category"] if bf else "",
+                    "triage_status": str(ev.get("triage_status") or "active"),
+                    "severity_override": str(ev.get("severity_override") or ""),
+                    "mitre_override": mitre_ov_raw,
+                    "verified": bool(ev.get("verified")),
+                    "verified_at": str(ev.get("verified_at") or ""),
+                    "severity": str(ev.get("severity_override") or "") or (bf["severity"] if bf else ("medium" if ov is not None else "info")),
+                    "rule_name": rname_s,
+                    "category": cat_s,
                     "entities": ", ".join(ent_map.get(eid, ())),
-                    **_attack_fields_from_rows(ev_tag_rows.get(eid, ())),
+                    **att_s,
                 }
             )
         tgt_out = {k: v for k, v in tgt.items() if k != "ts_epoch"}
-        tgt_out.update(_attack_fields_from_rows(ev_tag_rows.get(tid, ())))
+        tgt_out["verified"] = bool(tgt.get("verified"))
+        tgt_out["verified_at"] = str(tgt.get("verified_at") or "")
+        tgt_ov = _override_marker_fields(str(tgt.get("mitre_override") or ""))
+        if tgt_ov is not None:
+            tgt_out.update(
+                {
+                    "rule_name": tgt_ov["rule_name"],
+                    "category": tgt_ov["category"],
+                    "mitre_techniques": tgt_ov["mitre_techniques"],
+                    "mitre_tactics": tgt_ov["mitre_tactics"],
+                    "mitre_urls": tgt_ov["mitre_urls"],
+                    "mitre_attack": tgt_ov["mitre_attack"],
+                }
+            )
+        else:
+            tgt_out.update(_attack_fields_from_rows(ev_tag_rows.get(tid, ())))
         return {"target": tgt_out, "linked_nodes": linked_nodes, "steps": steps}
 
     def get_event_detail(self, event_id: int) -> Optional[Dict[str, object]]:
         """Return full untruncated event details, all findings + ATT&CK, linked nodes, and traces."""
         row = self.conn.execute(
-            "SELECT id, ts, host, source, file, line_no, text, decoded_text, notes, manual FROM events WHERE id = ?",
+            "SELECT id, ts, host, source, file, line_no, text, decoded_text, notes, manual, triage_status, severity_override, mitre_override, verified, verified_at FROM events WHERE id = ?",
             (int(event_id),),
         ).fetchone()
         if row is None:
             return None
         ev = dict(row)
+        ev["verified"] = bool(ev.get("verified"))
+        ev["verified_at"] = str(ev.get("verified_at") or "")
         eid = int(ev["id"])
 
         f_rows = self.conn.execute(
@@ -1852,7 +2231,34 @@ class TraceGraphDB:
                     "chain_ids": json.loads(str(fr["chain_ids_json"] or "[]")),
                 }
             )
-        ev.update(_attack_fields_from_rows(tag_rows_all))
+        ov = _override_marker_fields(str(ev.get("mitre_override") or ""))
+        if ov is not None:
+            for fo in findings_out:
+                fo["overridden"] = True
+            ev.update(
+                {
+                    "rule_name": ov["rule_name"],
+                    "category": ov["category"],
+                    "mitre_techniques": ov["mitre_techniques"],
+                    "mitre_tactics": ov["mitre_tactics"],
+                    "mitre_urls": ov["mitre_urls"],
+                    "mitre_attack": ov["mitre_attack"],
+                }
+            )
+        else:
+            ev.update(_attack_fields_from_rows(tag_rows_all))
+            if findings_out:
+                ev["rule_name"] = str(findings_out[0]["rule_name"])
+                ev["category"] = str(findings_out[0]["category"])
+        sev_ov = str(ev.get("severity_override") or "").strip().lower()
+        if sev_ov:
+            ev["severity"] = sev_ov
+        elif findings_out:
+            ev["severity"] = str(findings_out[0]["severity"])
+        elif ov is not None:
+            ev["severity"] = "medium"
+        else:
+            ev["severity"] = "info"
 
         linked_nodes = [
             dict(r)
@@ -1891,30 +2297,34 @@ class TraceGraphDB:
         }
 
     def _load_events_and_findings_for_hosts(
-        self, *, hosts: Sequence[str] = ()
+        self, *, hosts: Sequence[str] = (), include_noise: bool = False, verified_only: bool = False
     ) -> Tuple[List[TraceEvent], List[Finding]]:
         host_filter = _normalize_hosts(hosts=hosts)
+        noise_sql = "" if include_noise else "AND triage_status != 'noise'"
+        ver_sql = "AND verified = 1" if verified_only else ""
         if host_filter:
             hph = ",".join("?" for _ in host_filter)
             ev_rows = self.conn.execute(
                 f"""
-                SELECT id, ts, ts_epoch, host, source, file, line_no, text, decoded_text, notes
+                SELECT id, ts, ts_epoch, host, source, file, line_no, text, decoded_text, notes, mitre_override, severity_override, verified, verified_at
                 FROM events
-                WHERE LOWER(host) IN ({hph})
+                WHERE LOWER(host) IN ({hph}) {noise_sql} {ver_sql}
                 ORDER BY (ts_epoch IS NULL) ASC, ts_epoch ASC, id ASC
                 """,
                 host_filter,
             ).fetchall()
         else:
             ev_rows = self.conn.execute(
-                """
-                SELECT id, ts, ts_epoch, host, source, file, line_no, text, decoded_text, notes
+                f"""
+                SELECT id, ts, ts_epoch, host, source, file, line_no, text, decoded_text, notes, mitre_override, severity_override, verified, verified_at
                 FROM events
+                WHERE 1=1 {noise_sql} {ver_sql}
                 ORDER BY (ts_epoch IS NULL) ASC, ts_epoch ASC, id ASC
                 """
             ).fetchall()
         events: List[TraceEvent] = []
         ev_map: Dict[int, TraceEvent] = {}
+        ev_ov_map: Dict[int, Tuple[Dict[str, object], str]] = {}
         for r in ev_rows:
             ev = TraceEvent(
                 event_id=int(r["id"]),
@@ -1927,11 +2337,16 @@ class TraceGraphDB:
                 text=str(r["text"] or ""),
                 decoded_text=str(r["decoded_text"] or ""),
                 notes=str(r["notes"] or ""),
+                verified=bool(r["verified"]),
+                verified_at=str(r["verified_at"] or ""),
             )
             events.append(ev)
             ev_map[ev.event_id] = ev
+            ov = _override_marker_fields(str(r["mitre_override"] or ""))
+            if ov is not None:
+                ev_ov_map[ev.event_id] = (ov, str(r["severity_override"] or ""))
 
-        findings: List[Finding] = []
+        raw_findings: List[Finding] = []
         ev_ids = list(ev_map.keys())
         for start in range(0, len(ev_ids), 900):
             chunk = ev_ids[start : start + 900]
@@ -1948,7 +2363,7 @@ class TraceGraphDB:
                 ev_obj = ev_map.get(int(fr["event_id"]))
                 if ev_obj is None:
                     continue
-                findings.append(
+                raw_findings.append(
                     Finding(
                         finding_id=str(fr["finding_code"]),
                         event=ev_obj,
@@ -1963,11 +2378,23 @@ class TraceGraphDB:
                         chain_roles=json.loads(str(fr["chain_roles_json"] or "[]")),
                     )
                 )
+        if ev_ov_map:
+            by_ev_rf: Dict[int, List[Finding]] = {}
+            findings: List[Finding] = []
+            for f in raw_findings:
+                if f.event.event_id in ev_ov_map:
+                    by_ev_rf.setdefault(f.event.event_id, []).append(f)
+                else:
+                    findings.append(f)
+            for eid_ov, (ov_d, sev_ov_s) in ev_ov_map.items():
+                findings.append(_build_override_finding(ev_map[eid_ov], ov_d, by_ev_rf.get(eid_ov, ()), severity_override=sev_ov_s))
+        else:
+            findings = raw_findings
         return events, findings
 
-    def list_rebuilt_files(self, *, hosts: Sequence[str] = ()) -> List[Dict[str, object]]:
+    def list_rebuilt_files(self, *, hosts: Sequence[str] = (), include_noise: bool = False, verified_only: bool = False) -> List[Dict[str, object]]:
         """Reconstruct files written in DB events and return preview metadata for the TUI."""
-        events, findings = self._load_events_and_findings_for_hosts(hosts=hosts)
+        events, findings = self._load_events_and_findings_for_hosts(hosts=hosts, include_noise=include_noise, verified_only=verified_only)
         rebuilt = trace_rebuild.reconstruct_files(events, findings)
         return [
             {
@@ -1997,9 +2424,11 @@ class TraceGraphDB:
         *,
         hosts: Sequence[str] = (),
         selected_keys: Sequence[str] = (),
+        include_noise: bool = False,
+        verified_only: bool = False,
     ) -> Dict[str, object]:
         """Reconstruct and safely export selected files (+ manifest) from the DB."""
-        events, findings = self._load_events_and_findings_for_hosts(hosts=hosts)
+        events, findings = self._load_events_and_findings_for_hosts(hosts=hosts, include_noise=include_noise, verified_only=verified_only)
         rebuilt = trace_rebuild.reconstruct_files(events, findings)
         key_set = {str(k) for k in selected_keys if str(k).strip()} or None
         return trace_rebuild.export_rebuilt_files(rebuilt, out_dir, selected_keys=key_set)
@@ -2014,32 +2443,82 @@ class TraceGraphDB:
         event_ids: Sequence[int] = (),
         node_id: Optional[int] = None,
         include_decoded: bool = True,
+        include_cards: bool = True,
+        include_table: bool = True,
+        include_mitre: bool = True,
+        include_notes: bool = True,
+        include_noise: bool = False,
+        verified_only: bool = False,
         hosts: Sequence[str] = (),
         title: str = "",
+        csv_columns: Optional[Sequence[str] | str] = None,
     ) -> Dict[str, object]:
         """Export a lead-up trace, pinned events, node traces, or full case into a clean copy-friendly report."""
         norm_scope = (scope or "leadup").strip().lower()
         norm_fmt = (fmt or "typst").strip().lower()
-        ext_map = {"csv": "csv", "typst": "typ", "typ": "typ", "md": "md", "markdown": "md", "json": "json"}
+        ext_map = {
+            "pdf": "pdf",
+            "csv": "csv",
+            "typst": "typ",
+            "typ": "typ",
+            "md": "md",
+            "markdown": "md",
+            "json": "json",
+        }
         if norm_fmt not in ext_map:
-            raise ValueError(f"Unsupported extract format {fmt!r} (use csv, typst, md, or json)")
+            raise ValueError(f"Unsupported extract format {fmt!r} (use pdf, typst, md, csv, or json)")
         ext = ext_map[norm_fmt]
         if not out_path:
             out_path = f"motlhala_{norm_scope}.{ext}"
         abs_out = os.path.abspath(out_path)
 
         if norm_scope == "case":
-            rep = self.export_report(title=title or "Motlhala Case Graph", hosts=hosts)
+            rep = self.export_report(title=title or "Motlhala Case Graph", hosts=hosts, include_noise=include_noise, verified_only=verified_only)
             if ext == "csv":
-                cnt = trace_report.write_trace_csv(rep, abs_out)
+                cnt = trace_report.write_trace_csv(rep, abs_out, columns=csv_columns, include_mitre=include_mitre)
+            elif ext == "pdf":
+                with tempfile.TemporaryDirectory(prefix="motlhala_pdf_") as tmp_dir:
+                    tmp_typ = os.path.join(tmp_dir, "case.typ")
+                    trace_report.write_typst_diagram(
+                        rep,
+                        tmp_typ,
+                        title=title or "Motlhala Case Graph",
+                        include_cards=include_cards,
+                        include_table=include_table,
+                        include_mitre=include_mitre,
+                        include_notes=include_notes,
+                        include_decoded=include_decoded,
+                    )
+                    ok, msg = trace_report.compile_typst_file(tmp_typ, out_format="pdf", out_path=abs_out)
+                    if not ok:
+                        raise ValueError(msg)
+                cnt = len(rep.findings)
             elif ext == "typ":
-                trace_report.write_typst_diagram(rep, abs_out, title=title or "Motlhala Case Graph")
+                trace_report.write_typst_diagram(
+                    rep,
+                    abs_out,
+                    title=title or "Motlhala Case Graph",
+                    include_cards=include_cards,
+                    include_table=include_table,
+                    include_mitre=include_mitre,
+                    include_notes=include_notes,
+                    include_decoded=include_decoded,
+                )
                 cnt = len(rep.findings)
             elif ext == "md":
-                trace_report.write_markdown_report(rep, abs_out, title=title or "Motlhala Case Graph")
+                trace_report.write_markdown_report(
+                    rep,
+                    abs_out,
+                    title=title or "Motlhala Case Graph",
+                    include_cards=include_cards,
+                    include_table=include_table,
+                    include_mitre=include_mitre,
+                    include_notes=include_notes,
+                    include_decoded=include_decoded,
+                )
                 cnt = len(rep.findings)
             else:
-                trace_report.write_trace_json(rep, abs_out)
+                trace_report.write_trace_json(rep, abs_out, include_mitre=include_mitre)
                 cnt = len(rep.findings)
             return {"path": abs_out, "format": norm_fmt, "scope": norm_scope, "count": cnt}
 
@@ -2048,24 +2527,28 @@ class TraceGraphDB:
         if norm_scope == "leadup":
             if event_id is None:
                 raise ValueError("event_id is required for leadup extract")
-            lu = self.get_event_leadup(int(event_id), max_steps=200)
+            lu = self.get_event_leadup(int(event_id), max_steps=200, include_noise=include_noise)
             if lu is None:
                 raise ValueError(f"Event {event_id} not found")
             steps = list(lu["steps"])  # type: ignore[arg-type]
-            # Hydrate full untruncated event text and decoded_text for copy-friendly exports
+            # Hydrate full untruncated event text, decoded_text, and notes for copy-friendly exports
             eids = [int(s["event_id"]) for s in steps]
             if eids:
                 ph = ",".join("?" for _ in eids)
                 full_rows = {
-                    int(r["id"]): (str(r["text"] or ""), str(r["decoded_text"] or ""))
+                    int(r["id"]): (str(r["text"] or ""), str(r["decoded_text"] or ""), str(r["notes"] or ""))
                     for r in self.conn.execute(
-                        f"SELECT id, text, decoded_text FROM events WHERE id IN ({ph})", eids
+                        f"SELECT id, text, decoded_text, notes FROM events WHERE id IN ({ph})", eids
                     ).fetchall()
                 }
                 for s in steps:
                     eid_s = int(s["event_id"])
                     if eid_s in full_rows:
-                        s["text"], s["decoded_text"] = full_rows[eid_s]
+                        s["text"], s["decoded_text"], s["notes"] = full_rows[eid_s]
+            if verified_only:
+                steps = [s for s in steps if s.get("verified")]
+                for idx_v, s_v in enumerate(steps, 1):
+                    s_v["step_index"] = idx_v
             tgt = lu["target"]  # type: ignore[index]
             doc_title = title or f"Event #{tgt['id']} Lead-Up Trace"  # type: ignore[index]
             subtitle = f"Target event #{tgt['id']} at {tgt.get('ts') or 'undated'} on {tgt.get('host') or '-'}"  # type: ignore[union-attr]
@@ -2103,10 +2586,13 @@ class TraceGraphDB:
                 SELECT ts.trace_db_id, ts.step_index, ts.stage, ts.rule_id, ts.severity, ts.summary,
                        ts.event_id, ev.ts AS event_ts, ev.host AS event_host, ev.source AS event_source,
                        ev.file AS event_file, ev.line_no AS event_line_no,
-                       ev.text AS event_text, ev.decoded_text AS event_decoded, ev.notes AS event_notes
+                       ev.text AS event_text, ev.decoded_text AS event_decoded, ev.notes AS event_notes,
+                       ev.mitre_override AS event_mitre_override,
+                       COALESCE(ev.verified, 0) AS event_verified,
+                       COALESCE(ev.verified_at, '') AS event_verified_at
                 FROM trace_steps ts
                 LEFT JOIN events ev ON ev.id = ts.event_id
-                WHERE ts.trace_db_id IN ({tph})
+                WHERE ts.trace_db_id IN ({tph}) {"" if include_noise else "AND (ev.id IS NULL OR ev.triage_status != 'noise')"} {"AND ev.verified = 1" if verified_only else ""}
                 ORDER BY ts.trace_db_id ASC, ts.step_index ASC
                 """,
                 trace_ids,
@@ -2130,7 +2616,15 @@ class TraceGraphDB:
                 stg = str(r["stage"] or "step")
                 ev_id_r = int(r["event_id"]) if r["event_id"] is not None else None
                 rid_r = str(r["rule_id"] or "")
-                if ev_id_r is not None and (ev_id_r, rid_r) in by_ev_rule_t:
+                ov_st = _override_marker_fields(str(r["event_mitre_override"] or ""))
+                if ov_st is not None:
+                    att_s = {
+                        "mitre_techniques": ov_st["mitre_techniques"],
+                        "mitre_tactics": ov_st["mitre_tactics"],
+                        "mitre_urls": ov_st["mitre_urls"],
+                        "mitre_attack": ov_st["mitre_attack"],
+                    }
+                elif ev_id_r is not None and (ev_id_r, rid_r) in by_ev_rule_t:
                     att_s = _attack_fields_from_rows([by_ev_rule_t[(ev_id_r, rid_r)]])
                 elif ev_id_r is not None:
                     att_s = _attack_fields_from_rows(by_ev_t.get(ev_id_r, ()))
@@ -2154,6 +2648,8 @@ class TraceGraphDB:
                         "severity": str(r["severity"] or tr.get("severity") or "info"),
                         "rule_name": str(r["rule_id"] or tr.get("title") or ""),
                         "entities": str(tr.get("target") or nrow["node_key"]),
+                        "verified": bool(r["event_verified"]),
+                        "verified_at": str(r["event_verified_at"] or ""),
                         **att_s,
                     }
                 )
@@ -2166,9 +2662,9 @@ class TraceGraphDB:
             ph = ",".join("?" for _ in clean_ids)
             rows = self.conn.execute(
                 f"""
-                SELECT id, ts, ts_epoch, host, source, file, line_no, text, decoded_text, notes
+                SELECT id, ts, ts_epoch, host, source, file, line_no, text, decoded_text, notes, mitre_override, severity_override, verified, verified_at
                 FROM events
-                WHERE id IN ({ph})
+                WHERE id IN ({ph}) {"" if include_noise else "AND triage_status != 'noise'"} {"AND verified = 1" if verified_only else ""}
                 ORDER BY (ts_epoch IS NULL) ASC, ts_epoch ASC, id ASC
                 """,
                 clean_ids,
@@ -2205,6 +2701,17 @@ class TraceGraphDB:
             for idx, r in enumerate(rows, 1):
                 eid_r = int(r["id"])
                 bf = best_f.get(eid_r)
+                ov_p = _override_marker_fields(str(r["mitre_override"] or ""))
+                att_p = (
+                    {
+                        "mitre_techniques": ov_p["mitre_techniques"],
+                        "mitre_tactics": ov_p["mitre_tactics"],
+                        "mitre_urls": ov_p["mitre_urls"],
+                        "mitre_attack": ov_p["mitre_attack"],
+                    }
+                    if ov_p is not None
+                    else _attack_fields_from_rows(pin_tag_rows.get(eid_r, ()))
+                )
                 steps.append(
                     {
                         "step_index": idx,
@@ -2220,10 +2727,12 @@ class TraceGraphDB:
                         "text": str(r["text"] or ""),
                         "decoded_text": str(r["decoded_text"] or ""),
                         "notes": str(r["notes"] or ""),
-                        "severity": bf["severity"] if bf else "info",
-                        "rule_name": bf["rule_name"] if bf else "",
+                        "severity": str(r["severity_override"] or "") or (bf["severity"] if bf else ("medium" if ov_p is not None else "info")),
+                        "rule_name": str(ov_p["rule_name"]) if ov_p is not None else (bf["rule_name"] if bf else ""),
                         "entities": ", ".join(ent_map.get(eid_r, ())),
-                        **_attack_fields_from_rows(pin_tag_rows.get(eid_r, ())),
+                        "verified": bool(r["verified"]),
+                        "verified_at": str(r["verified_at"] or ""),
+                        **att_p,
                     }
                 )
             doc_title = title or "Pinned Events Extract"
@@ -2232,18 +2741,64 @@ class TraceGraphDB:
             raise ValueError(f"Unsupported extract scope {scope!r} (use leadup, node_traces, pinned, or case)")
 
         if ext == "csv":
-            trace_report.write_extract_csv(steps, abs_out, include_decoded=include_decoded)
+            trace_report.write_extract_csv(
+                steps,
+                abs_out,
+                include_decoded=include_decoded,
+                include_mitre=include_mitre,
+                include_notes=include_notes,
+                columns=csv_columns,
+            )
+        elif ext == "pdf":
+            with tempfile.TemporaryDirectory(prefix="motlhala_pdf_") as tmp_dir:
+                tmp_typ = os.path.join(tmp_dir, "extract.typ")
+                trace_report.write_extract_typst(
+                    steps,
+                    tmp_typ,
+                    title=doc_title,
+                    subtitle=subtitle,
+                    include_decoded=include_decoded,
+                    include_cards=include_cards,
+                    include_table=include_table,
+                    include_mitre=include_mitre,
+                    include_notes=include_notes,
+                )
+                ok, msg = trace_report.compile_typst_file(tmp_typ, out_format="pdf", out_path=abs_out)
+                if not ok:
+                    raise ValueError(msg)
         elif ext == "typ":
             trace_report.write_extract_typst(
-                steps, abs_out, title=doc_title, subtitle=subtitle, include_decoded=include_decoded
+                steps,
+                abs_out,
+                title=doc_title,
+                subtitle=subtitle,
+                include_decoded=include_decoded,
+                include_cards=include_cards,
+                include_table=include_table,
+                include_mitre=include_mitre,
+                include_notes=include_notes,
             )
         elif ext == "md":
             trace_report.write_extract_markdown(
-                steps, abs_out, title=doc_title, subtitle=subtitle, include_decoded=include_decoded
+                steps,
+                abs_out,
+                title=doc_title,
+                subtitle=subtitle,
+                include_decoded=include_decoded,
+                include_cards=include_cards,
+                include_table=include_table,
+                include_mitre=include_mitre,
+                include_notes=include_notes,
             )
         else:
             trace_report.write_extract_json(
-                steps, abs_out, title=doc_title, subtitle=subtitle, include_decoded=include_decoded
+                steps,
+                abs_out,
+                title=doc_title,
+                subtitle=subtitle,
+                include_decoded=include_decoded,
+                include_mitre=include_mitre,
+                include_notes=include_notes,
             )
         return {"path": abs_out, "format": norm_fmt, "scope": norm_scope, "count": len(steps)}
 
@@ -2260,6 +2815,9 @@ class TraceGraphDB:
         hosts: Sequence[str] = (),
         redact_creds: bool = False,
         include_decoded: bool = True,
+        include_noise: bool = False,
+        verified_only: bool = False,
+        csv_columns: Optional[Sequence[str] | str] = None,
     ) -> Dict[str, object]:
         """Extract specific IOC types (fqdn, ip, url, host, cred, artifact) into a CSV."""
         from . import trace_hunt
@@ -2274,8 +2832,12 @@ class TraceGraphDB:
 
         clauses: List[str] = []
         params: List[object] = []
+        if not include_noise:
+            clauses.append("e.triage_status != 'noise'")
+        if verified_only:
+            clauses.append("e.verified = 1")
         if findings_only:
-            clauses.append("EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id)")
+            clauses.append("(e.mitre_override != '' OR EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id))")
         if host_filter:
             hph = ",".join("?" for _ in host_filter)
             clauses.append(f"LOWER(e.host) IN ({hph})")
@@ -2283,15 +2845,20 @@ class TraceGraphDB:
         if mf_clean:
             if mitre_attack.is_attack_id(mf_clean):
                 clauses.append(
-                    "EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id AND LOWER(f.tags_json) LIKE ?)"
+                    "((e.mitre_override != '' AND LOWER(',' || e.mitre_override || ',') LIKE ?) "
+                    "OR (e.mitre_override = '' AND EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id AND LOWER(f.tags_json) LIKE ?)))"
                 )
-                params.append(f'%"{mf_clean.lower()}"%')
+                params.extend([f"%,{mf_clean.lower()},%", f'%"{mf_clean.lower()}"%'])
             else:
                 tech_ids = mitre_attack.technique_ids_for_tactic(mf_clean)
                 cats = mitre_attack.categories_for_tactic(mf_clean)
+                ov_parts: List[str] = []
+                ov_params: List[object] = []
                 sub_parts: List[str] = []
                 sub_params: List[object] = []
                 for tid in tech_ids:
+                    ov_parts.append("LOWER(',' || e.mitre_override || ',') LIKE ?")
+                    ov_params.append(f"%,{tid.lower()},%")
                     sub_parts.append("LOWER(f.tags_json) LIKE ?")
                     sub_params.append(f'%"{tid.lower()}"%')
                 if cats:
@@ -2299,15 +2866,19 @@ class TraceGraphDB:
                     sub_parts.append(f"LOWER(f.category) IN ({cph})")
                     sub_params.extend(c.lower() for c in cats)
                 if sub_parts:
+                    ov_clause = f"({' OR '.join(ov_parts)})" if ov_parts else "0"
                     clauses.append(
-                        f"EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id AND ({' OR '.join(sub_parts)}))"
+                        f"((e.mitre_override != '' AND {ov_clause}) OR "
+                        f"(e.mitre_override = '' AND EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id AND ({' OR '.join(sub_parts)}))))"
                     )
+                    params.extend(ov_params)
                     params.extend(sub_params)
                 else:
                     clauses.append(
-                        "EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id AND LOWER(f.tags_json) LIKE ?)"
+                        "((e.mitre_override != '' AND LOWER(e.mitre_override) LIKE ?) OR "
+                        "(e.mitre_override = '' AND EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id AND LOWER(f.tags_json) LIKE ?)))"
                     )
-                    params.append(f"%{mf_clean.lower()}%")
+                    params.extend([f"%{mf_clean.lower()}%", f"%{mf_clean.lower()}%"])
         if q_clean:
             like = f"%{q_clean}%"
             clauses.append(
@@ -2321,7 +2892,7 @@ class TraceGraphDB:
         ev_rows = self.conn.execute(
             f"""
             SELECT e.id, e.ts, e.ts_epoch, e.host, e.source, e.file, e.line_no,
-                   e.text, e.decoded_text, e.notes
+                   e.text, e.decoded_text, e.notes, e.mitre_override, e.severity_override, e.verified, e.verified_at
             FROM events e
             {where_sql}
             ORDER BY (e.ts_epoch IS NULL) ASC, e.ts_epoch ASC, e.id ASC
@@ -2331,6 +2902,7 @@ class TraceGraphDB:
 
         events: List[TraceEvent] = []
         ev_map: Dict[int, TraceEvent] = {}
+        ev_ov_map: Dict[int, Tuple[Dict[str, object], str]] = {}
         for r in ev_rows:
             ev = TraceEvent(
                 event_id=int(r["id"]),
@@ -2343,11 +2915,16 @@ class TraceGraphDB:
                 text=str(r["text"] or ""),
                 decoded_text=str(r["decoded_text"] or ""),
                 notes=str(r["notes"] or ""),
+                verified=bool(r["verified"]),
+                verified_at=str(r["verified_at"] or ""),
             )
             events.append(ev)
             ev_map[ev.event_id] = ev
+            ov = _override_marker_fields(str(r["mitre_override"] or ""))
+            if ov is not None:
+                ev_ov_map[ev.event_id] = (ov, str(r["severity_override"] or ""))
 
-        findings: List[Finding] = []
+        raw_findings: List[Finding] = []
         if ev_map:
             ev_ids = list(ev_map.keys())
             for start in range(0, len(ev_ids), 900):
@@ -2365,7 +2942,7 @@ class TraceGraphDB:
                     ev_obj = ev_map.get(int(fr["event_id"]))
                     if ev_obj is None:
                         continue
-                    findings.append(
+                    raw_findings.append(
                         Finding(
                             finding_id=str(fr["finding_code"]),
                             event=ev_obj,
@@ -2380,6 +2957,18 @@ class TraceGraphDB:
                             chain_roles=json.loads(str(fr["chain_roles_json"] or "[]")),
                         )
                     )
+        if ev_ov_map:
+            by_ev_rf: Dict[int, List[Finding]] = {}
+            findings: List[Finding] = []
+            for f in raw_findings:
+                if f.event.event_id in ev_ov_map:
+                    by_ev_rf.setdefault(f.event.event_id, []).append(f)
+                else:
+                    findings.append(f)
+            for eid_ov, (ov_d, sev_ov_s) in ev_ov_map.items():
+                findings.append(_build_override_finding(ev_map[eid_ov], ov_d, by_ev_rf.get(eid_ov, ()), severity_override=sev_ov_s))
+        else:
+            findings = raw_findings
 
         rows = trace_hunt.extract_ioc_rows(
             events,
@@ -2391,7 +2980,13 @@ class TraceGraphDB:
             include_decoded=include_decoded,
         )
         abs_out = os.path.abspath(out_path or "motlhala_iocs.csv")
-        trace_report.write_iocs_csv(rows, abs_out, unique=unique, include_decoded=include_decoded)
+        trace_report.write_iocs_csv(
+            rows,
+            abs_out,
+            unique=unique,
+            include_decoded=include_decoded,
+            columns=csv_columns,
+        )
         return {
             "path": abs_out,
             "count": len(rows),
@@ -2890,17 +3485,21 @@ class TraceGraphDB:
         *,
         title: str = "Motlhala Case Graph",
         hosts: Sequence[str] = (),
+        include_noise: bool = False,
+        verified_only: bool = False,
     ) -> TraceReport:
         """Reconstruct a TraceReport from stored DB tables for CSV/Typst/Markdown/JSON export."""
         host_filter = _normalize_hosts(hosts=hosts)
         host_set = set(host_filter)
+        noise_sql = "" if include_noise else "AND triage_status != 'noise'"
+        ver_sql = "AND verified = 1" if verified_only else ""
         if host_filter:
             hph = ",".join("?" for _ in host_filter)
             ev_rows = self.conn.execute(
-                f"SELECT * FROM events WHERE LOWER(host) IN ({hph})", host_filter
+                f"SELECT * FROM events WHERE LOWER(host) IN ({hph}) {noise_sql} {ver_sql}", host_filter
             ).fetchall()
         else:
-            ev_rows = self.conn.execute("SELECT * FROM events").fetchall()
+            ev_rows = self.conn.execute(f"SELECT * FROM events WHERE 1=1 {noise_sql} {ver_sql}").fetchall()
         ev_map: Dict[int, TraceEvent] = {
             int(r["id"]): TraceEvent(
                 event_id=int(r["id"]),
@@ -2913,9 +3512,18 @@ class TraceGraphDB:
                 text=str(r["text"]),
                 decoded_text=str(r["decoded_text"]),
                 notes=str(r["notes"]),
+                verified=bool(r["verified"]) if "verified" in r.keys() else False,
+                verified_at=str(r["verified_at"] or "") if "verified_at" in r.keys() else "",
             )
             for r in ev_rows
         }
+
+        ev_ov_rep: Dict[int, Tuple[Dict[str, object], str]] = {}
+        for r in ev_rows:
+            ov_r = _override_marker_fields(str(r["mitre_override"] or "")) if "mitre_override" in r.keys() else None
+            if ov_r is not None:
+                sev_r = str(r["severity_override"] or "") if "severity_override" in r.keys() else ""
+                ev_ov_rep[int(r["id"])] = (ov_r, sev_r)
 
         f_rows = self.conn.execute(
             """
@@ -2924,12 +3532,12 @@ class TraceGraphDB:
             ORDER BY (e.ts_epoch IS NULL) ASC, e.ts_epoch ASC, f.id ASC
             """
         ).fetchall()
-        findings: List[Finding] = []
+        raw_findings: List[Finding] = []
         for idx, r in enumerate(f_rows, 1):
             ev = ev_map.get(int(r["event_id"]))
             if ev is None:
                 continue
-            findings.append(
+            raw_findings.append(
                 Finding(
                     finding_id=str(r["finding_code"] or f"F{idx:04d}"),
                     event=ev,
@@ -2944,6 +3552,19 @@ class TraceGraphDB:
                     chain_roles=json.loads(str(r["chain_roles_json"] or "[]")),
                 )
             )
+        if ev_ov_rep:
+            by_ev_rep: Dict[int, List[Finding]] = {}
+            findings = []
+            for f in raw_findings:
+                if f.event.event_id in ev_ov_rep:
+                    by_ev_rep.setdefault(f.event.event_id, []).append(f)
+                else:
+                    findings.append(f)
+            for eid_ov, (ov_d, sev_ov_s) in ev_ov_rep.items():
+                if eid_ov in ev_map:
+                    findings.append(_build_override_finding(ev_map[eid_ov], ov_d, by_ev_rep.get(eid_ov, ()), severity_override=sev_ov_s))
+        else:
+            findings = raw_findings
 
         tags_by_ev_rule: Dict[Tuple[int, str], Tuple[str, ...]] = {}
         tags_by_ev: Dict[int, Tuple[str, ...]] = {}
@@ -3065,9 +3686,12 @@ def serve_rpc(db_path: str) -> int:
                 if method == "ping":
                     result: object = {"ok": True}
                 elif method == "list_hosts":
-                    result = db.list_hosts()
+                    result = db.list_hosts(include_noise=bool(params.get("include_noise", False)))
                 elif method == "summary":
-                    result = db.get_graph_summary(hosts=params.get("hosts") or ())
+                    result = db.get_graph_summary(
+                        hosts=params.get("hosts") or (),
+                        include_noise=bool(params.get("include_noise", False)),
+                    )
                 elif method == "list_nodes":
                     lim_raw = params.get("limit")
                     result = db.list_nodes(
@@ -3152,27 +3776,66 @@ def serve_rpc(db_path: str) -> int:
                         hosts=params.get("hosts") or (),
                         mitre_filter=str(params.get("mitre_filter") or ""),
                         findings_only=bool(params.get("findings_only", False)),
+                        include_noise=bool(params.get("include_noise", False)),
+                        verified_only=bool(params.get("verified_only", False)),
                         limit=int(params.get("limit", 500)),
                         offset=int(params.get("offset", 0)),
                     )
                 elif method == "mitre_breakdown":
-                    result = db.get_mitre_breakdown(hosts=params.get("hosts") or ())
+                    result = db.get_mitre_breakdown(
+                        hosts=params.get("hosts") or (),
+                        include_noise=bool(params.get("include_noise", False)),
+                    )
+                elif method == "mitre_catalog":
+                    result = mitre_attack.list_attack_catalog()
                 elif method == "event_leadup":
                     result = db.get_event_leadup(
                         int(params["event_id"]),
                         lookback_seconds=float(params.get("lookback_seconds", 86400.0)),
                         max_steps=int(params.get("max_steps", 80)),
+                        include_noise=bool(params.get("include_noise", False)),
                     )
                 elif method == "event_detail":
                     result = db.get_event_detail(int(params["event_id"]))
+                elif method == "update_event":
+                    result = db.update_event_attributes(
+                        int(params["event_id"]),
+                        triage_status=str(params["triage_status"]) if params.get("triage_status") is not None else None,
+                        severity_override=str(params["severity_override"]) if params.get("severity_override") is not None else None,
+                        mitre_override=str(params["mitre_override"]) if params.get("mitre_override") is not None else None,
+                        verified=bool(params["verified"]) if params.get("verified") is not None else None,
+                        notes=str(params["notes"]) if params.get("notes") is not None else None,
+                        host=str(params["host"]) if params.get("host") is not None else None,
+                        source=str(params["source"]) if params.get("source") is not None else None,
+                    )
+                elif method == "set_events_triage":
+                    raw_ids = params.get("event_ids") or []
+                    result = db.set_events_triage(
+                        [int(x) for x in raw_ids if x is not None],
+                        str(params.get("triage_status") or "active"),
+                    )
+                elif method == "set_events_verified":
+                    raw_ids = params.get("event_ids") or []
+                    result = db.set_events_verified(
+                        [int(x) for x in raw_ids if x is not None],
+                        bool(params.get("verified", True)),
+                    )
                 elif method == "list_rebuilt_files":
-                    result = db.list_rebuilt_files(hosts=params.get("hosts") or ())
+                    result = db.list_rebuilt_files(
+                        hosts=params.get("hosts") or (),
+                        include_noise=bool(params.get("include_noise", False)),
+                        verified_only=bool(params.get("verified_only", False)),
+                    )
                 elif method == "export_rebuilt_files":
                     result = db.export_rebuilt_files(
                         str(params.get("out_dir") or "rebuilt_files"),
                         hosts=params.get("hosts") or (),
                         selected_keys=params.get("selected_keys") or (),
+                        include_noise=bool(params.get("include_noise", False)),
+                        verified_only=bool(params.get("verified_only", False)),
                     )
+                elif method == "csv_columns":
+                    result = {k: list(v) for k, v in trace_report.CSV_COLUMN_SCHEMAS.items()}
                 elif method == "export_extract":
                     eids_raw = params.get("event_ids") or []
                     eids_list = [int(x) for x in eids_raw if x is not None]
@@ -3186,8 +3849,15 @@ def serve_rpc(db_path: str) -> int:
                         event_ids=eids_list,
                         node_id=int(node_id_raw) if node_id_raw is not None else None,
                         include_decoded=bool(params.get("include_decoded", True)),
+                        include_cards=bool(params.get("include_cards", True)),
+                        include_table=bool(params.get("include_table", True)),
+                        include_mitre=bool(params.get("include_mitre", True)),
+                        include_notes=bool(params.get("include_notes", True)),
+                        include_noise=bool(params.get("include_noise", False)),
+                        verified_only=bool(params.get("verified_only", False)),
                         hosts=params.get("hosts") or (),
                         title=str(params.get("title") or ""),
+                        csv_columns=params.get("csv_columns") or None,
                     )
                 elif method == "export_iocs":
                     raw_types = params.get("ioc_types") or []
@@ -3206,6 +3876,9 @@ def serve_rpc(db_path: str) -> int:
                         hosts=params.get("hosts") or (),
                         redact_creds=bool(params.get("redact_creds", False)),
                         include_decoded=bool(params.get("include_decoded", True)),
+                        include_noise=bool(params.get("include_noise", False)),
+                        verified_only=bool(params.get("verified_only", False)),
+                        csv_columns=params.get("csv_columns") or None,
                     )
                 elif method == "export_outputs":
                     fmt = str(params.get("format") or "csv").lower()
@@ -3213,9 +3886,18 @@ def serve_rpc(db_path: str) -> int:
                     rep = db.export_report(
                         title=str(params.get("title") or "Motlhala Case Graph"),
                         hosts=params.get("hosts") or (),
+                        include_noise=bool(params.get("include_noise", False)),
+                        verified_only=bool(params.get("verified_only", False)),
                     )
                     if fmt == "csv":
-                        trace_report.write_trace_csv(rep, out_p)
+                        trace_report.write_trace_csv(rep, out_p, columns=params.get("csv_columns") or None)
+                    elif fmt == "pdf":
+                        with tempfile.TemporaryDirectory(prefix="motlhala_pdf_") as tmp_dir:
+                            tmp_typ = os.path.join(tmp_dir, "case.typ")
+                            trace_report.write_typst_diagram(rep, tmp_typ)
+                            ok, msg = trace_report.compile_typst_file(tmp_typ, out_format="pdf", out_path=out_p)
+                            if not ok:
+                                raise ValueError(msg)
                     elif fmt == "typst":
                         trace_report.write_typst_diagram(rep, out_p)
                     elif fmt in ("md", "markdown"):

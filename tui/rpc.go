@@ -13,8 +13,10 @@ import (
 
 type GraphSummary struct {
 	DBPath      string         `json:"db_path"`
-	Events      int            `json:"events"`
-	Findings    int            `json:"findings"`
+	Events        int            `json:"events"`
+	NoiseCount    int            `json:"noise_count"`
+	VerifiedCount int            `json:"verified_count"`
+	Findings      int            `json:"findings"`
 	Nodes       int            `json:"nodes"`
 	Edges       int            `json:"edges"`
 	Traces      int            `json:"traces"`
@@ -48,9 +50,10 @@ type MitreRef struct {
 
 type MitreTacticStat struct {
 	Tactic      string `json:"tactic"`
-	Findings    int    `json:"findings"`
-	Events      int    `json:"events"`
-	Techniques  int    `json:"techniques"`
+	Findings       int    `json:"findings"`
+	Events         int    `json:"events"`
+	VerifiedEvents int    `json:"verified_events"`
+	Techniques     int    `json:"techniques"`
 	Hosts       int    `json:"hosts"`
 	MaxSeverity string `json:"max_severity"`
 }
@@ -60,9 +63,10 @@ type MitreTechStat struct {
 	Name        string   `json:"name"`
 	Tactic      string   `json:"tactic"`
 	URL         string   `json:"url"`
-	Findings    int      `json:"findings"`
-	Events      int      `json:"events"`
-	Hosts       []string `json:"hosts"`
+	Findings       int      `json:"findings"`
+	Events         int      `json:"events"`
+	VerifiedEvents int      `json:"verified_events"`
+	Hosts          []string `json:"hosts"`
 	MaxSeverity string   `json:"max_severity"`
 }
 
@@ -83,9 +87,14 @@ type EventListItem struct {
 	LineNo          int        `json:"line_no"`
 	Text            string     `json:"text"`
 	DecodedText     string     `json:"decoded_text"`
-	Notes           string     `json:"notes"`
-	Manual          int        `json:"manual"`
-	Severity        string     `json:"severity"`
+	Notes            string     `json:"notes"`
+	Manual           int        `json:"manual"`
+	TriageStatus     string     `json:"triage_status"`
+	SeverityOverride string     `json:"severity_override"`
+	MitreOverride    string     `json:"mitre_override"`
+	Verified         bool       `json:"verified"`
+	VerifiedAt       string     `json:"verified_at"`
+	Severity         string     `json:"severity"`
 	RuleName        string     `json:"rule_name"`
 	Category        string     `json:"category"`
 	TraceCount      int        `json:"trace_count"`
@@ -114,11 +123,16 @@ type LeadupStep struct {
 	LineNo          int        `json:"line_no"`
 	Text            string     `json:"text"`
 	DecodedText     string     `json:"decoded_text"`
-	Notes           string     `json:"notes"`
-	Severity        string     `json:"severity"`
-	RuleName        string     `json:"rule_name"`
-	Category        string     `json:"category"`
-	Entities        string     `json:"entities"`
+	Notes            string     `json:"notes"`
+	TriageStatus     string     `json:"triage_status"`
+	SeverityOverride string     `json:"severity_override"`
+	MitreOverride    string     `json:"mitre_override"`
+	Verified         bool       `json:"verified"`
+	VerifiedAt       string     `json:"verified_at"`
+	Severity         string     `json:"severity"`
+	RuleName         string     `json:"rule_name"`
+	Category         string     `json:"category"`
+	Entities         string     `json:"entities"`
 	MitreTechniques string     `json:"mitre_techniques"`
 	MitreTactics    string     `json:"mitre_tactics"`
 	MitreURLs       string     `json:"mitre_urls"`
@@ -131,6 +145,14 @@ type EventLeadup struct {
 	Steps       []LeadupStep  `json:"steps"`
 }
 
+type MitreCatalogItem struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Tactic   string `json:"tactic"`
+	Category string `json:"category"`
+	URL      string `json:"url"`
+}
+
 type EventFindingDetail struct {
 	FindingCode string     `json:"finding_code"`
 	RuleID      string     `json:"rule_id"`
@@ -140,6 +162,7 @@ type EventFindingDetail struct {
 	MatchedText string     `json:"matched_text"`
 	MitreAttack []MitreRef `json:"mitre_attack"`
 	ChainIDs    []string   `json:"chain_ids"`
+	Overridden  bool       `json:"overridden"`
 }
 
 type EventTraceRef struct {
@@ -504,12 +527,14 @@ func (c *RPCClient) DeleteNode(nodeID int) error {
 	return c.callInto("delete_node", map[string]any{"node_id": nodeID}, nil)
 }
 
-func (c *RPCClient) ListEvents(query, host string, hosts []string, mitreFilter string, findingsOnly bool, limit, offset int) (EventListResult, error) {
+func (c *RPCClient) ListEvents(query, host string, hosts []string, mitreFilter string, findingsOnly, includeNoise, verifiedOnly bool, limit, offset int) (EventListResult, error) {
 	var res EventListResult
 	params := map[string]any{
 		"query":         query,
 		"host":          host,
 		"findings_only": findingsOnly,
+		"include_noise": includeNoise,
+		"verified_only": verifiedOnly,
 		"limit":         limit,
 		"offset":        offset,
 	}
@@ -533,9 +558,9 @@ func (c *RPCClient) MitreBreakdown(hosts []string) (MitreBreakdown, error) {
 	return mb, err
 }
 
-func (c *RPCClient) EventLeadup(eventID int) (*EventLeadup, error) {
+func (c *RPCClient) EventLeadup(eventID int, includeNoise bool) (*EventLeadup, error) {
 	var lu EventLeadup
-	err := c.callInto("event_leadup", map[string]any{"event_id": eventID}, &lu)
+	err := c.callInto("event_leadup", map[string]any{"event_id": eventID, "include_noise": includeNoise}, &lu)
 	if err != nil {
 		return nil, err
 	}
@@ -543,6 +568,69 @@ func (c *RPCClient) EventLeadup(eventID int) (*EventLeadup, error) {
 		return nil, nil
 	}
 	return &lu, nil
+}
+
+func (c *RPCClient) MitreCatalog() ([]MitreCatalogItem, error) {
+	var out []MitreCatalogItem
+	err := c.callInto("mitre_catalog", nil, &out)
+	return out, err
+}
+
+func (c *RPCClient) UpdateEvent(eventID int, triageStatus, severityOverride, mitreOverride, notes, host, source string) (*EventDetail, error) {
+	var det EventDetail
+	err := c.callInto("update_event", map[string]any{
+		"event_id":          eventID,
+		"triage_status":     triageStatus,
+		"severity_override": severityOverride,
+		"mitre_override":    mitreOverride,
+		"notes":             notes,
+		"host":              host,
+		"source":            source,
+	}, &det)
+	if err != nil {
+		return nil, err
+	}
+	if det.Event.ID == 0 {
+		return nil, nil
+	}
+	return &det, nil
+}
+
+func (c *RPCClient) UpdateEventMitre(eventID int, mitreOverride string) (*EventDetail, error) {
+	var det EventDetail
+	err := c.callInto("update_event", map[string]any{
+		"event_id":       eventID,
+		"mitre_override": mitreOverride,
+	}, &det)
+	if err != nil {
+		return nil, err
+	}
+	if det.Event.ID == 0 {
+		return nil, nil
+	}
+	return &det, nil
+}
+
+func (c *RPCClient) SetEventsTriage(eventIDs []int, triageStatus string) (int, error) {
+	var res struct {
+		Updated int `json:"updated"`
+	}
+	err := c.callInto("set_events_triage", map[string]any{
+		"event_ids":     eventIDs,
+		"triage_status": triageStatus,
+	}, &res)
+	return res.Updated, err
+}
+
+func (c *RPCClient) SetEventsVerified(eventIDs []int, verified bool) (int, error) {
+	var res struct {
+		Updated int `json:"updated"`
+	}
+	err := c.callInto("set_events_verified", map[string]any{
+		"event_ids": eventIDs,
+		"verified":  verified,
+	}, &res)
+	return res.Updated, err
 }
 
 func (c *RPCClient) EventDetail(eventID int) (*EventDetail, error) {
@@ -580,37 +668,64 @@ func (c *RPCClient) ExportRebuiltFiles(outDir string, hosts, selectedKeys []stri
 	return res, err
 }
 
-func (c *RPCClient) ExportExtract(scope, format, path, title string, eventID int, eventIDs []int, nodeID int, hosts []string, includeDecoded bool) (ExtractResult, error) {
+type ExtractOptions struct {
+	Scope          string
+	Format         string
+	Path           string
+	Title          string
+	EventID        int
+	EventIDs       []int
+	NodeID         int
+	Hosts          []string
+	IncludeDecoded bool
+	IncludeCards   bool
+	IncludeTable   bool
+	IncludeMitre   bool
+	IncludeNotes   bool
+	VerifiedOnly   bool
+	CSVColumns     []string
+}
+
+func (c *RPCClient) ExportExtract(opts ExtractOptions) (ExtractResult, error) {
 	params := map[string]any{
-		"scope":           scope,
-		"format":          format,
-		"path":            path,
-		"title":           title,
-		"include_decoded": includeDecoded,
+		"scope":           opts.Scope,
+		"format":          opts.Format,
+		"path":            opts.Path,
+		"title":           opts.Title,
+		"include_decoded": opts.IncludeDecoded,
+		"include_cards":   opts.IncludeCards,
+		"include_table":   opts.IncludeTable,
+		"include_mitre":   opts.IncludeMitre,
+		"include_notes":   opts.IncludeNotes,
+		"verified_only":   opts.VerifiedOnly,
 	}
-	if eventID > 0 {
-		params["event_id"] = eventID
+	if opts.EventID > 0 {
+		params["event_id"] = opts.EventID
 	}
-	if nodeID > 0 {
-		params["node_id"] = nodeID
+	if opts.NodeID > 0 {
+		params["node_id"] = opts.NodeID
 	}
-	if len(eventIDs) > 0 {
-		params["event_ids"] = eventIDs
+	if len(opts.EventIDs) > 0 {
+		params["event_ids"] = opts.EventIDs
 	}
-	if len(hosts) > 0 {
-		params["hosts"] = hosts
+	if len(opts.Hosts) > 0 {
+		params["hosts"] = opts.Hosts
+	}
+	if len(opts.CSVColumns) > 0 {
+		params["csv_columns"] = opts.CSVColumns
 	}
 	var res ExtractResult
 	err := c.callInto("export_extract", params, &res)
 	return res, err
 }
 
-func (c *RPCClient) ExportIOCs(iocTypes, path string, unique, findingsOnly bool, mitreFilter, query string, hosts []string, includeDecoded bool) (IOCExtractResult, error) {
+func (c *RPCClient) ExportIOCs(iocTypes, path string, unique, findingsOnly, verifiedOnly bool, mitreFilter, query string, hosts []string, includeDecoded bool, csvColumns []string) (IOCExtractResult, error) {
 	params := map[string]any{
 		"ioc_types":       iocTypes,
 		"path":            path,
 		"unique":          unique,
 		"findings_only":   findingsOnly,
+		"verified_only":   verifiedOnly,
 		"include_decoded": includeDecoded,
 	}
 	if mitreFilter != "" {
@@ -621,6 +736,9 @@ func (c *RPCClient) ExportIOCs(iocTypes, path string, unique, findingsOnly bool,
 	}
 	if len(hosts) > 0 {
 		params["hosts"] = hosts
+	}
+	if len(csvColumns) > 0 {
+		params["csv_columns"] = csvColumns
 	}
 	var res IOCExtractResult
 	err := c.callInto("export_iocs", params, &res)

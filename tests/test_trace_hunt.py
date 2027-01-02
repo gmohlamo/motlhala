@@ -1429,6 +1429,60 @@ class TestTraceHunt(unittest.TestCase):
             with open(os.path.join(tmp, md_entry["exported_path"]), "r", encoding="utf-8") as fh:
                 self.assertEqual(fh.read(), expected_md.decode("utf-8"))
 
+    def test_file_rebuild_prefixed_csv_syslog_and_json_logs(self) -> None:
+        from motlhala import trace_rebuild
+
+        b64_ok = base64.b64encode(b"embedded_b64_ok\n").decode("ascii")
+        events = [
+            trace_rules.TraceEvent(
+                event_id=1,
+                ts="2026-12-13 10:00:00",
+                ts_epoch=1001.0,
+                host="web01",
+                source="csv",
+                file="edr.csv",
+                line_no=1,
+                text="ts=2026-12-13 | user=root | detail=echo 'csv_ok' > /tmp/csv_out.md | host=web01",
+            ),
+            trace_rules.TraceEvent(
+                event_id=2,
+                ts="2026-12-13 10:01:00",
+                ts_epoch=1002.0,
+                host="web01",
+                source="syslog",
+                file="auth.log",
+                line_no=1,
+                text="Dec 13 10:01:00 web01 sudo[99]: COMMAND=echo 'sys_ok' > /tmp/sys.md",
+            ),
+            trace_rules.TraceEvent(
+                event_id=3,
+                ts="2026-12-13 10:02:00",
+                ts_epoch=1003.0,
+                host="web01",
+                source="audit",
+                file="audit.jsonl",
+                line_no=1,
+                text='{"cmd": "echo \'json_ok\' > /tmp/j.json", "user": "www-data"}',
+            ),
+            trace_rules.TraceEvent(
+                event_id=4,
+                ts="2026-12-13 10:03:00",
+                ts_epoch=1004.0,
+                host="web01",
+                source="edr",
+                file="edr.log",
+                line_no=1,
+                text=f"2026-12-13 10:03:00 web01 edr[42]: cmd=echo {b64_ok} | base64 -d > /tmp/b64_pref.txt",
+            ),
+        ]
+        rebuilt = trace_rebuild.reconstruct_files(events)
+        by_path = {rf.path: rf for rf in rebuilt}
+        self.assertEqual(by_path["/tmp/csv_out.md"].content_bytes, b"csv_ok\n")
+        self.assertEqual(by_path["/tmp/sys.md"].content_bytes, b"sys_ok\n")
+        self.assertEqual(by_path["/tmp/j.json"].content_bytes, b"json_ok\n")
+        self.assertEqual(by_path["/tmp/b64_pref.txt"].content_bytes, b"embedded_b64_ok\n")
+        self.assertEqual(by_path["/tmp/b64_pref.txt"].write_count, 1)
+
 
 
 if __name__ == "__main__":

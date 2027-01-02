@@ -54,6 +54,11 @@ _CATEGORY_TACTIC: Dict[str, str] = {
 
 # Mapping: ATT&CK ID -> (Official Technique Name, Primary Enterprise Tactic)
 ATTACK_TECHNIQUES: Dict[str, Tuple[str, str]] = {
+    # Reconnaissance
+    "T1592": ("Gather Victim Host Information", "Reconnaissance"),
+    "T1595": ("Active Scanning", "Reconnaissance"),
+    # Initial Access
+    "T1190": ("Exploit Public-Facing Application", "Initial Access"),
     # Credential Access & OS Dumping
     "T1003": ("OS Credential Dumping", "Credential Access"),
     "T1003.001": ("LSASS Memory", "Credential Access"),
@@ -86,9 +91,12 @@ ATTACK_TECHNIQUES: Dict[str, Tuple[str, str]] = {
     "T1560": ("Archive Collected Data", "Collection"),
     "T1560.001": ("Archive via Utility", "Collection"),
     # Discovery
+    "T1007": ("System Service Discovery", "Discovery"),
+    "T1012": ("Query Registry", "Discovery"),
     "T1016": ("System Network Configuration Discovery", "Discovery"),
     "T1018": ("Remote System Discovery", "Discovery"),
     "T1033": ("System Owner/User Discovery", "Discovery"),
+    "T1040": ("Network Sniffing", "Discovery"),
     "T1046": ("Network Service Discovery", "Discovery"),
     "T1049": ("System Network Connections Discovery", "Discovery"),
     "T1057": ("Process Discovery", "Discovery"),
@@ -125,6 +133,7 @@ ATTACK_TECHNIQUES: Dict[str, Tuple[str, str]] = {
     "T1059.004": ("Unix Shell", "Execution"),
     "T1059.005": ("Visual Basic", "Execution"),
     "T1059.007": ("JavaScript", "Execution"),
+    "T1204": ("User Execution", "Execution"),
     "T1569": ("System Services", "Execution"),
     "T1569.002": ("Service Execution", "Execution"),
     "T1609": ("Container Administration Command", "Execution"),
@@ -169,6 +178,7 @@ ATTACK_TECHNIQUES: Dict[str, Tuple[str, str]] = {
     "T1036": ("Masquerading", "Defense Evasion"),
     "T1036.003": ("Rename Legitimate Utilities", "Defense Evasion"),
     "T1036.005": ("Match Legitimate Resource Name or Location", "Defense Evasion"),
+    "T1055": ("Process Injection", "Defense Evasion"),
     "T1070": ("Indicator Removal", "Defense Evasion"),
     "T1070.001": ("Clear Windows Event Logs", "Defense Evasion"),
     "T1070.002": ("Clear Linux or Mac System Logs", "Defense Evasion"),
@@ -188,6 +198,8 @@ ATTACK_TECHNIQUES: Dict[str, Tuple[str, str]] = {
     "T1218.011": ("Rundll32", "Defense Evasion"),
     "T1220": ("XSL Script Processing", "Defense Evasion"),
     "T1222": ("File and Directory Permissions Modification", "Defense Evasion"),
+    "T1497": ("Virtualization/Sandbox Evasion", "Defense Evasion"),
+    "T1497.001": ("System Checks", "Defense Evasion"),
     "T1553": ("Subvert Trust Controls", "Defense Evasion"),
     "T1553.001": ("Gatekeeper Bypass", "Defense Evasion"),
     "T1562": ("Impair Defenses", "Defense Evasion"),
@@ -206,6 +218,7 @@ ATTACK_TECHNIQUES: Dict[str, Tuple[str, str]] = {
     "T1105": ("Ingress Tool Transfer", "Command and Control"),
     "T1572": ("Protocol Tunneling", "Command and Control"),
     # Exfiltration
+    "T1020": ("Automated Exfiltration", "Exfiltration"),
     "T1048": ("Exfiltration Over Alternative Protocol", "Exfiltration"),
     "T1048.003": ("Exfiltration Over Unencrypted Non-C2 Protocol", "Exfiltration"),
     "T1567": ("Exfiltration Over Web Service", "Exfiltration"),
@@ -241,6 +254,63 @@ def categories_for_tactic(tactic: str) -> Tuple[str, ...]:
     if not target:
         return ()
     return tuple(sorted(cat for cat, tac in _CATEGORY_TACTIC.items() if tac.lower() == target))
+
+
+_TACTIC_TO_CATEGORY: Dict[str, str] = {
+    "reconnaissance": "reconnaissance",
+    "resource development": "resource_development",
+    "initial access": "initial_access",
+    "execution": "execution",
+    "persistence": "persistence",
+    "privilege escalation": "privilege_escalation",
+    "defense evasion": "defense_evasion",
+    "credential access": "credential_access",
+    "discovery": "discovery",
+    "lateral movement": "lateral_movement",
+    "collection": "collection",
+    "command and control": "command_and_control",
+    "exfiltration": "exfiltration",
+    "impact": "impact",
+}
+
+
+def tactic_to_category(tactic: str) -> str:
+    """Map an Enterprise ATT&CK tactic name to a canonical motlhala rule category."""
+    return _TACTIC_TO_CATEGORY.get((tactic or "").strip().lower(), "other")
+
+
+def parse_attack_override(raw: str) -> Tuple[str, ...]:
+    """Validate and normalize comma/space-separated ATT&CK IDs for manual event overrides."""
+    seen: set[str] = set()
+    out: List[str] = []
+    for tok in re.split(r"[,\s]+", (raw or "").strip()):
+        if not tok:
+            continue
+        if not is_attack_id(tok):
+            raise ValueError(
+                f"Invalid MITRE ATT&CK ID {tok!r} (expected format like T1518.001 or T1082)"
+            )
+        up = tok.upper()
+        if up not in seen:
+            seen.add(up)
+            out.append(up)
+    return tuple(out)
+
+
+def list_attack_catalog() -> List[Dict[str, str]]:
+    """Return the full ATT&CK technique catalog ordered by kill-chain tactic then ID."""
+    items = [
+        {
+            "id": tid,
+            "name": name,
+            "tactic": tactic,
+            "category": tactic_to_category(tactic),
+            "url": technique_url(tid),
+        }
+        for tid, (name, tactic) in ATTACK_TECHNIQUES.items()
+    ]
+    items.sort(key=lambda r: (tactic_rank(r["tactic"]), r["id"]))
+    return items
 
 
 def technique_url(tech_id: str) -> str:

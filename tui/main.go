@@ -41,6 +41,8 @@ type rpcCmd struct {
 	evQuery      string
 	mitreFilter  string
 	findingsOnly bool
+	includeNoise bool
+	verifiedOnly bool
 	keepEventID  int
 
 	// cmdFindPaths
@@ -94,10 +96,29 @@ type rpcResult struct {
 	err error
 }
 
+type leadupReq struct {
+	eventID      int
+	includeNoise bool
+}
+
 type rpcQueues struct {
 	detailReqCh chan int
-	leadupReqCh chan int
+	leadupReqCh chan leadupReq
 	cmdReqCh    chan rpcCmd
+}
+
+func enqueueLatestLeadup(ch chan leadupReq, req leadupReq) {
+	if ch == nil {
+		return
+	}
+	select {
+	case <-ch:
+	default:
+	}
+	select {
+	case ch <- req:
+	default:
+	}
 }
 
 func enqueueLatestInt(ch chan int, val int) {
@@ -203,7 +224,7 @@ func (a *AppState) requestLeadupForEventID(eventID int, q *rpcQueues) {
 	}
 	a.LoadingLeadupID = eventID
 	if q != nil {
-		enqueueLatestInt(q.leadupReqCh, eventID)
+		enqueueLatestLeadup(q.leadupReqCh, leadupReq{eventID: eventID, includeNoise: a.ShowNoise})
 	}
 }
 
@@ -246,6 +267,8 @@ func (a *AppState) requestEventsRefresh(q *rpcQueues, keepEventID int) {
 			hosts:        append([]string(nil), a.FocusHosts...),
 			mitreFilter:  a.MitreFilter,
 			findingsOnly: a.FindingsOnly,
+			includeNoise: a.ShowNoise,
+			verifiedOnly: a.VerifiedOnly,
 			keepEventID:  keepEventID,
 			limit:        defaultEventLimit,
 		})
@@ -296,41 +319,175 @@ func (a *AppState) jumpToEventID(targetEventID int, pushHistory bool, q *rpcQueu
 	a.requestLeadupForEventID(targetEventID, q)
 }
 
-func (a *AppState) openExtractModal() {
-	scope := "case"
-	outPath := "motlhala_case.typ"
-	hint := "Scope: leadup|pinned|node_traces|case  Fmt: typst|csv|md|json  B64: y/n"
-	titleDefault := "Motlhala Case Extract"
-	if len(a.PinnedEvents) > 0 {
-		scope = "pinned"
-		outPath = "motlhala_pinned.typ"
-		titleDefault = fmt.Sprintf("Pinned Events (%d)", len(a.PinnedEvents))
-	} else if a.ActiveView == ViewGraph && a.InspectorTab == TabTraces && a.Detail != nil && len(a.Detail.Traces) > 0 {
-		scope = "node_traces"
-		safeLbl := strings.ReplaceAll(strings.ReplaceAll(a.Detail.Node.Label, "/", "_"), " ", "_")
-		outPath = fmt.Sprintf("traces_%s.typ", safeLbl)
-		titleDefault = fmt.Sprintf("Traces for %s", a.Detail.Node.NodeKey)
-	} else if a.ActiveView == ViewEvents && a.Leadup != nil {
-		scope = "leadup"
-		outPath = fmt.Sprintf("trace_event_%d.typ", a.Leadup.Target.ID)
-		titleDefault = fmt.Sprintf("Event #%d Lead-Up Trace", a.Leadup.Target.ID)
+func editTextWithCursor(val string, cursor int, ke KeyEvent) (string, int, bool) {
+	r := []rune(val)
+	cur := clampCursor(val, cursor)
+	switch ke.Kind {
+	case KeyLeft:
+		if cur > 0 {
+			cur--
+		}
+		return val, cur, true
+	case KeyRight:
+		if cur < len(r) {
+			cur++
+		}
+		return val, cur, true
+	case KeyHome, KeyCtrlA:
+		return val, 0, true
+	case KeyEnd, KeyCtrlE:
+		return val, len(r), true
+	case KeyBackspace:
+		if cur > 0 {
+			r = append(r[:cur-1], r[cur:]...)
+			return string(r), cur - 1, true
+		}
+		return val, cur, true
+	case KeyDelete:
+		if cur < len(r) {
+			r = append(r[:cur], r[cur+1:]...)
+			return string(r), cur, true
+		}
+		return val, cur, true
+	case KeyCtrlU:
+		if cur > 0 {
+			r = r[cur:]
+			return string(r), 0, true
+		}
+		return val, cur, true
+	case KeyCtrlK:
+		if cur < len(r) {
+			r = r[:cur]
+			return string(r), cur, true
+		}
+		return val, cur, true
+	case KeyRune:
+		if ke.Rune >= 32 {
+			r = append(r[:cur], append([]rune{ke.Rune}, r[cur:]...)...)
+			return string(r), cur + 1, true
+		}
 	}
-	b64Val := "n"
-	if a.ShowDecoded {
-		b64Val = "y"
+	return val, cur, false
+}
+
+var knownExtractExts = []string{".pdf", ".typ", ".markdown", ".md", ".csv", ".json"}
+
+func replaceExtractExt(path, newExt string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return "motlhala_extract" + newExt
 	}
+	low := strings.ToLower(trimmed)
+	for _, ext := range knownExtractExts {
+		if strings.HasSuffix(low, ext) {
+			return trimmed[:len(trimmed)-len(ext)] + newExt
+		}
+	}
+	return trimmed + newExt
+}
+
+func (a *AppState) defaultExtractStemAndTitle(scope string) (string, string) {
+	switch scope {
+	case "pinned":
+		return "motlhala_pinned", fmt.Sprintf("Pinned Events (%d)", len(a.PinnedEvents))
+	case "node_traces":
+		if a.Detail != nil {
+			safeLbl := strings.ReplaceAll(strings.ReplaceAll(a.Detail.Node.Label, "/", "_"), " ", "_")
+			return fmt.Sprintf("traces_%s", safeLbl), fmt.Sprintf("Traces for %s", a.Detail.Node.NodeKey)
+		}
+		return "motlhala_traces", "Node Traces Extract"
+	case "leadup":
+		if a.Leadup != nil {
+			return fmt.Sprintf("trace_event_%d", a.Leadup.Target.ID), fmt.Sprintf("Event #%d Lead-Up Trace", a.Leadup.Target.ID)
+		}
+		if len(a.Events) > 0 && a.SelectedEventIdx < len(a.Events) {
+			ev := a.Events[a.SelectedEventIdx]
+			return fmt.Sprintf("trace_event_%d", ev.ID), fmt.Sprintf("Event #%d Lead-Up Trace", ev.ID)
+		}
+		return "motlhala_leadup", "Event Lead-Up Trace"
+	default:
+		return "motlhala_case", "Motlhala Case Extract"
+	}
+}
+
+func (a *AppState) openCSVColumnsModal(schema string, returnTo ModalKind) {
+	defs := defaultCSVColumnsForSchema(schema)
+	var items []csvColItem
+	if saved := a.CSVColSelections[schema]; len(saved) > 0 {
+		items = make([]csvColItem, len(saved))
+		copy(items, saved)
+	} else {
+		items = make([]csvColItem, len(defs))
+		for i, name := range defs {
+			items[i] = csvColItem{Name: name, Enabled: true}
+		}
+	}
+	a.CSVColPickerSchema = schema
+	a.CSVColPickerReturn = returnTo
+	a.CSVColPickerItems = items
+	a.CSVColPickerIdx = 0
+	a.CSVColPickerScroll = 0
+	a.Modal = &ModalState{
+		Kind:  ModalCSVColumns,
+		Title: "CSV Columns — Select & Order",
+	}
+}
+
+func (a *AppState) reopenExtractModal() {
 	a.Modal = &ModalState{
 		Kind:  ModalExtract,
-		Title: "Extract Copyable Report / CSV",
-		Fields: []FormField{
-			{Label: "Scope", Value: scope},
-			{Label: "Format", Value: "typst"},
-			{Label: "Path", Value: outPath},
-			{Label: "Title", Value: titleDefault},
-			{Label: "Decode B64", Value: b64Val},
-		},
-		ActiveIdx: 1,
-		Hint:      hint,
+		Title: "Extract Findings & Report",
+	}
+}
+
+func (a *AppState) reopenIOCExtractModal() {
+	a.Modal = &ModalState{
+		Kind:  ModalIOCExtract,
+		Title: "Extract Evidence / IOCs to CSV",
+	}
+}
+
+func (a *AppState) returnFromCSVColumnsModal() {
+	switch a.CSVColPickerReturn {
+	case ModalIOCExtract:
+		a.reopenIOCExtractModal()
+	default:
+		a.reopenExtractModal()
+	}
+}
+
+func (a *AppState) openExtractModal() {
+	scopeIdx := 3 // "case"
+	if len(a.PinnedEvents) > 0 {
+		scopeIdx = 1 // "pinned"
+	} else if a.ActiveView == ViewGraph && a.InspectorTab == TabTraces && a.Detail != nil && len(a.Detail.Traces) > 0 {
+		scopeIdx = 2 // "node_traces"
+	} else if a.ActiveView == ViewEvents && (a.Leadup != nil || len(a.Events) > 0) {
+		scopeIdx = 0 // "leadup"
+	}
+	formatIdx := 0 // "pdf"
+	stem, titleDefault := a.defaultExtractStemAndTitle(extractScopeOptions[scopeIdx].key)
+	outPath := stem + extractFormatOptions[formatIdx].ext
+
+	a.ExtractRowIdx = 1
+	a.ExtractScopeIdx = scopeIdx
+	a.ExtractFormatIdx = formatIdx
+	a.ExtractPath = outPath
+	a.ExtractPathCursor = len([]rune(outPath))
+	a.ExtractPathCustom = false
+	a.ExtractTitle = titleDefault
+	a.ExtractTitleCursor = len([]rune(titleDefault))
+	a.ExtractTitleCustom = false
+	a.ExtractIncludeCards = true
+	a.ExtractIncludeTable = true
+	a.ExtractIncludeDecoded = a.ShowDecoded
+	a.ExtractIncludeMitre = true
+	a.ExtractIncludeNotes = true
+	a.ExtractVerifiedOnly = a.VerifiedOnly
+
+	a.Modal = &ModalState{
+		Kind:  ModalExtract,
+		Title: "Extract Findings & Report",
 	}
 }
 
@@ -347,6 +504,7 @@ func (a *AppState) openIOCExtractModal() {
 	a.IOCPickerPath = outPath
 	a.IOCPickerUnique = false
 	a.IOCPickerFindingsOnly = a.FindingsOnly
+	a.IOCPickerVerifiedOnly = a.VerifiedOnly
 	a.IOCPickerDecodeB64 = a.ShowDecoded
 	a.IOCPickerEditingPath = false
 	a.Modal = &ModalState{
@@ -424,6 +582,219 @@ func (a *AppState) openEventDetailModal(rpc *RPCClient, eventID int) {
 		Kind:  ModalEventDetail,
 		Title: fmt.Sprintf("Event #%d Detail", det.Event.ID),
 	}
+}
+
+func (a *AppState) focusedEventID() int {
+	if a.ActiveView != ViewEvents {
+		return 0
+	}
+	if a.FocusPane == PaneLeadup && a.Leadup != nil && a.LeadupSelIdx >= 0 && a.LeadupSelIdx < len(a.Leadup.Steps) {
+		return a.Leadup.Steps[a.LeadupSelIdx].EventID
+	}
+	if len(a.Events) > 0 && a.SelectedEventIdx >= 0 && a.SelectedEventIdx < len(a.Events) {
+		return a.Events[a.SelectedEventIdx].ID
+	}
+	return 0
+}
+
+func (a *AppState) openEditEventModal(rpc *RPCClient, eventID int) {
+	if eventID <= 0 {
+		return
+	}
+	var ev EventListItem
+	found := false
+	if rpc != nil {
+		if det, err := rpc.EventDetail(eventID); err == nil && det != nil {
+			ev = det.Event
+			found = true
+		}
+	}
+	if !found && a.EventDetail != nil && a.EventDetail.Event.ID == eventID {
+		ev = a.EventDetail.Event
+		found = true
+	}
+	if !found {
+		for _, item := range a.Events {
+			if item.ID == eventID {
+				ev = item
+				found = true
+				break
+			}
+		}
+	}
+	if !found {
+		a.StatusMsg = fmt.Sprintf("Event #%d not found", eventID)
+		return
+	}
+	statusVal := ev.TriageStatus
+	if statusVal == "" {
+		statusVal = "active"
+	}
+	a.EditEventID = eventID
+	a.Modal = &ModalState{
+		Kind:  ModalEditEvent,
+		Title: fmt.Sprintf("Edit Event #%d Attributes", eventID),
+		Fields: []FormField{
+			{Label: "Status", Value: statusVal},
+			{Label: "Severity", Value: ev.SeverityOverride},
+			{Label: "Marker", Value: ev.MitreOverride},
+			{Label: "Host", Value: ev.Host},
+			{Label: "Source", Value: ev.Source},
+			{Label: "Notes", Value: ev.Notes},
+		},
+		ActiveIdx: 0,
+		Hint:      "Status: active|noise|suspicious|confirmed  Marker: T1518.001 (blank=auto)",
+	}
+}
+
+func (a *AppState) openMitrePickerModal(rpc *RPCClient, eventID int, returnDetail bool) {
+	if eventID <= 0 {
+		return
+	}
+	if len(a.MitreCatalog) == 0 && rpc != nil {
+		cat, err := rpc.MitreCatalog()
+		if err != nil {
+			a.StatusMsg = "Error loading MITRE catalog: " + err.Error()
+			return
+		}
+		a.MitreCatalog = cat
+	}
+	checks := make(map[string]bool)
+	existing := ""
+	if a.EventDetail != nil && a.EventDetail.Event.ID == eventID {
+		existing = a.EventDetail.Event.MitreOverride
+	} else {
+		for _, item := range a.Events {
+			if item.ID == eventID {
+				existing = item.MitreOverride
+				break
+			}
+		}
+	}
+	for _, tok := range strings.Split(existing, ",") {
+		if c := strings.ToUpper(strings.TrimSpace(tok)); c != "" {
+			checks[c] = true
+		}
+	}
+	a.MitrePickerEventID = eventID
+	a.MitrePickerQuery = ""
+	a.MitrePickerIdx = 0
+	a.MitrePickerScroll = 0
+	a.MitrePickerChecks = checks
+	a.MitrePickerReturnDetail = returnDetail
+	a.Modal = &ModalState{
+		Kind:  ModalMitrePicker,
+		Title: fmt.Sprintf("Change Marker — Event #%d", eventID),
+	}
+}
+
+func (a *AppState) toggleNoiseForSelection(rpc *RPCClient, q *rpcQueues) {
+	if rpc == nil {
+		return
+	}
+	if a.ActiveView == ViewEvents && len(a.PinnedEvents) > 0 {
+		var ids []int
+		for id, on := range a.PinnedEvents {
+			if on && id > 0 {
+				ids = append(ids, id)
+			}
+		}
+		sort.Ints(ids)
+		if len(ids) > 0 {
+			cnt, err := rpc.SetEventsTriage(ids, "noise")
+			if err != nil {
+				a.StatusMsg = "Noise update error: " + err.Error()
+				return
+			}
+			a.PinnedEvents = make(map[int]bool)
+			a.StatusMsg = fmt.Sprintf("Marked %d pinned event(s) as noise (excluded from exports)", cnt)
+			a.requestEventsRefresh(q, 0)
+			a.requestRefresh(q, 0)
+			a.requestMitreRefresh(q)
+			return
+		}
+	}
+	evID := a.focusedEventID()
+	if evID <= 0 {
+		return
+	}
+	curStatus := "active"
+	if a.FocusPane == PaneLeadup && a.Leadup != nil && a.LeadupSelIdx >= 0 && a.LeadupSelIdx < len(a.Leadup.Steps) {
+		if st := a.Leadup.Steps[a.LeadupSelIdx].TriageStatus; st != "" {
+			curStatus = st
+		}
+	} else if len(a.Events) > 0 && a.SelectedEventIdx >= 0 && a.SelectedEventIdx < len(a.Events) {
+		if st := a.Events[a.SelectedEventIdx].TriageStatus; st != "" {
+			curStatus = st
+		}
+	}
+	nextStatus := "noise"
+	if curStatus == "noise" {
+		nextStatus = "active"
+	}
+	if _, err := rpc.SetEventsTriage([]int{evID}, nextStatus); err != nil {
+		a.StatusMsg = "Noise update error: " + err.Error()
+		return
+	}
+	if nextStatus == "noise" {
+		a.StatusMsg = fmt.Sprintf("Event #%d marked as noise (excluded from exports; press V to view)", evID)
+	} else {
+		a.StatusMsg = fmt.Sprintf("Event #%d restored to active", evID)
+	}
+	a.requestEventsRefresh(q, 0)
+	a.requestRefresh(q, 0)
+	a.requestMitreRefresh(q)
+}
+
+func (a *AppState) toggleVerifiedForSelection(rpc *RPCClient, q *rpcQueues) {
+	if rpc == nil {
+		return
+	}
+	if a.ActiveView == ViewEvents && len(a.PinnedEvents) > 0 {
+		var ids []int
+		for id, on := range a.PinnedEvents {
+			if on && id > 0 {
+				ids = append(ids, id)
+			}
+		}
+		sort.Ints(ids)
+		if len(ids) > 0 {
+			cnt, err := rpc.SetEventsVerified(ids, true)
+			if err != nil {
+				a.StatusMsg = "Verify update error: " + err.Error()
+				return
+			}
+			a.PinnedEvents = make(map[int]bool)
+			a.StatusMsg = fmt.Sprintf("Marked %d pinned event(s) as analyst-verified", cnt)
+			a.requestEventsRefresh(q, 0)
+			a.requestRefresh(q, 0)
+			a.requestMitreRefresh(q)
+			return
+		}
+	}
+	evID := a.focusedEventID()
+	if evID <= 0 {
+		return
+	}
+	curVer := false
+	if a.FocusPane == PaneLeadup && a.Leadup != nil && a.LeadupSelIdx >= 0 && a.LeadupSelIdx < len(a.Leadup.Steps) {
+		curVer = a.Leadup.Steps[a.LeadupSelIdx].Verified
+	} else if len(a.Events) > 0 && a.SelectedEventIdx >= 0 && a.SelectedEventIdx < len(a.Events) {
+		curVer = a.Events[a.SelectedEventIdx].Verified
+	}
+	nextVer := !curVer
+	if _, err := rpc.SetEventsVerified([]int{evID}, nextVer); err != nil {
+		a.StatusMsg = "Verify update error: " + err.Error()
+		return
+	}
+	if nextVer {
+		a.StatusMsg = fmt.Sprintf("Event #%d marked as analyst-verified", evID)
+	} else {
+		a.StatusMsg = fmt.Sprintf("Event #%d marked as unverified (automated)", evID)
+	}
+	a.requestEventsRefresh(q, evID)
+	a.requestRefresh(q, 0)
+	a.requestMitreRefresh(q)
 }
 
 func (a *AppState) openRebuildModal(rpc *RPCClient) {
@@ -530,6 +901,405 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			case 'i':
 				a.Modal = nil
 				a.openIOCExtractModal()
+			case 'N':
+				if rpc != nil && a.EventDetail != nil {
+					eid := a.EventDetail.Event.ID
+					nextStatus := "noise"
+					if a.EventDetail.Event.TriageStatus == "noise" {
+						nextStatus = "active"
+					}
+					if _, err := rpc.SetEventsTriage([]int{eid}, nextStatus); err != nil {
+						a.StatusMsg = "Noise update error: " + err.Error()
+					} else {
+						a.EventDetail.Event.TriageStatus = nextStatus
+						if nextStatus == "noise" {
+							a.StatusMsg = fmt.Sprintf("Event #%d marked as noise (excluded from exports)", eid)
+							if !a.ShowNoise {
+								a.Modal = nil
+							}
+						} else {
+							a.StatusMsg = fmt.Sprintf("Event #%d restored to active", eid)
+						}
+						a.requestEventsRefresh(q, 0)
+						a.requestRefresh(q, 0)
+						a.requestMitreRefresh(q)
+					}
+				}
+			case 'e':
+				if a.EventDetail != nil {
+					eid := a.EventDetail.Event.ID
+					a.Modal = nil
+					a.openEditEventModal(rpc, eid)
+				}
+			case 'm':
+				if a.EventDetail != nil {
+					a.openMitrePickerModal(rpc, a.EventDetail.Event.ID, true)
+				}
+			case 'v':
+				if rpc != nil && a.EventDetail != nil {
+					eid := a.EventDetail.Event.ID
+					nextVer := !a.EventDetail.Event.Verified
+					if _, err := rpc.SetEventsVerified([]int{eid}, nextVer); err != nil {
+						a.StatusMsg = "Verify update error: " + err.Error()
+					} else {
+						a.EventDetail.Event.Verified = nextVer
+						if nextVer {
+							a.StatusMsg = fmt.Sprintf("Event #%d marked as analyst-verified", eid)
+						} else {
+							a.EventDetail.Event.VerifiedAt = ""
+							a.StatusMsg = fmt.Sprintf("Event #%d marked as unverified (automated)", eid)
+						}
+						a.requestEventsRefresh(q, eid)
+						a.requestRefresh(q, 0)
+						a.requestMitreRefresh(q)
+					}
+				}
+			}
+		}
+		return
+	}
+	if m.Kind == ModalMitrePicker {
+		items := a.filteredMitreCatalog()
+		switch ke.Kind {
+		case KeyEsc:
+			if a.MitrePickerReturnDetail && a.EventDetail != nil {
+				a.Modal = &ModalState{Kind: ModalEventDetail, Title: fmt.Sprintf("Event #%d Detail", a.EventDetail.Event.ID)}
+			} else {
+				a.Modal = nil
+			}
+		case KeyUp:
+			a.MitrePickerIdx = maxInt(0, a.MitrePickerIdx-1)
+		case KeyDown:
+			if len(items) > 0 {
+				a.MitrePickerIdx = minInt(len(items)-1, a.MitrePickerIdx+1)
+			}
+		case KeyPgUp, KeyCtrlU:
+			a.MitrePickerIdx = maxInt(0, a.MitrePickerIdx-10)
+		case KeyPgDn, KeyCtrlD:
+			if len(items) > 0 {
+				a.MitrePickerIdx = minInt(len(items)-1, a.MitrePickerIdx+10)
+			}
+		case KeyHome:
+			a.MitrePickerIdx = 0
+		case KeyEnd:
+			if len(items) > 0 {
+				a.MitrePickerIdx = len(items) - 1
+			}
+		case KeyBackspace:
+			r := []rune(a.MitrePickerQuery)
+			if len(r) > 0 {
+				a.MitrePickerQuery = string(r[:len(r)-1])
+				a.MitrePickerIdx = 0
+				a.MitrePickerScroll = 0
+			}
+		case KeyTab:
+			if len(items) > 0 && a.MitrePickerIdx >= 0 && a.MitrePickerIdx < len(items) {
+				id := items[a.MitrePickerIdx].ID
+				if a.MitrePickerChecks == nil {
+					a.MitrePickerChecks = make(map[string]bool)
+				}
+				if a.MitrePickerChecks[id] {
+					delete(a.MitrePickerChecks, id)
+				} else {
+					a.MitrePickerChecks[id] = true
+				}
+			}
+		case KeyCtrlX:
+			if rpc == nil {
+				a.Modal = nil
+				return
+			}
+			det, err := rpc.UpdateEventMitre(a.MitrePickerEventID, "")
+			if err != nil {
+				a.StatusMsg = "Reset marker error: " + err.Error()
+				return
+			}
+			if det != nil {
+				a.EventDetail = det
+			}
+			a.StatusMsg = fmt.Sprintf("Reset Event #%d marker to auto-detected rules", a.MitrePickerEventID)
+			a.requestEventsRefresh(q, a.MitrePickerEventID)
+			a.requestRefresh(q, 0)
+			a.requestMitreRefresh(q)
+			if a.MitrePickerReturnDetail && a.EventDetail != nil {
+				a.Modal = &ModalState{Kind: ModalEventDetail, Title: fmt.Sprintf("Event #%d Detail", a.EventDetail.Event.ID)}
+			} else {
+				a.Modal = nil
+			}
+		case KeyEnter:
+			var picked []string
+			for _, it := range a.MitreCatalog {
+				if a.MitrePickerChecks[it.ID] {
+					picked = append(picked, it.ID)
+				}
+			}
+			if len(picked) == 0 && len(items) > 0 && a.MitrePickerIdx >= 0 && a.MitrePickerIdx < len(items) {
+				picked = []string{items[a.MitrePickerIdx].ID}
+			}
+			if len(picked) == 0 {
+				a.StatusMsg = "No matching MITRE ATT&CK technique selected"
+				return
+			}
+			ovStr := strings.Join(picked, ",")
+			if rpc == nil {
+				a.StatusMsg = "Selected marker: " + ovStr
+				a.Modal = nil
+				return
+			}
+			det, err := rpc.UpdateEventMitre(a.MitrePickerEventID, ovStr)
+			if err != nil {
+				a.StatusMsg = "Marker update error: " + err.Error()
+				return
+			}
+			if det != nil {
+				a.EventDetail = det
+			}
+			a.StatusMsg = fmt.Sprintf("Updated Event #%d marker -> %s", a.MitrePickerEventID, ovStr)
+			a.requestEventsRefresh(q, a.MitrePickerEventID)
+			a.requestRefresh(q, 0)
+			a.requestMitreRefresh(q)
+			if a.MitrePickerReturnDetail && a.EventDetail != nil {
+				a.Modal = &ModalState{Kind: ModalEventDetail, Title: fmt.Sprintf("Event #%d Detail", a.EventDetail.Event.ID)}
+			} else {
+				a.Modal = nil
+			}
+		case KeyRune:
+			if ke.Rune >= 32 {
+				a.MitrePickerQuery += string(ke.Rune)
+				a.MitrePickerIdx = 0
+				a.MitrePickerScroll = 0
+			}
+		}
+		return
+	}
+	if m.Kind == ModalCSVColumns {
+		n := len(a.CSVColPickerItems)
+		moveItem := func(delta int) {
+			if n < 2 {
+				return
+			}
+			cur := a.CSVColPickerIdx
+			nxt := cur + delta
+			if nxt < 0 || nxt >= n {
+				return
+			}
+			a.CSVColPickerItems[cur], a.CSVColPickerItems[nxt] = a.CSVColPickerItems[nxt], a.CSVColPickerItems[cur]
+			a.CSVColPickerIdx = nxt
+		}
+		switch ke.Kind {
+		case KeyEsc:
+			a.returnFromCSVColumnsModal()
+		case KeyUp:
+			a.CSVColPickerIdx = maxInt(0, a.CSVColPickerIdx-1)
+		case KeyDown:
+			if n > 0 {
+				a.CSVColPickerIdx = minInt(n-1, a.CSVColPickerIdx+1)
+			}
+		case KeyPgUp:
+			moveItem(-1)
+		case KeyPgDn:
+			moveItem(1)
+		case KeyEnter:
+			enabled := 0
+			for _, it := range a.CSVColPickerItems {
+				if it.Enabled {
+					enabled++
+				}
+			}
+			if enabled == 0 {
+				a.StatusMsg = "Select at least one CSV column (Space)"
+				return
+			}
+			if a.CSVColSelections == nil {
+				a.CSVColSelections = make(map[string][]csvColItem)
+			}
+			saved := make([]csvColItem, len(a.CSVColPickerItems))
+			copy(saved, a.CSVColPickerItems)
+			a.CSVColSelections[a.CSVColPickerSchema] = saved
+			a.StatusMsg = fmt.Sprintf("CSV columns saved (%d/%d) for %s", enabled, len(saved), a.CSVColPickerSchema)
+			a.returnFromCSVColumnsModal()
+		case KeyRune:
+			switch ke.Rune {
+			case 'k':
+				a.CSVColPickerIdx = maxInt(0, a.CSVColPickerIdx-1)
+			case 'j':
+				if n > 0 {
+					a.CSVColPickerIdx = minInt(n-1, a.CSVColPickerIdx+1)
+				}
+			case 'K', '[':
+				moveItem(-1)
+			case 'J', ']':
+				moveItem(1)
+			case ' ':
+				if a.CSVColPickerIdx >= 0 && a.CSVColPickerIdx < n {
+					a.CSVColPickerItems[a.CSVColPickerIdx].Enabled = !a.CSVColPickerItems[a.CSVColPickerIdx].Enabled
+				}
+			case 'a':
+				for i := range a.CSVColPickerItems {
+					a.CSVColPickerItems[i].Enabled = true
+				}
+			case 'n':
+				for i := range a.CSVColPickerItems {
+					a.CSVColPickerItems[i].Enabled = false
+				}
+			case 'R', 'r':
+				defs := defaultCSVColumnsForSchema(a.CSVColPickerSchema)
+				a.CSVColPickerItems = make([]csvColItem, len(defs))
+				for i, name := range defs {
+					a.CSVColPickerItems[i] = csvColItem{Name: name, Enabled: true}
+				}
+				a.CSVColPickerIdx = 0
+				a.CSVColPickerScroll = 0
+			}
+		}
+		return
+	}
+	if m.Kind == ModalExtract {
+		isCSV := extractFormatOptions[minInt(maxInt(0, a.ExtractFormatIdx), len(extractFormatOptions)-1)].key == "csv"
+		totalExtractRows := 10
+		if isCSV {
+			totalExtractRows = 11
+		}
+		if a.ExtractRowIdx >= totalExtractRows {
+			a.ExtractRowIdx = totalExtractRows - 1
+		}
+		cycleOpt := func(idx, delta, n int) int {
+			return (idx + delta + n) % n
+		}
+		if ke.Kind == KeyEsc {
+			a.Modal = nil
+			return
+		}
+		if ke.Kind == KeyEnter {
+			if a.ExtractRowIdx == 10 && isCSV {
+				a.openCSVColumnsModal(a.activeCSVSchemaForExtract(), ModalExtract)
+				return
+			}
+			a.submitModal(rpc, q)
+			return
+		}
+		if ke.Kind == KeyTab || ke.Kind == KeyDown {
+			a.ExtractRowIdx = (a.ExtractRowIdx + 1) % totalExtractRows
+			return
+		}
+		if ke.Kind == KeyShiftTab || ke.Kind == KeyUp {
+			a.ExtractRowIdx = (a.ExtractRowIdx - 1 + totalExtractRows) % totalExtractRows
+			return
+		}
+		if isCSV && a.ExtractRowIdx != 2 && a.ExtractRowIdx != 3 && ke.Kind == KeyRune && ke.Rune == 'c' {
+			a.openCSVColumnsModal(a.activeCSVSchemaForExtract(), ModalExtract)
+			return
+		}
+		switch a.ExtractRowIdx {
+		case 0: // Scope chips
+			delta := 0
+			switch ke.Kind {
+			case KeyLeft:
+				delta = -1
+			case KeyRight:
+				delta = 1
+			case KeyRune:
+				switch ke.Rune {
+				case 'h':
+					delta = -1
+				case 'l', ' ':
+					delta = 1
+				case 'j':
+					a.ExtractRowIdx = (a.ExtractRowIdx + 1) % totalExtractRows
+				case 'k':
+					a.ExtractRowIdx = (a.ExtractRowIdx - 1 + totalExtractRows) % totalExtractRows
+				}
+			}
+			if delta != 0 {
+				a.ExtractScopeIdx = cycleOpt(a.ExtractScopeIdx, delta, len(extractScopeOptions))
+				stem, defTitle := a.defaultExtractStemAndTitle(extractScopeOptions[a.ExtractScopeIdx].key)
+				if !a.ExtractPathCustom {
+					a.ExtractPath = stem + extractFormatOptions[a.ExtractFormatIdx].ext
+					a.ExtractPathCursor = len([]rune(a.ExtractPath))
+				}
+				if !a.ExtractTitleCustom {
+					a.ExtractTitle = defTitle
+					a.ExtractTitleCursor = len([]rune(a.ExtractTitle))
+				}
+			}
+		case 1: // Format chips
+			delta := 0
+			switch ke.Kind {
+			case KeyLeft:
+				delta = -1
+			case KeyRight:
+				delta = 1
+			case KeyRune:
+				switch ke.Rune {
+				case 'h':
+					delta = -1
+				case 'l', ' ':
+					delta = 1
+				case 'j':
+					a.ExtractRowIdx = (a.ExtractRowIdx + 1) % totalExtractRows
+				case 'k':
+					a.ExtractRowIdx = (a.ExtractRowIdx - 1 + totalExtractRows) % totalExtractRows
+				}
+			}
+			if delta != 0 {
+				a.ExtractFormatIdx = cycleOpt(a.ExtractFormatIdx, delta, len(extractFormatOptions))
+				newExt := extractFormatOptions[a.ExtractFormatIdx].ext
+				a.ExtractPath = replaceExtractExt(a.ExtractPath, newExt)
+				a.ExtractPathCursor = len([]rune(a.ExtractPath))
+			}
+		case 2: // Path text input with cursor
+			newVal, newCur, changed := editTextWithCursor(a.ExtractPath, a.ExtractPathCursor, ke)
+			if changed {
+				if newVal != a.ExtractPath {
+					a.ExtractPathCustom = true
+				}
+				a.ExtractPath = newVal
+				a.ExtractPathCursor = newCur
+			}
+		case 3: // Title text input with cursor
+			newVal, newCur, changed := editTextWithCursor(a.ExtractTitle, a.ExtractTitleCursor, ke)
+			if changed {
+				if newVal != a.ExtractTitle {
+					a.ExtractTitleCustom = true
+				}
+				a.ExtractTitle = newVal
+				a.ExtractTitleCursor = newCur
+			}
+		case 10: // CSV Columns picker row
+			if ke.Kind == KeyLeft || ke.Kind == KeyRight || (ke.Kind == KeyRune && ke.Rune == ' ') {
+				a.openCSVColumnsModal(a.activeCSVSchemaForExtract(), ModalExtract)
+			} else if ke.Kind == KeyRune {
+				switch ke.Rune {
+				case 'j':
+					a.ExtractRowIdx = (a.ExtractRowIdx + 1) % totalExtractRows
+				case 'k':
+					a.ExtractRowIdx = (a.ExtractRowIdx - 1 + totalExtractRows) % totalExtractRows
+				}
+			}
+		default: // Checkbox rows 4..9
+			toggle := ke.Kind == KeyLeft || ke.Kind == KeyRight || (ke.Kind == KeyRune && ke.Rune == ' ')
+			if toggle {
+				switch a.ExtractRowIdx {
+				case 4:
+					a.ExtractIncludeCards = !a.ExtractIncludeCards
+				case 5:
+					a.ExtractIncludeTable = !a.ExtractIncludeTable
+				case 6:
+					a.ExtractIncludeDecoded = !a.ExtractIncludeDecoded
+				case 7:
+					a.ExtractIncludeMitre = !a.ExtractIncludeMitre
+				case 8:
+					a.ExtractIncludeNotes = !a.ExtractIncludeNotes
+				case 9:
+					a.ExtractVerifiedOnly = !a.ExtractVerifiedOnly
+				}
+			} else if ke.Kind == KeyRune {
+				switch ke.Rune {
+				case 'j':
+					a.ExtractRowIdx = (a.ExtractRowIdx + 1) % totalExtractRows
+				case 'k':
+					a.ExtractRowIdx = (a.ExtractRowIdx - 1 + totalExtractRows) % totalExtractRows
+				}
 			}
 		}
 		return
@@ -539,14 +1309,11 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			switch ke.Kind {
 			case KeyEsc, KeyEnter:
 				a.IOCPickerEditingPath = false
-			case KeyBackspace:
-				r := []rune(a.IOCPickerPath)
-				if len(r) > 0 {
-					a.IOCPickerPath = string(r[:len(r)-1])
-				}
-			case KeyRune:
-				if ke.Rune >= 32 {
-					a.IOCPickerPath += string(ke.Rune)
+			default:
+				newVal, newCur, changed := editTextWithCursor(a.IOCPickerPath, a.IOCPickerPathCursor, ke)
+				if changed {
+					a.IOCPickerPath = newVal
+					a.IOCPickerPathCursor = newCur
 				}
 			}
 			return
@@ -590,10 +1357,15 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				a.IOCPickerUnique = !a.IOCPickerUnique
 			case 'f':
 				a.IOCPickerFindingsOnly = !a.IOCPickerFindingsOnly
+			case 'v':
+				a.IOCPickerVerifiedOnly = !a.IOCPickerVerifiedOnly
 			case 'b':
 				a.IOCPickerDecodeB64 = !a.IOCPickerDecodeB64
 			case 'e':
 				a.IOCPickerEditingPath = true
+				a.IOCPickerPathCursor = len([]rune(a.IOCPickerPath))
+			case 'c':
+				a.openCSVColumnsModal(a.activeCSVSchemaForIOC(), ModalIOCExtract)
 			}
 		case KeyEnter:
 			var picked []string
@@ -610,7 +1382,11 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			if outPath == "" {
 				outPath = "motlhala_iocs.csv"
 			}
-			res, err := rpc.ExportIOCs(strings.Join(picked, ","), outPath, a.IOCPickerUnique, a.IOCPickerFindingsOnly, a.MitreFilter, a.EventQuery, a.FocusHosts, a.IOCPickerDecodeB64)
+			var csvCols []string
+			if cols, isCustom := a.selectedCSVColumns(a.activeCSVSchemaForIOC()); isCustom {
+				csvCols = cols
+			}
+			res, err := rpc.ExportIOCs(strings.Join(picked, ","), outPath, a.IOCPickerUnique, a.IOCPickerFindingsOnly, a.IOCPickerVerifiedOnly, a.MitreFilter, a.EventQuery, a.FocusHosts, a.IOCPickerDecodeB64, csvCols)
 			a.Modal = nil
 			if err != nil {
 				a.StatusMsg = "IOC extract error: " + err.Error()
@@ -625,14 +1401,11 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			switch ke.Kind {
 			case KeyEsc, KeyEnter:
 				a.RebuildEditingDir = false
-			case KeyBackspace:
-				r := []rune(a.RebuildOutDir)
-				if len(r) > 0 {
-					a.RebuildOutDir = string(r[:len(r)-1])
-				}
-			case KeyRune:
-				if ke.Rune >= 32 {
-					a.RebuildOutDir += string(ke.Rune)
+			default:
+				newVal, newCur, changed := editTextWithCursor(a.RebuildOutDir, a.RebuildDirCursor, ke)
+				if changed {
+					a.RebuildOutDir = newVal
+					a.RebuildDirCursor = newCur
 				}
 			}
 			return
@@ -690,6 +1463,7 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				}
 			case 'e':
 				a.RebuildEditingDir = true
+				a.RebuildDirCursor = len([]rune(a.RebuildOutDir))
 			}
 		case KeyEnter:
 			if len(a.RebuiltFiles) == 0 {
@@ -817,20 +1591,21 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			m.ActiveIdx = (m.ActiveIdx - 1 + len(m.Fields)) % len(m.Fields)
 		}
 		return
-	case KeyBackspace:
-		if len(m.Fields) > 0 {
-			r := []rune(m.Fields[m.ActiveIdx].Value)
-			if len(r) > 0 {
-				m.Fields[m.ActiveIdx].Value = string(r[:len(r)-1])
-			}
-		}
-		return
 	case KeyEnter:
 		a.submitModal(rpc, q)
 		return
-	case KeyRune:
-		if len(m.Fields) > 0 && ke.Rune >= 32 {
-			m.Fields[m.ActiveIdx].Value += string(ke.Rune)
+	default:
+		if len(m.Fields) > 0 {
+			f := &m.Fields[m.ActiveIdx]
+			if !f.CursorSet {
+				f.Cursor = len([]rune(f.Value))
+				f.CursorSet = true
+			}
+			newVal, newCur, changed := editTextWithCursor(f.Value, f.Cursor, ke)
+			if changed {
+				f.Value = newVal
+				f.Cursor = newCur
+			}
 		}
 	}
 }
@@ -994,17 +1769,15 @@ func (a *AppState) submitModal(rpc *RPCClient, q *rpcQueues) {
 		a.StatusMsg = "Note saved"
 		a.requestRefresh(q, focusID)
 	case ModalExtract:
-		scope := strings.ToLower(field(0))
-		format := strings.ToLower(field(1))
-		outPath := field(2)
-		title := field(3)
-		includeDecoded := !strings.HasPrefix(strings.ToLower(field(4)), "n")
-		if scope == "" {
-			scope = "leadup"
+		scope := extractScopeOptions[minInt(maxInt(0, a.ExtractScopeIdx), len(extractScopeOptions)-1)].key
+		fmtOpt := extractFormatOptions[minInt(maxInt(0, a.ExtractFormatIdx), len(extractFormatOptions)-1)]
+		format := fmtOpt.key
+		outPath := strings.TrimSpace(a.ExtractPath)
+		if outPath == "" {
+			stem, _ := a.defaultExtractStemAndTitle(scope)
+			outPath = stem + fmtOpt.ext
 		}
-		if format == "" {
-			format = "typst"
-		}
+		title := strings.TrimSpace(a.ExtractTitle)
 		evID := 0
 		if a.Leadup != nil {
 			evID = a.Leadup.Target.ID
@@ -1024,13 +1797,57 @@ func (a *AppState) submitModal(rpc *RPCClient, q *rpcQueues) {
 			}
 			sort.Ints(pinned)
 		}
-		res, err := rpc.ExportExtract(scope, format, outPath, title, evID, pinned, nodeID, a.FocusHosts, includeDecoded)
+		var csvCols []string
+		if format == "csv" {
+			if cols, isCustom := a.selectedCSVColumns(a.activeCSVSchemaForExtract()); isCustom {
+				csvCols = cols
+			}
+		}
+		res, err := rpc.ExportExtract(ExtractOptions{
+			Scope:          scope,
+			Format:         format,
+			Path:           outPath,
+			Title:          title,
+			EventID:        evID,
+			EventIDs:       pinned,
+			NodeID:         nodeID,
+			Hosts:          a.FocusHosts,
+			IncludeDecoded: a.ExtractIncludeDecoded,
+			IncludeCards:   a.ExtractIncludeCards,
+			IncludeTable:   a.ExtractIncludeTable,
+			IncludeMitre:   a.ExtractIncludeMitre,
+			IncludeNotes:   a.ExtractIncludeNotes,
+			VerifiedOnly:   a.ExtractVerifiedOnly,
+			CSVColumns:     csvCols,
+		})
 		a.Modal = nil
 		if err != nil {
 			a.StatusMsg = "Extract error: " + err.Error()
 			return
 		}
-		a.StatusMsg = fmt.Sprintf("Extracted %d item(s) -> %s", res.Count, res.Path)
+		a.StatusMsg = fmt.Sprintf("Extracted %d item(s) [%s] -> %s", res.Count, strings.ToUpper(fmtOpt.label), res.Path)
+	case ModalEditEvent:
+		statusVal := strings.TrimSpace(field(0))
+		sevOv := strings.TrimSpace(field(1))
+		mitreOv := strings.TrimSpace(field(2))
+		hostVal := strings.TrimSpace(field(3))
+		srcVal := strings.TrimSpace(field(4))
+		notesVal := field(5)
+		det, err := rpc.UpdateEvent(a.EditEventID, statusVal, sevOv, mitreOv, notesVal, hostVal, srcVal)
+		if err != nil {
+			a.StatusMsg = "Edit event error: " + err.Error()
+			return
+		}
+		a.Modal = nil
+		if det != nil {
+			a.EventDetail = det
+			a.StatusMsg = fmt.Sprintf("Updated Event #%d [status=%s]", det.Event.ID, det.Event.TriageStatus)
+		} else {
+			a.StatusMsg = fmt.Sprintf("Updated Event #%d", a.EditEventID)
+		}
+		a.requestEventsRefresh(q, a.EditEventID)
+		a.requestRefresh(q, 0)
+		a.requestMitreRefresh(q)
 	case ModalExport:
 		format, outPath := strings.ToLower(field(0)), field(1)
 		if format == "" {
@@ -1308,6 +2125,31 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			a.openHostPickerModal()
 		case 'R':
 			a.openRebuildModal(rpc)
+		case 'N':
+			if a.ActiveView == ViewEvents {
+				a.toggleNoiseForSelection(rpc, q)
+			}
+		case 'V':
+			if a.ActiveView == ViewEvents {
+				a.ShowNoise = !a.ShowNoise
+				if a.ShowNoise {
+					a.StatusMsg = "Showing noise events"
+				} else {
+					a.StatusMsg = "Hiding noise events"
+				}
+				a.requestEventsRefresh(q, 0)
+				a.requestSelectedLeadup(q)
+			}
+		case 'U':
+			if a.ActiveView == ViewEvents {
+				a.VerifiedOnly = !a.VerifiedOnly
+				if a.VerifiedOnly {
+					a.StatusMsg = "Showing verified events only"
+				} else {
+					a.StatusMsg = "Showing verified and automated events"
+				}
+				a.requestEventsRefresh(q, 0)
+			}
 		case 'o':
 			if a.ActiveView == ViewEvents {
 				evID := 0
@@ -1318,6 +2160,12 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				}
 				if evID > 0 {
 					a.openEventDetailModal(rpc, evID)
+				}
+			}
+		case 'm':
+			if a.ActiveView == ViewEvents {
+				if evID := a.focusedEventID(); evID > 0 {
+					a.openMitrePickerModal(rpc, evID, false)
 				}
 			}
 		case 'B':
@@ -1388,7 +2236,11 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				}
 			}
 		case 'e':
-			if a.ActiveView == ViewGraph && a.Detail != nil {
+			if a.ActiveView == ViewEvents {
+				if evID := a.focusedEventID(); evID > 0 {
+					a.openEditEventModal(rpc, evID)
+				}
+			} else if a.ActiveView == ViewGraph && a.Detail != nil {
 				a.Modal = &ModalState{
 					Kind:  ModalAddEdge,
 					Title: "Add Edge from " + a.Detail.Node.Label,
@@ -1404,7 +2256,9 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				}
 			}
 		case 'v':
-			if a.ActiveView == ViewGraph && a.Detail != nil {
+			if a.ActiveView == ViewEvents {
+				a.toggleVerifiedForSelection(rpc, q)
+			} else if a.ActiveView == ViewGraph && a.Detail != nil {
 				a.Modal = &ModalState{
 					Kind:  ModalAddEvent,
 					Title: "Add Event to " + a.Detail.Node.Label,
@@ -1629,7 +2483,7 @@ func main() {
 
 	q := &rpcQueues{
 		detailReqCh: make(chan int, 1),
-		leadupReqCh: make(chan int, 1),
+		leadupReqCh: make(chan leadupReq, 1),
 		cmdReqCh:    make(chan rpcCmd, 8),
 	}
 	rpcResCh := make(chan rpcResult, 16)
@@ -1650,7 +2504,7 @@ func main() {
 			hostsList, _ := rpc.ListHosts()
 			return rpcResult{kind: resRefresh, seq: cmd.seq, summary: sum, nodes: nodes, hosts: hostsList, keepNodeID: cmd.keepNodeID}
 		case cmdListEvents:
-			evRes, err := rpc.ListEvents(cmd.evQuery, "", cmd.hosts, cmd.mitreFilter, cmd.findingsOnly, cmd.limit, 0)
+			evRes, err := rpc.ListEvents(cmd.evQuery, "", cmd.hosts, cmd.mitreFilter, cmd.findingsOnly, cmd.includeNoise, cmd.verifiedOnly, cmd.limit, 0)
 			if err != nil {
 				return rpcResult{kind: resEvents, seq: cmd.seq, err: err}
 			}
@@ -1696,9 +2550,9 @@ func main() {
 				if !sendRes(runCmd(cmd)) {
 					return
 				}
-			case evID := <-q.leadupReqCh:
-				lu, err := rpc.EventLeadup(evID)
-				if !sendRes(rpcResult{kind: resLeadup, eventID: evID, leadup: lu, err: err}) {
+			case lreq := <-q.leadupReqCh:
+				lu, err := rpc.EventLeadup(lreq.eventID, lreq.includeNoise)
+				if !sendRes(rpcResult{kind: resLeadup, eventID: lreq.eventID, leadup: lu, err: err}) {
 					return
 				}
 			case nid := <-q.detailReqCh:

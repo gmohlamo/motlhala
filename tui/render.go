@@ -77,17 +77,22 @@ const (
 	ModalNote
 	ModalExport
 	ModalExtract
+	ModalCSVColumns
 	ModalIOCExtract
 	ModalHostPicker
 	ModalEventDetail
+	ModalEditEvent
+	ModalMitrePicker
 	ModalRebuildFiles
 	ModalConfirmDelete
 	ModalHelp
 )
 
 type FormField struct {
-	Label string
-	Value string
+	Label     string
+	Value     string
+	Cursor    int
+	CursorSet bool
 }
 
 type ModalState struct {
@@ -145,16 +150,28 @@ type AppState struct {
 	HostPickerScroll int
 	HostPickerDraft  map[string]bool
 
-	// Full event detail modal state
-	EventDetail       *EventDetail
-	EventDetailScroll int
+	// Full event detail & noise triage modal state
+	EventDetail             *EventDetail
+	EventDetailScroll       int
+	ShowNoise               bool
+	VerifiedOnly            bool
+	EditEventID             int
+	MitreCatalog            []MitreCatalogItem
+	MitrePickerEventID      int
+	MitrePickerQuery        string
+	MitrePickerIdx          int
+	MitrePickerScroll       int
+	MitrePickerChecks       map[string]bool
+	MitrePickerReturnDetail bool
 
 	// Interactive IOC checkbox picker state
 	IOCPickerIdx          int
 	IOCPickerChecks       map[string]bool
 	IOCPickerPath         string
+	IOCPickerPathCursor   int
 	IOCPickerUnique       bool
 	IOCPickerFindingsOnly bool
+	IOCPickerVerifiedOnly bool
 	IOCPickerDecodeB64    bool
 	IOCPickerEditingPath  bool
 
@@ -164,8 +181,34 @@ type AppState struct {
 	RebuildScroll        int
 	RebuildChecks        map[string]bool
 	RebuildOutDir        string
+	RebuildDirCursor     int
 	RebuildEditingDir    bool
 	RebuildPreviewScroll int
+
+	// Structured Extract modal state
+	ExtractRowIdx         int
+	ExtractScopeIdx       int
+	ExtractFormatIdx      int
+	ExtractPath           string
+	ExtractPathCursor     int
+	ExtractPathCustom     bool
+	ExtractTitle          string
+	ExtractTitleCursor    int
+	ExtractTitleCustom    bool
+	ExtractIncludeCards   bool
+	ExtractIncludeTable   bool
+	ExtractIncludeDecoded bool
+	ExtractIncludeMitre   bool
+	ExtractIncludeNotes   bool
+	ExtractVerifiedOnly   bool
+
+	// Select & order CSV column picker state
+	CSVColSelections   map[string][]csvColItem
+	CSVColPickerSchema string
+	CSVColPickerReturn ModalKind
+	CSVColPickerItems  []csvColItem
+	CSVColPickerIdx    int
+	CSVColPickerScroll int
 
 	// Graph explorer view state
 	Nodes           []Node
@@ -1021,6 +1064,16 @@ func renderEventsView(a *AppState, w, bodyH int) []string {
 	if a.FindingsOnly {
 		tags = append(tags, "FINDINGS")
 	}
+	if a.VerifiedOnly {
+		tags = append(tags, "VERIFIED")
+	} else if a.Summary.VerifiedCount > 0 {
+		tags = append(tags, fmt.Sprintf("VER:%d", a.Summary.VerifiedCount))
+	}
+	if a.ShowNoise {
+		tags = append(tags, fmt.Sprintf("+NOISE(%d)", a.Summary.NoiseCount))
+	} else if a.Summary.NoiseCount > 0 {
+		tags = append(tags, fmt.Sprintf("NOISE:hidden(%d)", a.Summary.NoiseCount))
+	}
 	if a.MitreFilter != "" {
 		tags = append(tags, "ATT&CK:"+a.MitreFilter)
 	}
@@ -1082,6 +1135,18 @@ func renderEventsView(a *AppState, w, bodyH int) []string {
 					ruleOrSrc = "[" + firstID + "] " + ruleOrSrc
 				}
 			}
+			isNoise := ev.TriageStatus == "noise"
+			switch ev.TriageStatus {
+			case "noise":
+				ruleOrSrc = "[NOISE] " + ruleOrSrc
+			case "confirmed":
+				ruleOrSrc = "[CONF] " + ruleOrSrc
+			case "suspicious":
+				ruleOrSrc = "[SUSP] " + ruleOrSrc
+			}
+			if ev.Verified {
+				ruleOrSrc = "[VER] " + ruleOrSrc
+			}
 			hostS := padRunes(emptyDash(ev.Host), 12)
 			tsS := padRunes(shortTS(ev.TS), 19)
 			rsS := padRunes(ruleOrSrc, 18)
@@ -1093,6 +1158,9 @@ func renderEventsView(a *AppState, w, bodyH int) []string {
 				}
 				line := fmt.Sprintf("%s%s %s  %s  %s  %s  %s", selMark, pinMark, tsS, hostS, badge, rsS, txtS)
 				evBody = append(evBody, bg+padRunes(line, innerW)+ansiReset)
+			} else if isNoise {
+				line := fmt.Sprintf(" %s %s  %s  %s  %s  %s", pinMark, tsS, hostS, badge, rsS, txtS)
+				evBody = append(evBody, ansiMuted+padRunes(line, innerW)+ansiReset)
 			} else {
 				pinCol := ansiGreen
 				if pinMark == " " {
@@ -1149,6 +1217,9 @@ func renderEventsView(a *AppState, w, bodyH int) []string {
 				reasonTag = "★ TARGET"
 			} else if st.DecodedText != "" {
 				reasonTag = "[B64] " + reasonTag
+			}
+			if st.Verified {
+				reasonTag = "[VER] " + reasonTag
 			}
 			tagS := padRunes(reasonTag, 18)
 			tsS := padRunes(shortTS(st.TS), 19)
@@ -1445,6 +1516,9 @@ func renderMitreView(a *AppState, w, bodyH int) []string {
 			hostList = strings.Join(sel.Hosts, ", ")
 		}
 		meta := fmt.Sprintf(" Hosts (%d): %s  │  Enter:filter Events  F:filter Tactic", len(sel.Hosts), hostList)
+		if sel.VerifiedEvents > 0 {
+			meta = fmt.Sprintf(" ✓%d verified  │%s", sel.VerifiedEvents, meta)
+		}
 		rBody = append(rBody, ansiMuted+clipRunes(meta, rInner)+ansiReset)
 	} else {
 		rBody = append(rBody, ansiMuted+" Select a technique to inspect its ATT&CK reference link."+ansiReset)
@@ -1739,9 +1813,9 @@ func RenderScreen(a *AppState, w, h int) string {
 	if foot == "" {
 		if a.ActiveView == ViewEvents {
 			if a.MitreFilter != "" {
-				foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  M:clear  Enter:inspect/jump  o:open  Space:pin  x:extract  i:IOCs  R:rebuild  q:quit "
+				foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  M:clear  o:open  m:marker  N:noise  V:noise  e:edit  i:IOCs  R:rebuild "
 			} else {
-				foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  Enter:trace/inspect  o:open  Space:pin  x:extract  i:IOCs  R:rebuild  ?:help  q:quit "
+				foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  Enter:trace/inspect  o:open  m:marker  N:noise  V:noise  e:edit  i:IOCs  R:rebuild "
 			}
 		} else if a.ActiveView == ViewMitre {
 			foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  Tab:pane  Enter:filter Events  F:tactic  i:IOCs  R:rebuild  ?:help  q:quit "
@@ -1758,6 +1832,12 @@ func RenderScreen(a *AppState, w, h int) string {
 			renderHostPickerModal(&sb, a, w, h)
 		case ModalEventDetail:
 			renderEventDetailModal(&sb, a, w, h)
+		case ModalMitrePicker:
+			renderMitrePickerModal(&sb, a, w, h)
+		case ModalExtract:
+			renderExtractModal(&sb, a, w, h)
+		case ModalCSVColumns:
+			renderCSVColumnsModal(&sb, a, w, h)
 		case ModalIOCExtract:
 			renderIOCPickerModal(&sb, a, w, h)
 		case ModalRebuildFiles:
@@ -1791,12 +1871,18 @@ func renderModal(sb *strings.Builder, m *ModalState, w, h int) {
 			"  b              Navigate back in jump/pivot history",
 			"",
 			ansiBold + ansiAccent + "Events, Tracing & Extraction:" + ansiReset,
-			"  Space          Pin / unpin focused event for batch extract",
+			"  Space          Pin / unpin focused event for batch extract / noise / verify",
+			"  v              Verify / unverify focused (or pinned) event(s) in [1]",
+			"  U              Toggle verified-only filter in Events view",
+			"  N              Mark pinned (or focused) event(s) as noise / restore active",
+			"  V              Toggle showing noise-marked events in Events & Lead-Up",
+			"  e              Edit event attributes (status/sev/marker/host/source/notes) in [1]",
+			"  m              Change event ATT&CK marker via searchable MITRE picker",
 			"  c              Events: clear pins | Graph: cycle node type filter",
 			"  f              Toggle findings-only in Events view",
 			"  B              Toggle decoded Base64 payload display (Traces/Events/Lead-Up)",
 			"  /              Search full DB (events in [1], nodes in [2])",
-			"  x              Extract (leadup / pinned / node_traces / case) to Typst/CSV",
+			"  x              Extract findings (PDF/Typst/MD/CSV/JSON) with content toggles",
 			"  i              Interactive IOC picker (IPs/FQDNs + scope, Cred Access, Artefacts)",
 			"  R              Reconstruct & export files written in logs (echo/b64/heredoc/PS)",
 			"  o / Enter      Open full Event Detail inspector (TARGET or any event)",
@@ -1809,13 +1895,20 @@ func renderModal(sb *strings.Builder, m *ModalState, w, h int) {
 	} else {
 		for i, f := range m.Fields {
 			prefix := "  "
-			valCol := ""
 			if i == m.ActiveIdx {
 				prefix = "▸ "
-				valCol = ansiReverse
 			}
-			line := fmt.Sprintf("%s%-12s: %s", prefix, f.Label, f.Value)
-			content = append(content, valCol+padRunes(line, boxW-4)+ansiReset)
+			lblPart := fmt.Sprintf("%s%-12s: ", prefix, f.Label)
+			availW := maxInt(6, boxW-4-visibleRuneLen(lblPart))
+			cur := f.Cursor
+			if !f.CursorSet {
+				cur = len([]rune(f.Value))
+			}
+			if i == m.ActiveIdx {
+				content = append(content, ansiAccent+lblPart+ansiReset+ansiBgBox+renderEditableText(f.Value, cur, availW, true))
+			} else {
+				content = append(content, lblPart+clipRunes(f.Value, availW))
+			}
 		}
 		if m.Hint != "" {
 			content = append(content, "", ansiMuted+clipRunes(m.Hint, boxW-4)+ansiReset)
@@ -1839,6 +1932,442 @@ func renderModal(sb *strings.Builder, m *ModalState, w, h int) {
 	}
 	writeAt(top+2+len(content), left, ansiBgBox+ansiAccent+"│"+ansiReset+ansiBgBox+strings.Repeat(" ", inner)+ansiAccent+"│"+ansiReset)
 	writeAt(top+3+len(content), left, ansiBgBox+ansiAccent+"╰"+strings.Repeat("─", inner)+"╯"+ansiReset)
+}
+
+type csvColItem struct {
+	Name    string
+	Enabled bool
+}
+
+var defaultCaseCSVCols = []string{
+	"finding_id", "ts", "hostname", "source", "category", "rule_id", "rule_name",
+	"severity", "attribution", "mitre_tactics", "mitre_techniques", "mitre_urls",
+	"chain_ids", "chain_roles", "hosts_extracted", "creds_extracted", "artifacts_extracted",
+	"match", "line", "file", "line_no",
+}
+
+var defaultExtractCSVCols = []string{
+	"step", "relation", "ts", "host", "source", "severity", "attribution", "rule",
+	"mitre_tactics", "mitre_techniques", "mitre_urls", "entities", "event_text",
+	"decoded_text", "file", "line_no", "notes",
+}
+
+var defaultIOCCSVCols = []string{
+	"ts", "ioc_type", "ioc_value", "ip_scope", "source_host", "source", "severity",
+	"attribution", "rule_id", "rule_name", "mitre_tactics", "mitre_techniques",
+	"mitre_urls", "chain_ids", "first_seen", "last_seen", "hit_count", "event_text",
+	"decoded_text", "file", "line_no",
+}
+
+var defaultIOCUniqueCSVCols = []string{
+	"ioc_type", "ioc_value", "ip_scope", "first_seen", "last_seen", "hit_count",
+	"max_severity", "attribution", "source_hosts", "rules", "mitre_tactics",
+	"mitre_techniques", "mitre_urls", "chain_ids", "sample_event", "sample_decoded",
+	"sample_file", "sample_line_no",
+}
+
+func defaultCSVColumnsForSchema(schema string) []string {
+	switch schema {
+	case "case", "trace":
+		return defaultCaseCSVCols
+	case "ioc":
+		return defaultIOCCSVCols
+	case "ioc_unique":
+		return defaultIOCUniqueCSVCols
+	default:
+		return defaultExtractCSVCols
+	}
+}
+
+func (a *AppState) activeCSVSchemaForExtract() string {
+	idx := minInt(maxInt(0, a.ExtractScopeIdx), len(extractScopeOptions)-1)
+	if extractScopeOptions[idx].key == "case" {
+		return "case"
+	}
+	return "extract"
+}
+
+func (a *AppState) activeCSVSchemaForIOC() string {
+	if a.IOCPickerUnique {
+		return "ioc_unique"
+	}
+	return "ioc"
+}
+
+func (a *AppState) selectedCSVColumns(schema string) ([]string, bool) {
+	defs := defaultCSVColumnsForSchema(schema)
+	items := a.CSVColSelections[schema]
+	if len(items) == 0 {
+		out := make([]string, len(defs))
+		copy(out, defs)
+		return out, false
+	}
+	var out []string
+	for _, it := range items {
+		if it.Enabled {
+			out = append(out, it.Name)
+		}
+	}
+	isCustom := len(out) != len(defs)
+	if !isCustom {
+		for i := range defs {
+			if out[i] != defs[i] {
+				isCustom = true
+				break
+			}
+		}
+	}
+	return out, isCustom
+}
+
+func (a *AppState) formatCSVColumnsSummary(schema string, maxW int) string {
+	defs := defaultCSVColumnsForSchema(schema)
+	cols, isCustom := a.selectedCSVColumns(schema)
+	if !isCustom {
+		return clipRunes(fmt.Sprintf("All %d default cols  (Enter/Space/c:select & order)", len(defs)), maxW)
+	}
+	preview := strings.Join(cols, ",")
+	if len(preview) > maxW-18 && maxW > 24 {
+		preview = preview[:maxW-21] + "..."
+	}
+	return clipRunes(fmt.Sprintf("%d/%d custom: %s", len(cols), len(defs), preview), maxW)
+}
+
+func renderCSVColumnsModal(sb *strings.Builder, a *AppState, w, h int) {
+	boxW := minInt(w-6, 72)
+	if boxW < 46 {
+		boxW = 46
+	}
+	innerW := boxW - 4
+	listH := minInt(14, maxInt(4, h-9))
+
+	if a.CSVColPickerIdx >= len(a.CSVColPickerItems) && len(a.CSVColPickerItems) > 0 {
+		a.CSVColPickerIdx = len(a.CSVColPickerItems) - 1
+	}
+	if a.CSVColPickerIdx < 0 {
+		a.CSVColPickerIdx = 0
+	}
+	if a.CSVColPickerIdx < a.CSVColPickerScroll {
+		a.CSVColPickerScroll = a.CSVColPickerIdx
+	}
+	if a.CSVColPickerIdx >= a.CSVColPickerScroll+listH {
+		a.CSVColPickerScroll = a.CSVColPickerIdx - listH + 1
+	}
+	if a.CSVColPickerScroll < 0 {
+		a.CSVColPickerScroll = 0
+	}
+
+	enabledCount := 0
+	for _, it := range a.CSVColPickerItems {
+		if it.Enabled {
+			enabledCount++
+		}
+	}
+	schemaLbl := strings.ToUpper(strings.ReplaceAll(a.CSVColPickerSchema, "_", " "))
+	hdr := fmt.Sprintf("Schema: %s  │  Included: %d/%d  (order = CSV header order)", schemaLbl, enabledCount, len(a.CSVColPickerItems))
+
+	var lines []string
+	lines = append(lines, ansiCyan+clipRunes(hdr, innerW)+ansiReset)
+	lines = append(lines, ansiBorder+strings.Repeat("─", innerW)+ansiReset)
+	for r := 0; r < listH; r++ {
+		idx := a.CSVColPickerScroll + r
+		if idx >= len(a.CSVColPickerItems) {
+			lines = append(lines, "")
+			continue
+		}
+		it := a.CSVColPickerItems[idx]
+		chk := "[ ]"
+		if it.Enabled {
+			chk = "[✓]"
+		}
+		raw := fmt.Sprintf(" %02d. %s %s", idx+1, chk, it.Name)
+		if idx == a.CSVColPickerIdx {
+			lines = append(lines, ansiBgSel+padRunes("▸"+raw[1:], innerW)+ansiReset)
+		} else if it.Enabled {
+			lines = append(lines, ansiGreen+padRunes(raw, innerW)+ansiReset)
+		} else {
+			lines = append(lines, ansiMuted+padRunes(raw, innerW)+ansiReset)
+		}
+	}
+
+	top := maxInt(1, (h-(len(lines)+4))/2)
+	left := maxInt(2, (w-boxW)/2)
+	inner := boxW - 2
+	title := " CSV Columns — Select & Order "
+	dash := maxInt(0, inner-1-len([]rune(title)))
+
+	writeAt := func(row, col int, s string) {
+		sb.WriteString(fmt.Sprintf("\x1b[%d;%dH%s", row, col, s))
+	}
+	writeAt(top, left, ansiBgBox+ansiAccent+"╭─"+ansiBold+title+ansiReset+ansiBgBox+ansiAccent+strings.Repeat("─", dash)+"╮"+ansiReset)
+	for i, ln := range lines {
+		writeAt(top+1+i, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ln, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	}
+	footRow := top + 1 + len(lines)
+	writeAt(footRow, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ansiBorder+strings.Repeat("─", innerW)+ansiReset, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	foot := "Space:toggle  K/J or [/]:reorder  a:all  n:none  R:reset  Enter:apply  Esc:back"
+	writeAt(footRow+1, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ansiMuted+clipRunes(foot, innerW)+ansiReset, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	writeAt(footRow+2, left, ansiBgBox+ansiAccent+"╰"+strings.Repeat("─", inner)+"╯"+ansiReset)
+}
+
+type extractOption struct {
+	key   string
+	label string
+	ext   string
+}
+
+var extractScopeOptions = []extractOption{
+	{key: "leadup", label: "Lead-Up"},
+	{key: "pinned", label: "Pinned"},
+	{key: "node_traces", label: "Node Traces"},
+	{key: "case", label: "Full Case"},
+}
+
+var extractFormatOptions = []extractOption{
+	{key: "pdf", label: "PDF", ext: ".pdf"},
+	{key: "typst", label: "Typst", ext: ".typ"},
+	{key: "markdown", label: "Markdown", ext: ".md"},
+	{key: "csv", label: "CSV", ext: ".csv"},
+	{key: "json", label: "JSON", ext: ".json"},
+}
+
+func clampCursor(val string, cur int) int {
+	n := len([]rune(val))
+	if cur < 0 {
+		return 0
+	}
+	if cur > n {
+		return n
+	}
+	return cur
+}
+
+func renderEditableText(val string, cursor int, maxW int, active bool) string {
+	if maxW < 1 {
+		maxW = 1
+	}
+	runes := []rune(val)
+	cur := clampCursor(val, cursor)
+	if !active {
+		return clipRunes(val, maxW)
+	}
+	dispW := func(r rune) int {
+		w := runeDisplayWidth(r)
+		if w == 0 {
+			return 1
+		}
+		return w
+	}
+	curW := 1
+	if cur < len(runes) {
+		curW = dispW(runes[cur])
+	}
+	start := 0
+	for start < cur {
+		prefixW := 0
+		for i := start; i < cur; i++ {
+			prefixW += dispW(runes[i])
+		}
+		if prefixW+curW <= maxW {
+			break
+		}
+		start++
+	}
+	var b strings.Builder
+	widthUsed := 0
+	for i := start; i < len(runes); i++ {
+		ch := runes[i]
+		rw := dispW(ch)
+		if runeDisplayWidth(ch) == 0 {
+			ch = ' '
+		}
+		if widthUsed+rw > maxW {
+			break
+		}
+		if i == cur {
+			b.WriteString(ansiReverse)
+			b.WriteRune(ch)
+			b.WriteString(ansiReset)
+			b.WriteString(ansiBgBox)
+		} else {
+			b.WriteRune(ch)
+		}
+		widthUsed += rw
+	}
+	if cur == len(runes) && widthUsed < maxW {
+		b.WriteString(ansiReverse)
+		b.WriteRune(' ')
+		b.WriteString(ansiReset)
+		b.WriteString(ansiBgBox)
+		widthUsed++
+	}
+	if widthUsed < maxW {
+		b.WriteString(strings.Repeat(" ", maxW-widthUsed))
+	}
+	return b.String()
+}
+
+func renderExtractModal(sb *strings.Builder, a *AppState, w, h int) {
+	boxW := minInt(w-4, 82)
+	if boxW < 48 {
+		boxW = 48
+	}
+	innerW := boxW - 4
+
+	hostsTxt := "ALL HOSTS"
+	if len(a.FocusHosts) > 0 {
+		hostsTxt = strings.Join(a.FocusHosts, ", ")
+	}
+	curFmt := extractFormatOptions[minInt(maxInt(0, a.ExtractFormatIdx), len(extractFormatOptions)-1)]
+	curScope := extractScopeOptions[minInt(maxInt(0, a.ExtractScopeIdx), len(extractScopeOptions)-1)]
+	ctxDetail := ""
+	switch curScope.key {
+	case "pinned":
+		ctxDetail = fmt.Sprintf("%d pinned", len(a.PinnedEvents))
+	case "leadup":
+		if a.Leadup != nil {
+			ctxDetail = fmt.Sprintf("Event #%d", a.Leadup.Target.ID)
+		} else if len(a.Events) > 0 && a.SelectedEventIdx < len(a.Events) {
+			ctxDetail = fmt.Sprintf("Event #%d", a.Events[a.SelectedEventIdx].ID)
+		}
+	case "node_traces":
+		if a.Detail != nil {
+			ctxDetail = a.Detail.Node.NodeKey
+		}
+	case "case":
+		ctxDetail = "all findings/traces"
+	}
+	ctxLine := fmt.Sprintf("Hosts: %s", hostsTxt)
+	if ctxDetail != "" {
+		ctxLine += "  │  Target: " + ctxDetail
+	}
+
+	renderChips := func(rowIdx int, label string, opts []extractOption, selIdx int) string {
+		pfx := "  "
+		if a.ExtractRowIdx == rowIdx {
+			pfx = "▸ "
+		}
+		var b strings.Builder
+		b.WriteString(ansiCyan + fmt.Sprintf("%s%-8s: ", pfx, label) + ansiReset + ansiBgBox)
+		for i, opt := range opts {
+			if i == selIdx {
+				if a.ExtractRowIdx == rowIdx {
+					b.WriteString(ansiBgPillOn + " " + opt.label + " " + ansiReset + ansiBgBox)
+				} else {
+					b.WriteString(ansiGreen + ansiBold + "[" + opt.label + "]" + ansiReset + ansiBgBox)
+				}
+			} else {
+				b.WriteString(ansiMuted + " " + opt.label + " " + ansiReset + ansiBgBox)
+			}
+			if i < len(opts)-1 {
+				b.WriteString(" ")
+			}
+		}
+		return b.String()
+	}
+
+	renderInput := func(rowIdx int, label, val string, cur int) string {
+		pfx := "  "
+		active := a.ExtractRowIdx == rowIdx
+		if active {
+			pfx = "▸ "
+		}
+		lbl := fmt.Sprintf("%s%-8s: ", pfx, label)
+		avail := maxInt(8, innerW-visibleRuneLen(lbl))
+		if active {
+			return ansiAccent + lbl + ansiReset + ansiBgBox + renderEditableText(val, cur, avail, true)
+		}
+		return ansiWhite + lbl + ansiReset + ansiBgBox + clipRunes(val, avail)
+	}
+
+	isDocFmt := curFmt.key == "pdf" || curFmt.key == "typst" || curFmt.key == "markdown"
+	docNote := ""
+	if !isDocFmt {
+		docNote = " (PDF/Typst/MD)"
+	}
+	type chkRow struct {
+		rowIdx  int
+		checked bool
+		label   string
+		muted   bool
+	}
+	checks := []chkRow{
+		{4, a.ExtractIncludeCards, "Visual Timeline Cards / Flow" + docNote, !isDocFmt},
+		{5, a.ExtractIncludeTable, "Copyable Evidence Table" + docNote, !isDocFmt},
+		{6, a.ExtractIncludeDecoded, "Decoded Base64 Payloads", false},
+		{7, a.ExtractIncludeMitre, "MITRE ATT&CK Links & Mapping", false},
+		{8, a.ExtractIncludeNotes, "Analyst Notes", false},
+		{9, a.ExtractVerifiedOnly, "Verified Events Only", false},
+	}
+
+	var lines []string
+	lines = append(lines, ansiCyan+clipRunes(ctxLine, innerW)+ansiReset)
+	lines = append(lines, ansiBorder+strings.Repeat("─", innerW)+ansiReset)
+	lines = append(lines, renderChips(0, "Scope", extractScopeOptions, a.ExtractScopeIdx))
+	lines = append(lines, renderChips(1, "Format", extractFormatOptions, a.ExtractFormatIdx))
+	lines = append(lines, renderInput(2, "Path", a.ExtractPath, a.ExtractPathCursor))
+	lines = append(lines, renderInput(3, "Title", a.ExtractTitle, a.ExtractTitleCursor))
+	lines = append(lines, ansiBorder+strings.Repeat("─", innerW)+ansiReset)
+	lines = append(lines, ansiBold+ansiWhite+"Content to Include (Space to toggle):"+ansiReset)
+	for _, cr := range checks {
+		mark := "[ ]"
+		if cr.checked {
+			mark = "[✓]"
+		}
+		raw := fmt.Sprintf(" %s %s", mark, cr.label)
+		if a.ExtractRowIdx == cr.rowIdx {
+			lines = append(lines, ansiBgSel+padRunes("▸"+raw[1:], innerW)+ansiReset)
+		} else if cr.muted {
+			lines = append(lines, ansiMuted+padRunes(raw, innerW)+ansiReset)
+		} else if cr.checked {
+			lines = append(lines, ansiGreen+padRunes(raw, innerW)+ansiReset)
+		} else {
+			lines = append(lines, padRunes(raw, innerW))
+		}
+	}
+	if curFmt.key == "csv" {
+		pfx := "  "
+		if a.ExtractRowIdx == 10 {
+			pfx = "▸ "
+		}
+		lbl := fmt.Sprintf("%s%-8s: ", pfx, "Columns")
+		sumTxt := a.formatCSVColumnsSummary(a.activeCSVSchemaForExtract(), maxInt(8, innerW-visibleRuneLen(lbl)))
+		if a.ExtractRowIdx == 10 {
+			lines = append(lines, ansiBgSel+padRunes(lbl+sumTxt, innerW)+ansiReset)
+		} else {
+			lines = append(lines, ansiCyan+lbl+ansiReset+ansiBgBox+ansiYellow+sumTxt+ansiReset)
+		}
+	}
+
+	foot := "Up/Down/Tab:row  Left/Right/Space:cycle  Enter:extract  Esc:cancel"
+	switch {
+	case a.ExtractRowIdx == 2 || a.ExtractRowIdx == 3:
+		foot = "Left/Right/Home/End:cursor  Bksp/Del:edit  Ctrl+U/K:clear  Enter:extract  Esc:cancel"
+	case a.ExtractRowIdx == 10:
+		foot = "Enter/Space/c:select & order CSV columns  Up/Down:row  Esc:cancel"
+	case a.ExtractRowIdx >= 4 && curFmt.key == "csv":
+		foot = "Up/Down/Tab:row  Space:toggle  c:CSV columns  Enter:extract  Esc:cancel"
+	case a.ExtractRowIdx >= 4:
+		foot = "Up/Down/Tab:row  Space:toggle  Enter:extract  Esc:cancel"
+	}
+
+	top := maxInt(1, (h-(len(lines)+4))/2)
+	left := maxInt(2, (w-boxW)/2)
+	inner := boxW - 2
+	title := " Extract Findings & Report "
+	dash := maxInt(0, inner-1-len([]rune(title)))
+
+	writeAt := func(row, col int, s string) {
+		sb.WriteString(fmt.Sprintf("\x1b[%d;%dH%s", row, col, s))
+	}
+	writeAt(top, left, ansiBgBox+ansiAccent+"╭─"+ansiBold+title+ansiReset+ansiBgBox+ansiAccent+strings.Repeat("─", dash)+"╮"+ansiReset)
+	for i, ln := range lines {
+		writeAt(top+1+i, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ln, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	}
+	footRow := top + 1 + len(lines)
+	writeAt(footRow, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ansiBorder+strings.Repeat("─", innerW)+ansiReset, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	writeAt(footRow+1, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ansiMuted+clipRunes(foot, innerW)+ansiReset, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	writeAt(footRow+2, left, ansiBgBox+ansiAccent+"╰"+strings.Repeat("─", inner)+"╯"+ansiReset)
 }
 
 type iocOption struct {
@@ -1871,18 +2400,55 @@ func renderEventDetailModal(sb *strings.Builder, a *AppState, w, h int) {
 	var lines []string
 	meta1 := fmt.Sprintf("Host: %s  │  Time: %s  │  Source: %s", emptyDash(ev.Host), emptyDash(ev.TS), emptyDash(ev.Source))
 	lines = append(lines, ansiCyan+clipRunes(meta1, innerW)+ansiReset)
-	loc := fmt.Sprintf("File: %s:%d", emptyDash(ev.File), ev.LineNo)
+	statusTxt := ev.TriageStatus
+	if statusTxt == "" {
+		statusTxt = "active"
+	}
+	loc := fmt.Sprintf("File: %s:%d  │  Status: %s", emptyDash(ev.File), ev.LineNo, strings.ToUpper(statusTxt))
+	if ev.SeverityOverride != "" {
+		loc += fmt.Sprintf("  │  Sev Override: %s", strings.ToUpper(ev.SeverityOverride))
+	}
 	if a.PinnedEvents[ev.ID] {
 		loc += "  [PINNED]"
 	}
 	lines = append(lines, ansiMuted+clipRunes(loc, innerW)+ansiReset)
+	if ev.Verified {
+		vTxt := "Attribution: [VERIFIED]"
+		if ev.VerifiedAt != "" {
+			vTxt = fmt.Sprintf("Attribution: [VERIFIED %s]", ev.VerifiedAt)
+		}
+		lines = append(lines, ansiGreen+ansiBold+clipRunes(vTxt, innerW)+ansiReset)
+	} else {
+		lines = append(lines, ansiMuted+"Attribution: [AUTOMATED] (press v to verify or m to override marker)"+ansiReset)
+	}
 	lines = append(lines, ansiBorder+strings.Repeat("─", innerW)+ansiReset)
 
+	if ev.MitreOverride != "" {
+		lines = append(lines, ansiBold+ansiGreen+"[MARKER OVERRIDE] Active MITRE ATT&CK Classification:"+ansiReset)
+		if len(ev.MitreAttack) > 0 {
+			for _, mr := range ev.MitreAttack {
+				attLine := fmt.Sprintf("%s %s (%s) — %s", mr.ID, mr.Name, mr.Tactic, mr.URL)
+				lines = append(lines, ansiGreen+"   "+clipRunes(attLine, maxInt(10, innerW-3))+ansiReset)
+			}
+		} else {
+			lines = append(lines, ansiGreen+"   "+clipRunes(ev.MitreOverride, maxInt(10, innerW-3))+ansiReset)
+		}
+		lines = append(lines, "")
+	}
+
 	if len(det.Findings) > 0 {
-		lines = append(lines, ansiBold+ansiOrange+fmt.Sprintf("Matched Findings (%d):", len(det.Findings))+ansiReset)
+		hdrLbl := fmt.Sprintf("Matched Findings (%d):", len(det.Findings))
+		if ev.MitreOverride != "" {
+			hdrLbl = fmt.Sprintf("Original Auto-Matched Findings (%d) [overridden]:", len(det.Findings))
+		}
+		lines = append(lines, ansiBold+ansiOrange+hdrLbl+ansiReset)
 		for _, f := range det.Findings {
 			badge, bCol := sevBadge(f.Severity)
-			lines = append(lines, fmt.Sprintf(" %s%s%s %s (%s)", bCol, badge, ansiReset, clipRunes(f.RuleName, maxInt(10, innerW-20)), sanitizeOneLine(f.RuleID)))
+			ovTag := ""
+			if f.Overridden {
+				ovTag = " [overridden]"
+			}
+			lines = append(lines, fmt.Sprintf(" %s%s%s %s (%s)%s", bCol, badge, ansiReset, clipRunes(f.RuleName, maxInt(10, innerW-32)), sanitizeOneLine(f.RuleID), ovTag))
 			if f.MatchedText != "" {
 				lines = append(lines, ansiMuted+"   match: "+clipRunes(f.MatchedText, maxInt(10, innerW-10))+ansiReset)
 			}
@@ -1966,9 +2532,132 @@ func renderEventDetailModal(sb *strings.Builder, a *AppState, w, h int) {
 		writeAt(top+1+r, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ln, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
 	}
 	writeAt(top+1+vis, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ansiBorder+strings.Repeat("─", innerW)+ansiReset, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
-	foot := "Up/Down/PgUp/PgDn:scroll  Space:pin  x:extract  i:IOCs  Esc:close"
+	foot := "Up/Down:scroll  v:verify  m:marker  N:noise  e:edit  Space:pin  x:extract  i:IOCs  Esc:close"
 	writeAt(top+2+vis, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ansiMuted+foot+ansiReset, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
 	writeAt(top+3+vis, left, ansiBgBox+ansiAccent+"╰"+strings.Repeat("─", inner)+"╯"+ansiReset)
+}
+
+func (a *AppState) filteredMitreCatalog() []MitreCatalogItem {
+	q := strings.ToLower(strings.TrimSpace(a.MitrePickerQuery))
+	if q == "" {
+		return a.MitreCatalog
+	}
+	tokens := strings.Fields(q)
+	var out []MitreCatalogItem
+	for _, item := range a.MitreCatalog {
+		hay := strings.ToLower(item.ID + " " + item.Name + " " + item.Tactic + " " + item.Category)
+		if strings.EqualFold(item.Tactic, "Discovery") {
+			hay += " enumeration enum recon"
+		}
+		if strings.EqualFold(item.ID, "T1518.001") {
+			hay += " defense defenses av edr security"
+		}
+		ok := true
+		for _, tok := range tokens {
+			if !strings.Contains(hay, tok) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func renderMitrePickerModal(sb *strings.Builder, a *AppState, w, h int) {
+	items := a.filteredMitreCatalog()
+	boxW := minInt(w-4, 96)
+	if boxW < 50 {
+		boxW = 50
+	}
+	innerW := boxW - 4
+	listH := minInt(16, maxInt(5, h-10))
+
+	if a.MitrePickerIdx >= len(items) && len(items) > 0 {
+		a.MitrePickerIdx = len(items) - 1
+	}
+	if a.MitrePickerIdx < 0 {
+		a.MitrePickerIdx = 0
+	}
+	if a.MitrePickerIdx < a.MitrePickerScroll {
+		a.MitrePickerScroll = a.MitrePickerIdx
+	}
+	if a.MitrePickerIdx >= a.MitrePickerScroll+listH {
+		a.MitrePickerScroll = a.MitrePickerIdx - listH + 1
+	}
+	if a.MitrePickerScroll < 0 {
+		a.MitrePickerScroll = 0
+	}
+
+	var checkedIDs []string
+	for _, item := range a.MitreCatalog {
+		if a.MitrePickerChecks[item.ID] {
+			checkedIDs = append(checkedIDs, item.ID)
+		}
+	}
+	selTxt := "highlighted row"
+	if len(checkedIDs) > 0 {
+		selTxt = strings.Join(checkedIDs, ", ")
+	}
+
+	var lines []string
+	lines = append(lines, ansiReverse+padRunes("Search: "+a.MitrePickerQuery+"_", innerW)+ansiReset)
+	meta := fmt.Sprintf("Matches: %d/%d  │  Selected: %s", len(items), len(a.MitreCatalog), selTxt)
+	lines = append(lines, ansiCyan+clipRunes(meta, innerW)+ansiReset)
+	lines = append(lines, ansiBorder+strings.Repeat("─", innerW)+ansiReset)
+
+	if len(items) == 0 {
+		lines = append(lines, ansiMuted+"No MITRE ATT&CK techniques match your search."+ansiReset)
+		for len(lines) < 3+listH {
+			lines = append(lines, "")
+		}
+	} else {
+		tacW := 22
+		idW := 10
+		nameW := maxInt(12, innerW-tacW-idW-9)
+		for r := 0; r < listH; r++ {
+			idx := a.MitrePickerScroll + r
+			if idx >= len(items) {
+				lines = append(lines, "")
+				continue
+			}
+			it := items[idx]
+			chk := "[ ]"
+			if a.MitrePickerChecks[it.ID] {
+				chk = "[✓]"
+			}
+			raw := fmt.Sprintf(" %s %s  %s  %s", chk, padRunes(it.ID, idW), padRunes(it.Name, nameW), padRunes(it.Tactic, tacW))
+			if idx == a.MitrePickerIdx {
+				lines = append(lines, ansiBgSel+padRunes("▸"+raw[1:], innerW)+ansiReset)
+			} else if a.MitrePickerChecks[it.ID] {
+				lines = append(lines, ansiGreen+padRunes(raw, innerW)+ansiReset)
+			} else {
+				lines = append(lines, padRunes(raw, innerW))
+			}
+		}
+	}
+
+	boxH := len(lines) + 4
+	top := maxInt(1, (h-boxH)/2)
+	left := maxInt(2, (w-boxW)/2)
+	inner := boxW - 2
+	title := fmt.Sprintf(" Change Marker (MITRE ATT&CK) — Event #%d ", a.MitrePickerEventID)
+	dash := maxInt(0, inner-1-len([]rune(title)))
+
+	writeAt := func(row, col int, s string) {
+		sb.WriteString(fmt.Sprintf("\x1b[%d;%dH%s", row, col, s))
+	}
+	writeAt(top, left, ansiBgBox+ansiAccent+"╭─"+ansiBold+title+ansiReset+ansiBgBox+ansiAccent+strings.Repeat("─", dash)+"╮"+ansiReset)
+	for i, ln := range lines {
+		writeAt(top+1+i, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ln, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	}
+	footRow := top + 1 + len(lines)
+	writeAt(footRow, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ansiBorder+strings.Repeat("─", innerW)+ansiReset, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	foot := "Type:search  Up/Down:scroll  Tab:multi-select  Enter:apply  Ctrl+X:reset auto  Esc:cancel"
+	writeAt(footRow+1, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ansiMuted+foot+ansiReset, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	writeAt(footRow+2, left, ansiBgBox+ansiAccent+"╰"+strings.Repeat("─", inner)+"╯"+ansiReset)
 }
 
 func renderIOCPickerModal(sb *strings.Builder, a *AppState, w, h int) {
@@ -2015,15 +2704,25 @@ func renderIOCPickerModal(sb *strings.Builder, a *AppState, w, h int) {
 		}
 	}
 	content = append(content, ansiBorder+strings.Repeat("─", innerW)+ansiReset)
-	pathLine := fmt.Sprintf("Output CSV: %s", a.IOCPickerPath)
 	if a.IOCPickerEditingPath {
-		content = append(content, ansiReverse+padRunes("▸ "+pathLine, innerW)+ansiReset)
+		pfx := "▸ Output CSV: "
+		avail := maxInt(8, innerW-visibleRuneLen(pfx))
+		content = append(content, ansiAccent+pfx+ansiReset+ansiBgBox+renderEditableText(a.IOCPickerPath, a.IOCPickerPathCursor, avail, true))
 	} else {
+		pathLine := fmt.Sprintf("Output CSV: %s", a.IOCPickerPath)
 		content = append(content, ansiWhite+clipRunes(pathLine+"  (e:edit)", innerW)+ansiReset)
 	}
-	optsLine := fmt.Sprintf("u:Unique[%s]  f:FindingsOnly[%s]  b:DecodeB64[%s]", yn(a.IOCPickerUnique), yn(a.IOCPickerFindingsOnly), yn(a.IOCPickerDecodeB64))
+	iocSchema := a.activeCSVSchemaForIOC()
+	iocCols, iocColsCustom := a.selectedCSVColumns(iocSchema)
+	iocDefs := defaultCSVColumnsForSchema(iocSchema)
+	colLine := fmt.Sprintf("CSV Columns: All %d default cols  (c:select & order)", len(iocDefs))
+	if iocColsCustom {
+		colLine = fmt.Sprintf("CSV Columns: %d/%d custom  (c:select & order)", len(iocCols), len(iocDefs))
+	}
+	content = append(content, ansiCyan+clipRunes(colLine, innerW)+ansiReset)
+	optsLine := fmt.Sprintf("u:Unique[%s] f:FindingsOnly[%s] v:VerifiedOnly[%s] b:DecodeB64[%s]", yn(a.IOCPickerUnique), yn(a.IOCPickerFindingsOnly), yn(a.IOCPickerVerifiedOnly), yn(a.IOCPickerDecodeB64))
 	content = append(content, ansiYellow+clipRunes(optsLine, innerW)+ansiReset)
-	content = append(content, "", ansiMuted+clipRunes("Space:toggle  a:all  e:path  u/f/b:opts  Enter:extract CSV  Esc:cancel", innerW)+ansiReset)
+	content = append(content, "", ansiMuted+clipRunes("Space:toggle  a:all  e:path  c:cols  u/f/v/b:opts  Enter:extract CSV  Esc:cancel", innerW)+ansiReset)
 
 	boxH := len(content) + 4
 	top := maxInt(2, (h-boxH)/2)
@@ -2074,7 +2773,9 @@ func renderRebuildModal(sb *strings.Builder, a *AppState, w, h int) {
 	var lines []string
 	hdr := fmt.Sprintf("Reconstructed: %d file(s)  │  Selected: %d  │  Out: %s", len(a.RebuiltFiles), selCount, a.RebuildOutDir)
 	if a.RebuildEditingDir {
-		lines = append(lines, ansiReverse+padRunes("▸ Out Dir: "+a.RebuildOutDir, innerW)+ansiReset)
+		pfx := "▸ Out Dir: "
+		avail := maxInt(8, innerW-visibleRuneLen(pfx))
+		lines = append(lines, ansiAccent+pfx+ansiReset+ansiBgBox+renderEditableText(a.RebuildOutDir, a.RebuildDirCursor, avail, true))
 	} else {
 		lines = append(lines, ansiCyan+clipRunes(hdr, innerW)+ansiReset)
 	}
