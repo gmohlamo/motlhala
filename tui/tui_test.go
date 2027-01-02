@@ -552,7 +552,7 @@ func TestEventDetailModalOnTargetEnter(t *testing.T) {
 		t.Fatalf("expected Enter on TARGET to open ModalEventDetail, got %+v", app.Modal)
 	}
 	out := RenderScreen(app, 120, 30)
-	for _, needle := range []string{"Event #42 Detail", "PowerShell Download Cradle", "https://attack.mitre.org/techniques/T1059/001/", "Decoded Base64 Payload", "dec_line_01 payload", "x:extract", "i:IOCs"} {
+	for _, needle := range []string{"Event #42 Detail", "PowerShell Download Cradle", "https://attack.mitre.org/techniques/T1059/001/", "Decoded Base64 Payload", "dec_line_01 payload", "y:copy", "x:extract"} {
 		if !strings.Contains(out, needle) {
 			t.Fatalf("expected Event Detail modal to contain %q", needle)
 		}
@@ -630,31 +630,85 @@ func TestEventNoiseAndEditAttributesModal(t *testing.T) {
 		}
 	}
 
-	// Open edit attributes modal directly from Events view with 'e'
+	// Open toggle-based edit attributes modal directly from Events view with 'e'
 	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'e'}, nil)
 	if app.Modal == nil || app.Modal.Kind != ModalEditEvent || app.EditEventID != 7 {
 		t.Fatalf("expected ModalEditEvent for event #7 on 'e', got %+v", app.Modal)
 	}
 	editOut := RenderScreen(app, 120, 28)
-	for _, needle := range []string{"Edit Event #7 Attributes", "Status", "noise", "Severity", "Host", "web01", "Source", "edr", "Notes", "healthcheck"} {
+	for _, needle := range []string{"Edit Event #7 Attributes", "immutable", "Status", "Noise", "Severity", "Auto", "Verified", "Marker", "Host: web01", "Source: edr", "Notes", "healthcheck"} {
 		if !strings.Contains(editOut, needle) {
-			t.Fatalf("expected Edit Event modal to contain %q", needle)
+			t.Fatalf("expected Edit Event modal to contain %q, got: %s", needle, editOut)
 		}
 	}
+	// Cycle Status: Noise -> Active -> Suspicious -> Confirmed (auto-verifies)
+	handleKey(app, nil, KeyEvent{Kind: KeyRight}, nil) // Active
+	if editStatusOptions[app.EditEventStatusIdx].key != "active" {
+		t.Fatalf("expected active status, got %q", editStatusOptions[app.EditEventStatusIdx].key)
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyRight}, nil) // Suspicious
+	handleKey(app, nil, KeyEvent{Kind: KeyRight}, nil) // Confirmed
+	if editStatusOptions[app.EditEventStatusIdx].key != "confirmed" || !app.EditEventVerified {
+		t.Fatalf("expected confirmed status + auto-verified, got status=%q ver=%v", editStatusOptions[app.EditEventStatusIdx].key, app.EditEventVerified)
+	}
+	// Cycle Severity: Auto -> Info -> Low
+	handleKey(app, nil, KeyEvent{Kind: KeyDown}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: ' '}, nil) // Info
+	handleKey(app, nil, KeyEvent{Kind: KeyRight}, nil)           // Low
+	if editSeverityOptions[app.EditEventSevIdx].key != "low" {
+		t.Fatalf("expected low severity override, got %q", editSeverityOptions[app.EditEventSevIdx].key)
+	}
+	// Toggle Verified off
+	handleKey(app, nil, KeyEvent{Kind: KeyDown}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: ' '}, nil)
+	if app.EditEventVerified {
+		t.Fatalf("expected Space on Verified row to toggle off")
+	}
+	// Open MITRE marker picker from Row 3 and return staged value to ModalEditEvent
+	app.MitreCatalog = []MitreCatalogItem{
+		{ID: "T1518.001", Name: "Security Software Discovery", Tactic: "Discovery", Category: "discovery", URL: "https://attack.mitre.org/techniques/T1518/001/"},
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyDown}, nil) // Row 3 (Marker)
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'm'}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalMitrePicker || !app.MitrePickerReturnEdit {
+		t.Fatalf("expected ModalMitrePicker returning to EditEvent, got %+v", app.Modal)
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyEnter}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalEditEvent || app.EditEventMitre != "T1518.001" || !app.EditEventVerified {
+		t.Fatalf("expected staged marker T1518.001 returned to ModalEditEvent, got modal=%+v mitre=%q ver=%v", app.Modal, app.EditEventMitre, app.EditEventVerified)
+	}
+	// Reset Marker to auto with Ctrl+X
+	handleKey(app, nil, KeyEvent{Kind: KeyCtrlX}, nil)
+	if app.EditEventMitre != "" {
+		t.Fatalf("expected Ctrl+X on Marker row to reset to auto, got %q", app.EditEventMitre)
+	}
+	// Move to Notes (Row 4) and test mid-string cursor edit
+	handleKey(app, nil, KeyEvent{Kind: KeyDown}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyHome}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'o'}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'k'}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: ':'}, nil)
+	if app.EditEventNotes != "ok:healthcheck" {
+		t.Fatalf("expected cursor-edited notes 'ok:healthcheck', got %q", app.EditEventNotes)
+	}
 
-	// Also open Edit modal from inside Event Detail modal via 'e'
+	// Also open Edit modal from inside Event Detail modal via 'e' (Esc returns to Event Detail)
 	app.Modal = nil
 	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'o'}, nil)
 	if app.Modal == nil || app.Modal.Kind != ModalEventDetail {
 		t.Fatalf("expected ModalEventDetail on 'o', got %+v", app.Modal)
 	}
 	detOut := RenderScreen(app, 120, 28)
-	if !strings.Contains(detOut, "Status: NOISE") || !strings.Contains(detOut, "N:noise  e:edit") {
-		t.Fatalf("expected Event Detail modal to display Status: NOISE and N:noise e:edit shortcuts")
+	if !strings.Contains(detOut, "Status: NOISE") || !strings.Contains(detOut, "N:noise  e:edit") || !strings.Contains(detOut, "y:copy") {
+		t.Fatalf("expected Event Detail modal to display Status: NOISE, y:copy, and N:noise e:edit shortcuts")
 	}
 	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'e'}, nil)
-	if app.Modal == nil || app.Modal.Kind != ModalEditEvent {
-		t.Fatalf("expected 'e' inside Event Detail modal to open ModalEditEvent, got %+v", app.Modal)
+	if app.Modal == nil || app.Modal.Kind != ModalEditEvent || !app.EditEventReturnDetail {
+		t.Fatalf("expected 'e' inside Event Detail modal to open ModalEditEvent (returnDetail=true), got %+v", app.Modal)
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyEsc}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalEventDetail {
+		t.Fatalf("expected Esc from EditEvent to return to ModalEventDetail, got %+v", app.Modal)
 	}
 }
 
@@ -1029,5 +1083,80 @@ func TestEditableTextWideCJKWidthAndIOC80ColFit(t *testing.T) {
 	out80 := RenderScreen(app, 80, 24)
 	if !strings.Contains(out80, "b:DecodeB64[") {
 		t.Fatalf("expected IOC picker opts line to fit at 80 cols with b:DecodeB64[, got: %s", out80)
+	}
+}
+
+func TestEventDetailClipboardCopyPickerAndInstantYank(t *testing.T) {
+	var captured []string
+	origFn := clipboardCopyFn
+	clipboardCopyFn = func(text string) (string, error) {
+		captured = append(captured, text)
+		return "mock", nil
+	}
+	defer func() { clipboardCopyFn = origFn }()
+
+	// Verify OSC52 formatting (standard + tmux passthrough)
+	if seq := formatOSC52("abc", false); seq != "\x1b]52;c;YWJj\x07" {
+		t.Fatalf("unexpected OSC52 sequence: %q", seq)
+	}
+	if seq := formatOSC52("abc", true); seq != "\x1bPtmux;\x1b\x1b]52;c;YWJj\x07\x1b\\" {
+		t.Fatalf("unexpected tmux OSC52 sequence: %q", seq)
+	}
+
+	app := &AppState{
+		DBPath:     "case.db",
+		ActiveView: ViewEvents,
+		FocusPane:  PaneEventList,
+		EventDetail: &EventDetail{
+			Event: EventListItem{
+				ID: 99, TS: "2026-12-15 12:00:00", Host: "srv01", Source: "edr",
+				File: "edr.log", LineNo: 4, TriageStatus: "active",
+				Text:        "echo Y3VybCBodHRwOi8vZXZpbA== | base64 -d",
+				DecodedText: "curl http://evil",
+				Notes:       "suspicious decode",
+				MitreAttack: []MitreRef{{ID: "T1140", Name: "Deobfuscate", Tactic: "Defense Evasion", URL: "https://attack.mitre.org/techniques/T1140/"}},
+			},
+		},
+		Modal: &ModalState{Kind: ModalEventDetail, Title: "Event #99 Detail"},
+	}
+
+	// Instant yank ('Y') copies raw event text directly
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'Y'}, nil)
+	if len(captured) != 1 || captured[0] != app.EventDetail.Event.Text {
+		t.Fatalf("expected instant yank to copy event text, got %q", captured)
+	}
+	if !strings.Contains(app.StatusMsg, "Copied Event Text") {
+		t.Fatalf("expected clipboard status confirmation, got %q", app.StatusMsg)
+	}
+
+	// Copy picker ('y') lists all 5 items and renders cleanly on 80x24
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'y'}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalCopyPicker || len(app.CopyPickerItems) != 5 {
+		t.Fatalf("expected ModalCopyPicker with 5 items, got modal=%+v count=%d", app.Modal, len(app.CopyPickerItems))
+	}
+	pickOut := RenderScreen(app, 80, 24)
+	for _, needle := range []string{"Copy Event Content to Clipboard", "Event Text", "Decoded Base64 Payload", "MITRE ATT&CK References", "Analyst Notes", "Full Event Summary"} {
+		if !strings.Contains(pickOut, needle) {
+			t.Fatalf("expected Copy Picker modal to contain %q", needle)
+		}
+	}
+
+	// Press '2' to copy Decoded Base64 Payload immediately and return to Event Detail
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: '2'}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalEventDetail {
+		t.Fatalf("expected return to ModalEventDetail after copy, got %+v", app.Modal)
+	}
+	if len(captured) != 2 || captured[1] != "curl http://evil" {
+		t.Fatalf("expected '2' to copy decoded base64, got %q", captured)
+	}
+
+	// Reopen picker, navigate to item 5 (Full Event Summary), press Enter
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'y'}, nil)
+	for i := 0; i < 4; i++ {
+		handleKey(app, nil, KeyEvent{Kind: KeyDown}, nil)
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyEnter}, nil)
+	if len(captured) != 3 || !strings.Contains(captured[2], "Event #99") || !strings.Contains(captured[2], "Decoded Base64:") || !strings.Contains(captured[2], "suspicious decode") {
+		t.Fatalf("expected Full Event Summary copied, got %q", captured)
 	}
 }

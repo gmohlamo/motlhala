@@ -576,16 +576,15 @@ func (c *RPCClient) MitreCatalog() ([]MitreCatalogItem, error) {
 	return out, err
 }
 
-func (c *RPCClient) UpdateEvent(eventID int, triageStatus, severityOverride, mitreOverride, notes, host, source string) (*EventDetail, error) {
+func (c *RPCClient) UpdateEvent(eventID int, triageStatus, severityOverride, mitreOverride string, verified bool, notes string) (*EventDetail, error) {
 	var det EventDetail
 	err := c.callInto("update_event", map[string]any{
 		"event_id":          eventID,
 		"triage_status":     triageStatus,
 		"severity_override": severityOverride,
 		"mitre_override":    mitreOverride,
+		"verified":          verified,
 		"notes":             notes,
-		"host":              host,
-		"source":            source,
 	}, &det)
 	if err != nil {
 		return nil, err

@@ -81,6 +81,7 @@ const (
 	ModalIOCExtract
 	ModalHostPicker
 	ModalEventDetail
+	ModalCopyPicker
 	ModalEditEvent
 	ModalMitrePicker
 	ModalRebuildFiles
@@ -156,6 +157,20 @@ type AppState struct {
 	ShowNoise               bool
 	VerifiedOnly            bool
 	EditEventID             int
+	EditEventHost           string
+	EditEventSource         string
+	EditEventLoc            string
+	EditEventRowIdx         int
+	EditEventStatusIdx      int
+	EditEventSevIdx         int
+	EditEventVerified       bool
+	EditEventMitre          string
+	EditEventNotes          string
+	EditEventNotesCursor    int
+	EditEventReturnDetail   bool
+	CopyPickerItems         []copyItem
+	CopyPickerIdx           int
+	CopyPickerReturn        ModalKind
 	MitreCatalog            []MitreCatalogItem
 	MitrePickerEventID      int
 	MitrePickerQuery        string
@@ -163,6 +178,7 @@ type AppState struct {
 	MitrePickerScroll       int
 	MitrePickerChecks       map[string]bool
 	MitrePickerReturnDetail bool
+	MitrePickerReturnEdit   bool
 
 	// Interactive IOC checkbox picker state
 	IOCPickerIdx          int
@@ -1832,6 +1848,10 @@ func RenderScreen(a *AppState, w, h int) string {
 			renderHostPickerModal(&sb, a, w, h)
 		case ModalEventDetail:
 			renderEventDetailModal(&sb, a, w, h)
+		case ModalCopyPicker:
+			renderCopyPickerModal(&sb, a, w, h)
+		case ModalEditEvent:
+			renderEditEventModal(&sb, a, w, h)
 		case ModalMitrePicker:
 			renderMitrePickerModal(&sb, a, w, h)
 		case ModalExtract:
@@ -1876,8 +1896,9 @@ func renderModal(sb *strings.Builder, m *ModalState, w, h int) {
 			"  U              Toggle verified-only filter in Events view",
 			"  N              Mark pinned (or focused) event(s) as noise / restore active",
 			"  V              Toggle showing noise-marked events in Events & Lead-Up",
-			"  e              Edit event attributes (status/sev/marker/host/source/notes) in [1]",
+			"  e              Edit event toggles (status/sev/verified/marker/notes) in [1]",
 			"  m              Change event ATT&CK marker via searchable MITRE picker",
+			"  y / Y          Inside Event Detail: copy picker / instant yank event text",
 			"  c              Events: clear pins | Graph: cycle node type filter",
 			"  f              Toggle findings-only in Events view",
 			"  B              Toggle decoded Base64 payload display (Traces/Events/Lead-Up)",
@@ -2384,6 +2405,200 @@ var iocPickerOptions = []iocOption{
 	{key: "host", label: "Short Remote Hostnames (dc01, db01...)", types: "host"},
 }
 
+type copyItem struct {
+	Label   string
+	Preview string
+	Text    string
+}
+
+var editStatusOptions = []extractOption{
+	{key: "active", label: "Active"},
+	{key: "suspicious", label: "Suspicious"},
+	{key: "confirmed", label: "Confirmed"},
+	{key: "noise", label: "Noise"},
+}
+
+var editSeverityOptions = []extractOption{
+	{key: "", label: "Auto"},
+	{key: "info", label: "Info"},
+	{key: "low", label: "Low"},
+	{key: "medium", label: "Medium"},
+	{key: "high", label: "High"},
+	{key: "critical", label: "Critical"},
+}
+
+func renderEditEventModal(sb *strings.Builder, a *AppState, w, h int) {
+	boxW := minInt(w-4, 80)
+	if boxW < 48 {
+		boxW = 48
+	}
+	innerW := boxW - 4
+
+	prov := fmt.Sprintf("Host: %s  │  Source: %s", emptyDash(a.EditEventHost), emptyDash(a.EditEventSource))
+	if a.EditEventLoc != "" {
+		prov += "  │  " + a.EditEventLoc
+	}
+	prov += "  (immutable)"
+
+	renderChips := func(rowIdx int, label string, opts []extractOption, selIdx int) string {
+		pfx := "  "
+		if a.EditEventRowIdx == rowIdx {
+			pfx = "▸ "
+		}
+		var b strings.Builder
+		b.WriteString(ansiCyan + fmt.Sprintf("%s%-9s: ", pfx, label) + ansiReset + ansiBgBox)
+		for i, opt := range opts {
+			if i == selIdx {
+				if a.EditEventRowIdx == rowIdx {
+					b.WriteString(ansiBgPillOn + " " + opt.label + " " + ansiReset + ansiBgBox)
+				} else {
+					b.WriteString(ansiGreen + ansiBold + "[" + opt.label + "]" + ansiReset + ansiBgBox)
+				}
+			} else {
+				b.WriteString(ansiMuted + " " + opt.label + " " + ansiReset + ansiBgBox)
+			}
+			if i < len(opts)-1 {
+				b.WriteString(" ")
+			}
+		}
+		return b.String()
+	}
+
+	verPfx := "  "
+	if a.EditEventRowIdx == 2 {
+		verPfx = "▸ "
+	}
+	verMark := "[ ] Automated Attribution"
+	if a.EditEventVerified {
+		verMark = "[✓] Analyst-Verified Attribution"
+	}
+	verLine := fmt.Sprintf("%s%-9s: %s", verPfx, "Verified", verMark)
+	if a.EditEventRowIdx == 2 {
+		verLine = ansiBgSel + padRunes(verLine, innerW) + ansiReset
+	} else if a.EditEventVerified {
+		verLine = ansiGreen + padRunes(verLine, innerW) + ansiReset
+	} else {
+		verLine = ansiWhite + padRunes(verLine, innerW) + ansiReset
+	}
+
+	mkPfx := "  "
+	if a.EditEventRowIdx == 3 {
+		mkPfx = "▸ "
+	}
+	mkVal := "Auto (rule-matched)"
+	if strings.TrimSpace(a.EditEventMitre) != "" {
+		mkVal = a.EditEventMitre
+	}
+	mkLine := fmt.Sprintf("%s%-9s: %s  (Space/m:pick ATT&CK  Ctrl+X:auto)", mkPfx, "Marker", mkVal)
+	if a.EditEventRowIdx == 3 {
+		mkLine = ansiBgSel + padRunes(clipRunes(mkLine, innerW), innerW) + ansiReset
+	} else if strings.TrimSpace(a.EditEventMitre) != "" {
+		mkLine = ansiGreen + padRunes(clipRunes(mkLine, innerW), innerW) + ansiReset
+	} else {
+		mkLine = ansiWhite + padRunes(clipRunes(mkLine, innerW), innerW) + ansiReset
+	}
+
+	notePfx := "  "
+	if a.EditEventRowIdx == 4 {
+		notePfx = "▸ "
+	}
+	noteLbl := fmt.Sprintf("%s%-9s: ", notePfx, "Notes")
+	noteAvail := maxInt(8, innerW-visibleRuneLen(noteLbl))
+	var noteLine string
+	if a.EditEventRowIdx == 4 {
+		noteLine = ansiAccent + noteLbl + ansiReset + ansiBgBox + renderEditableText(a.EditEventNotes, a.EditEventNotesCursor, noteAvail, true)
+	} else {
+		noteLine = ansiWhite + noteLbl + ansiReset + ansiBgBox + clipRunes(a.EditEventNotes, noteAvail)
+	}
+
+	lines := []string{
+		ansiMuted + clipRunes(prov, innerW) + ansiReset,
+		ansiBorder + strings.Repeat("─", innerW) + ansiReset,
+		renderChips(0, "Status", editStatusOptions, a.EditEventStatusIdx),
+		renderChips(1, "Severity", editSeverityOptions, a.EditEventSevIdx),
+		verLine,
+		mkLine,
+		noteLine,
+	}
+
+	foot := "Up/Down/Tab:row  Left/Right/Space:cycle  Enter:save  Esc:cancel"
+	switch a.EditEventRowIdx {
+	case 2:
+		foot = "Up/Down/Tab:row  Space:toggle verified  Enter:save  Esc:cancel"
+	case 3:
+		foot = "Space/m:pick ATT&CK marker  Ctrl+X:reset auto  Enter:save  Esc:cancel"
+	case 4:
+		foot = "Left/Right/Home/End:cursor  Bksp/Del:edit  Ctrl+U/K:clear  Enter:save  Esc:cancel"
+	}
+
+	top := maxInt(1, (h-(len(lines)+4))/2)
+	left := maxInt(2, (w-boxW)/2)
+	inner := boxW - 2
+	title := fmt.Sprintf(" Edit Event #%d Attributes ", a.EditEventID)
+	dash := maxInt(0, inner-1-len([]rune(title)))
+
+	writeAt := func(row, col int, s string) {
+		sb.WriteString(fmt.Sprintf("\x1b[%d;%dH%s", row, col, s))
+	}
+	writeAt(top, left, ansiBgBox+ansiAccent+"╭─"+ansiBold+title+ansiReset+ansiBgBox+ansiAccent+strings.Repeat("─", dash)+"╮"+ansiReset)
+	for i, ln := range lines {
+		writeAt(top+1+i, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ln, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	}
+	footRow := top + 1 + len(lines)
+	writeAt(footRow, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ansiBorder+strings.Repeat("─", innerW)+ansiReset, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	writeAt(footRow+1, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ansiMuted+clipRunes(foot, innerW)+ansiReset, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	writeAt(footRow+2, left, ansiBgBox+ansiAccent+"╰"+strings.Repeat("─", inner)+"╯"+ansiReset)
+}
+
+func renderCopyPickerModal(sb *strings.Builder, a *AppState, w, h int) {
+	boxW := minInt(w-4, 78)
+	if boxW < 46 {
+		boxW = 46
+	}
+	innerW := boxW - 4
+
+	var lines []string
+	lines = append(lines, ansiCyan+clipRunes("Choose content to copy to clipboard (native + OSC52):", innerW)+ansiReset)
+	lines = append(lines, ansiBorder+strings.Repeat("─", innerW)+ansiReset)
+	if len(a.CopyPickerItems) == 0 {
+		lines = append(lines, ansiMuted+"No copyable content available for this event."+ansiReset)
+	} else {
+		for i, it := range a.CopyPickerItems {
+			sizeTag := fmt.Sprintf("(%d B)", len(it.Text))
+			lbl := fmt.Sprintf(" %d. %s %s", i+1, it.Label, sizeTag)
+			prevW := maxInt(8, innerW-len([]rune(lbl))-3)
+			rowTxt := lbl
+			if it.Preview != "" {
+				rowTxt += " — " + clipRunes(it.Preview, prevW)
+			}
+			if i == a.CopyPickerIdx {
+				lines = append(lines, ansiBgSel+padRunes("▸"+rowTxt[1:], innerW)+ansiReset)
+			} else {
+				lines = append(lines, padRunes(rowTxt, innerW))
+			}
+		}
+	}
+
+	top := maxInt(1, (h-(len(lines)+4))/2)
+	left := maxInt(2, (w-boxW)/2)
+	inner := boxW - 2
+	title := " Copy Event Content to Clipboard "
+	dash := maxInt(0, inner-1-len([]rune(title)))
+
+	writeAt := func(row, col int, s string) {
+		sb.WriteString(fmt.Sprintf("\x1b[%d;%dH%s", row, col, s))
+	}
+	writeAt(top, left, ansiBgBox+ansiAccent+"╭─"+ansiBold+title+ansiReset+ansiBgBox+ansiAccent+strings.Repeat("─", dash)+"╮"+ansiReset)
+	for i, ln := range lines {
+		writeAt(top+1+i, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ln, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	}
+	footRow := top + 1 + len(lines)
+	writeAt(footRow, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ansiBorder+strings.Repeat("─", innerW)+ansiReset, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	foot := fmt.Sprintf("1-%d/Enter:copy to clipboard  Up/Down:select  Esc:back", maxInt(1, len(a.CopyPickerItems)))
+	writeAt(footRow+1, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ansiMuted+clipRunes(foot, innerW)+ansiReset, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
+	writeAt(footRow+2, left, ansiBgBox+ansiAccent+"╰"+strings.Repeat("─", inner)+"╯"+ansiReset)
+}
+
 func renderEventDetailModal(sb *strings.Builder, a *AppState, w, h int) {
 	det := a.EventDetail
 	if det == nil {
@@ -2532,7 +2747,7 @@ func renderEventDetailModal(sb *strings.Builder, a *AppState, w, h int) {
 		writeAt(top+1+r, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ln, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
 	}
 	writeAt(top+1+vis, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ansiBorder+strings.Repeat("─", innerW)+ansiReset, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
-	foot := "Up/Down:scroll  v:verify  m:marker  N:noise  e:edit  Space:pin  x:extract  i:IOCs  Esc:close"
+	foot := "Up/Down:scroll  y:copy  v:verify  m:marker  N:noise  e:edit  Space:pin  x:extract  Esc:close"
 	writeAt(top+2+vis, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ansiMuted+foot+ansiReset, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
 	writeAt(top+3+vis, left, ansiBgBox+ansiAccent+"╰"+strings.Repeat("─", inner)+"╯"+ansiReset)
 }

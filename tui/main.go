@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -597,7 +598,131 @@ func (a *AppState) focusedEventID() int {
 	return 0
 }
 
-func (a *AppState) openEditEventModal(rpc *RPCClient, eventID int) {
+func formatEventDetailClipboardSummary(det *EventDetail) string {
+	if det == nil {
+		return ""
+	}
+	ev := det.Event
+	var b strings.Builder
+	fmt.Fprintf(&b, "Event #%d\n", ev.ID)
+	fmt.Fprintf(&b, "Host: %s | Time: %s | Source: %s\n", emptyDash(ev.Host), emptyDash(ev.TS), emptyDash(ev.Source))
+	st := ev.TriageStatus
+	if st == "" {
+		st = "active"
+	}
+	attr := "AUTOMATED"
+	if ev.Verified {
+		if ev.VerifiedAt != "" {
+			attr = "VERIFIED (" + ev.VerifiedAt + ")"
+		} else {
+			attr = "VERIFIED"
+		}
+	}
+	fmt.Fprintf(&b, "File: %s:%d | Status: %s | Attribution: %s\n", emptyDash(ev.File), ev.LineNo, strings.ToUpper(st), attr)
+	if ev.MitreOverride != "" {
+		fmt.Fprintf(&b, "MITRE Override: %s\n", ev.MitreOverride)
+	}
+	if len(ev.MitreAttack) > 0 {
+		var refs []string
+		for _, mr := range ev.MitreAttack {
+			refs = append(refs, fmt.Sprintf("%s %s (%s)", mr.ID, mr.Name, mr.URL))
+		}
+		fmt.Fprintf(&b, "MITRE ATT&CK: %s\n", strings.Join(refs, "; "))
+	}
+	fmt.Fprintf(&b, "\nEvent Text:\n%s\n", ev.Text)
+	if ev.DecodedText != "" {
+		fmt.Fprintf(&b, "\nDecoded Base64:\n%s\n", ev.DecodedText)
+	}
+	if ev.Notes != "" {
+		fmt.Fprintf(&b, "\nNotes:\n%s\n", ev.Notes)
+	}
+	return b.String()
+}
+
+func buildEventCopyItems(det *EventDetail) []copyItem {
+	if det == nil {
+		return nil
+	}
+	ev := det.Event
+	items := []copyItem{
+		{Label: "Event Text", Preview: sanitizeOneLine(ev.Text), Text: ev.Text},
+	}
+	if ev.DecodedText != "" {
+		items = append(items, copyItem{Label: "Decoded Base64 Payload", Preview: sanitizeOneLine(ev.DecodedText), Text: ev.DecodedText})
+	}
+	var mitreLines []string
+	seenM := make(map[string]bool)
+	addRefs := func(refs []MitreRef) {
+		for _, mr := range refs {
+			if mr.ID == "" || seenM[mr.ID] {
+				continue
+			}
+			seenM[mr.ID] = true
+			line := mr.ID
+			if mr.Name != "" {
+				line += " " + mr.Name
+			}
+			if mr.Tactic != "" {
+				line += " (" + mr.Tactic + ")"
+			}
+			if mr.URL != "" {
+				line += " - " + mr.URL
+			}
+			mitreLines = append(mitreLines, line)
+		}
+	}
+	addRefs(ev.MitreAttack)
+	for _, f := range det.Findings {
+		addRefs(f.MitreAttack)
+	}
+	if len(mitreLines) > 0 {
+		mText := strings.Join(mitreLines, "\n")
+		items = append(items, copyItem{Label: "MITRE ATT&CK References", Preview: sanitizeOneLine(mitreLines[0]), Text: mText})
+	}
+	if ev.Notes != "" {
+		items = append(items, copyItem{Label: "Analyst Notes", Preview: sanitizeOneLine(ev.Notes), Text: ev.Notes})
+	}
+	sum := formatEventDetailClipboardSummary(det)
+	items = append(items, copyItem{Label: "Full Event Summary", Preview: fmt.Sprintf("Event #%d (%s)", ev.ID, emptyDash(ev.Host)), Text: sum})
+	return items
+}
+
+func (a *AppState) yankTextToClipboard(label, text string) {
+	if text == "" {
+		a.StatusMsg = "Nothing to copy for " + label
+		return
+	}
+	method, err := clipboardCopyFn(text)
+	if err != nil {
+		a.StatusMsg = "Clipboard copy error: " + err.Error()
+		return
+	}
+	a.StatusMsg = fmt.Sprintf("Copied %s (%d B) via %s", label, len(text), method)
+}
+
+func (a *AppState) openCopyPickerModal(det *EventDetail, returnTo ModalKind) {
+	items := buildEventCopyItems(det)
+	if len(items) == 0 {
+		a.StatusMsg = "No event content available to copy"
+		return
+	}
+	a.CopyPickerItems = items
+	a.CopyPickerIdx = 0
+	a.CopyPickerReturn = returnTo
+	a.Modal = &ModalState{
+		Kind:  ModalCopyPicker,
+		Title: "Copy Event Content to Clipboard",
+	}
+}
+
+func (a *AppState) reopenEditEventModal() {
+	a.Modal = &ModalState{
+		Kind:  ModalEditEvent,
+		Title: fmt.Sprintf("Edit Event #%d Attributes", a.EditEventID),
+	}
+}
+
+func (a *AppState) openEditEventModal(rpc *RPCClient, eventID int, returnDetail bool) {
 	if eventID <= 0 {
 		return
 	}
@@ -626,25 +751,37 @@ func (a *AppState) openEditEventModal(rpc *RPCClient, eventID int) {
 		a.StatusMsg = fmt.Sprintf("Event #%d not found", eventID)
 		return
 	}
-	statusVal := ev.TriageStatus
-	if statusVal == "" {
-		statusVal = "active"
+	statusIdx := 0
+	for i, opt := range editStatusOptions {
+		if strings.EqualFold(opt.key, ev.TriageStatus) {
+			statusIdx = i
+			break
+		}
+	}
+	sevIdx := 0
+	for i, opt := range editSeverityOptions {
+		if strings.EqualFold(opt.key, ev.SeverityOverride) {
+			sevIdx = i
+			break
+		}
+	}
+	loc := ""
+	if ev.File != "" {
+		loc = fmt.Sprintf("%s:%d", filepath.Base(ev.File), ev.LineNo)
 	}
 	a.EditEventID = eventID
-	a.Modal = &ModalState{
-		Kind:  ModalEditEvent,
-		Title: fmt.Sprintf("Edit Event #%d Attributes", eventID),
-		Fields: []FormField{
-			{Label: "Status", Value: statusVal},
-			{Label: "Severity", Value: ev.SeverityOverride},
-			{Label: "Marker", Value: ev.MitreOverride},
-			{Label: "Host", Value: ev.Host},
-			{Label: "Source", Value: ev.Source},
-			{Label: "Notes", Value: ev.Notes},
-		},
-		ActiveIdx: 0,
-		Hint:      "Status: active|noise|suspicious|confirmed  Marker: T1518.001 (blank=auto)",
-	}
+	a.EditEventHost = ev.Host
+	a.EditEventSource = ev.Source
+	a.EditEventLoc = loc
+	a.EditEventRowIdx = 0
+	a.EditEventStatusIdx = statusIdx
+	a.EditEventSevIdx = sevIdx
+	a.EditEventVerified = ev.Verified
+	a.EditEventMitre = ev.MitreOverride
+	a.EditEventNotes = ev.Notes
+	a.EditEventNotesCursor = len([]rune(ev.Notes))
+	a.EditEventReturnDetail = returnDetail
+	a.reopenEditEventModal()
 }
 
 func (a *AppState) openMitrePickerModal(rpc *RPCClient, eventID int, returnDetail bool) {
@@ -682,6 +819,7 @@ func (a *AppState) openMitrePickerModal(rpc *RPCClient, eventID int, returnDetai
 	a.MitrePickerScroll = 0
 	a.MitrePickerChecks = checks
 	a.MitrePickerReturnDetail = returnDetail
+	a.MitrePickerReturnEdit = false
 	a.Modal = &ModalState{
 		Kind:  ModalMitrePicker,
 		Title: fmt.Sprintf("Change Marker — Event #%d", eventID),
@@ -901,6 +1039,14 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			case 'i':
 				a.Modal = nil
 				a.openIOCExtractModal()
+			case 'y':
+				if a.EventDetail != nil {
+					a.openCopyPickerModal(a.EventDetail, ModalEventDetail)
+				}
+			case 'Y':
+				if a.EventDetail != nil {
+					a.yankTextToClipboard("Event Text", a.EventDetail.Event.Text)
+				}
 			case 'N':
 				if rpc != nil && a.EventDetail != nil {
 					eid := a.EventDetail.Event.ID
@@ -928,8 +1074,7 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			case 'e':
 				if a.EventDetail != nil {
 					eid := a.EventDetail.Event.ID
-					a.Modal = nil
-					a.openEditEventModal(rpc, eid)
+					a.openEditEventModal(rpc, eid, true)
 				}
 			case 'm':
 				if a.EventDetail != nil {
@@ -958,11 +1103,182 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 		}
 		return
 	}
+	if m.Kind == ModalCopyPicker {
+		returnBack := func() {
+			if a.CopyPickerReturn == ModalEventDetail && a.EventDetail != nil {
+				a.Modal = &ModalState{Kind: ModalEventDetail, Title: fmt.Sprintf("Event #%d Detail", a.EventDetail.Event.ID)}
+			} else {
+				a.Modal = nil
+			}
+		}
+		switch ke.Kind {
+		case KeyEsc:
+			returnBack()
+		case KeyUp:
+			a.CopyPickerIdx = maxInt(0, a.CopyPickerIdx-1)
+		case KeyDown:
+			if len(a.CopyPickerItems) > 0 {
+				a.CopyPickerIdx = minInt(len(a.CopyPickerItems)-1, a.CopyPickerIdx+1)
+			}
+		case KeyEnter:
+			if a.CopyPickerIdx >= 0 && a.CopyPickerIdx < len(a.CopyPickerItems) {
+				it := a.CopyPickerItems[a.CopyPickerIdx]
+				a.yankTextToClipboard(it.Label, it.Text)
+			}
+			returnBack()
+		case KeyRune:
+			switch {
+			case ke.Rune == 'q':
+				returnBack()
+			case ke.Rune == 'k':
+				a.CopyPickerIdx = maxInt(0, a.CopyPickerIdx-1)
+			case ke.Rune == 'j':
+				if len(a.CopyPickerItems) > 0 {
+					a.CopyPickerIdx = minInt(len(a.CopyPickerItems)-1, a.CopyPickerIdx+1)
+				}
+			case ke.Rune >= '1' && ke.Rune <= '9':
+				idx := int(ke.Rune - '1')
+				if idx < len(a.CopyPickerItems) {
+					it := a.CopyPickerItems[idx]
+					a.yankTextToClipboard(it.Label, it.Text)
+					returnBack()
+				}
+			}
+		}
+		return
+	}
+	if m.Kind == ModalEditEvent {
+		const totalEditRows = 5
+		closeEdit := func() {
+			if a.EditEventReturnDetail && a.EventDetail != nil {
+				a.Modal = &ModalState{Kind: ModalEventDetail, Title: fmt.Sprintf("Event #%d Detail", a.EventDetail.Event.ID)}
+			} else {
+				a.Modal = nil
+			}
+		}
+		openEditMitre := func() {
+			a.openMitrePickerModal(rpc, a.EditEventID, a.EditEventReturnDetail)
+			a.MitrePickerReturnEdit = true
+			// Seed checkboxes with current staged EditEventMitre override.
+			checks := make(map[string]bool)
+			for _, tok := range strings.Split(a.EditEventMitre, ",") {
+				if c := strings.ToUpper(strings.TrimSpace(tok)); c != "" {
+					checks[c] = true
+				}
+			}
+			a.MitrePickerChecks = checks
+		}
+		if ke.Kind == KeyEsc {
+			closeEdit()
+			return
+		}
+		if ke.Kind == KeyEnter {
+			a.submitModal(rpc, q)
+			return
+		}
+		if ke.Kind == KeyTab || ke.Kind == KeyDown {
+			a.EditEventRowIdx = (a.EditEventRowIdx + 1) % totalEditRows
+			return
+		}
+		if ke.Kind == KeyShiftTab || ke.Kind == KeyUp {
+			a.EditEventRowIdx = (a.EditEventRowIdx - 1 + totalEditRows) % totalEditRows
+			return
+		}
+		switch a.EditEventRowIdx {
+		case 0: // Status chips
+			delta := 0
+			switch ke.Kind {
+			case KeyLeft:
+				delta = -1
+			case KeyRight:
+				delta = 1
+			case KeyRune:
+				switch ke.Rune {
+				case 'h':
+					delta = -1
+				case 'l', ' ':
+					delta = 1
+				case 'j':
+					a.EditEventRowIdx = (a.EditEventRowIdx + 1) % totalEditRows
+				case 'k':
+					a.EditEventRowIdx = (a.EditEventRowIdx - 1 + totalEditRows) % totalEditRows
+				}
+			}
+			if delta != 0 {
+				n := len(editStatusOptions)
+				a.EditEventStatusIdx = (a.EditEventStatusIdx + delta + n) % n
+				if editStatusOptions[a.EditEventStatusIdx].key == "confirmed" {
+					a.EditEventVerified = true
+				}
+			}
+		case 1: // Severity chips
+			delta := 0
+			switch ke.Kind {
+			case KeyLeft:
+				delta = -1
+			case KeyRight:
+				delta = 1
+			case KeyRune:
+				switch ke.Rune {
+				case 'h':
+					delta = -1
+				case 'l', ' ':
+					delta = 1
+				case 'j':
+					a.EditEventRowIdx = (a.EditEventRowIdx + 1) % totalEditRows
+				case 'k':
+					a.EditEventRowIdx = (a.EditEventRowIdx - 1 + totalEditRows) % totalEditRows
+				}
+			}
+			if delta != 0 {
+				n := len(editSeverityOptions)
+				a.EditEventSevIdx = (a.EditEventSevIdx + delta + n) % n
+				if editSeverityOptions[a.EditEventSevIdx].key != "" {
+					a.EditEventVerified = true
+				}
+			}
+		case 2: // Verified toggle
+			if ke.Kind == KeyLeft || ke.Kind == KeyRight || (ke.Kind == KeyRune && ke.Rune == ' ') {
+				a.EditEventVerified = !a.EditEventVerified
+			} else if ke.Kind == KeyRune {
+				switch ke.Rune {
+				case 'j':
+					a.EditEventRowIdx = (a.EditEventRowIdx + 1) % totalEditRows
+				case 'k':
+					a.EditEventRowIdx = (a.EditEventRowIdx - 1 + totalEditRows) % totalEditRows
+				}
+			}
+		case 3: // MITRE Marker row
+			if ke.Kind == KeyCtrlX {
+				a.EditEventMitre = ""
+				a.StatusMsg = "Staged marker reset to auto (press Enter to save)"
+			} else if ke.Kind == KeyRune {
+				switch ke.Rune {
+				case ' ', 'm':
+					openEditMitre()
+				case 'j':
+					a.EditEventRowIdx = (a.EditEventRowIdx + 1) % totalEditRows
+				case 'k':
+					a.EditEventRowIdx = (a.EditEventRowIdx - 1 + totalEditRows) % totalEditRows
+				}
+			}
+		case 4: // Cursor-editable Notes
+			newVal, newCur, changed := editTextWithCursor(a.EditEventNotes, a.EditEventNotesCursor, ke)
+			if changed {
+				a.EditEventNotes = newVal
+				a.EditEventNotesCursor = newCur
+			}
+		}
+		return
+	}
 	if m.Kind == ModalMitrePicker {
 		items := a.filteredMitreCatalog()
 		switch ke.Kind {
 		case KeyEsc:
-			if a.MitrePickerReturnDetail && a.EventDetail != nil {
+			if a.MitrePickerReturnEdit {
+				a.MitrePickerReturnEdit = false
+				a.reopenEditEventModal()
+			} else if a.MitrePickerReturnDetail && a.EventDetail != nil {
 				a.Modal = &ModalState{Kind: ModalEventDetail, Title: fmt.Sprintf("Event #%d Detail", a.EventDetail.Event.ID)}
 			} else {
 				a.Modal = nil
@@ -1005,6 +1321,13 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				}
 			}
 		case KeyCtrlX:
+			if a.MitrePickerReturnEdit {
+				a.EditEventMitre = ""
+				a.MitrePickerReturnEdit = false
+				a.StatusMsg = "Staged marker reset to auto (press Enter to save)"
+				a.reopenEditEventModal()
+				return
+			}
 			if rpc == nil {
 				a.Modal = nil
 				return
@@ -1041,6 +1364,14 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				return
 			}
 			ovStr := strings.Join(picked, ",")
+			if a.MitrePickerReturnEdit {
+				a.EditEventMitre = ovStr
+				a.EditEventVerified = true
+				a.MitrePickerReturnEdit = false
+				a.StatusMsg = fmt.Sprintf("Staged marker -> %s (press Enter to save)", ovStr)
+				a.reopenEditEventModal()
+				return
+			}
 			if rpc == nil {
 				a.StatusMsg = "Selected marker: " + ovStr
 				a.Modal = nil
@@ -1827,23 +2158,23 @@ func (a *AppState) submitModal(rpc *RPCClient, q *rpcQueues) {
 		}
 		a.StatusMsg = fmt.Sprintf("Extracted %d item(s) [%s] -> %s", res.Count, strings.ToUpper(fmtOpt.label), res.Path)
 	case ModalEditEvent:
-		statusVal := strings.TrimSpace(field(0))
-		sevOv := strings.TrimSpace(field(1))
-		mitreOv := strings.TrimSpace(field(2))
-		hostVal := strings.TrimSpace(field(3))
-		srcVal := strings.TrimSpace(field(4))
-		notesVal := field(5)
-		det, err := rpc.UpdateEvent(a.EditEventID, statusVal, sevOv, mitreOv, notesVal, hostVal, srcVal)
+		statusVal := editStatusOptions[minInt(maxInt(0, a.EditEventStatusIdx), len(editStatusOptions)-1)].key
+		sevOv := editSeverityOptions[minInt(maxInt(0, a.EditEventSevIdx), len(editSeverityOptions)-1)].key
+		det, err := rpc.UpdateEvent(a.EditEventID, statusVal, sevOv, a.EditEventMitre, a.EditEventVerified, a.EditEventNotes)
 		if err != nil {
 			a.StatusMsg = "Edit event error: " + err.Error()
 			return
 		}
-		a.Modal = nil
 		if det != nil {
 			a.EventDetail = det
 			a.StatusMsg = fmt.Sprintf("Updated Event #%d [status=%s]", det.Event.ID, det.Event.TriageStatus)
 		} else {
 			a.StatusMsg = fmt.Sprintf("Updated Event #%d", a.EditEventID)
+		}
+		if a.EditEventReturnDetail && a.EventDetail != nil {
+			a.Modal = &ModalState{Kind: ModalEventDetail, Title: fmt.Sprintf("Event #%d Detail", a.EventDetail.Event.ID)}
+		} else {
+			a.Modal = nil
 		}
 		a.requestEventsRefresh(q, a.EditEventID)
 		a.requestRefresh(q, 0)
@@ -2238,7 +2569,7 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 		case 'e':
 			if a.ActiveView == ViewEvents {
 				if evID := a.focusedEventID(); evID > 0 {
-					a.openEditEventModal(rpc, evID)
+					a.openEditEventModal(rpc, evID, false)
 				}
 			} else if a.ActiveView == ViewGraph && a.Detail != nil {
 				a.Modal = &ModalState{
