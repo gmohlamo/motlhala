@@ -444,6 +444,18 @@ func (a *AppState) defaultExtractStemAndTitle(scope string) (string, string) {
 			return fmt.Sprintf("trace_event_%d", ev.ID), fmt.Sprintf("Event #%d Lead-Up Trace", ev.ID)
 		}
 		return "motlhala_leadup", "Event Lead-Up Trace"
+	case "endpoints":
+		if len(a.FocusHosts) == 1 {
+			safeH := strings.ReplaceAll(strings.ReplaceAll(a.FocusHosts[0], "/", "_"), " ", "_")
+			return "endpoints_" + safeH, "Contacted Endpoints — " + a.FocusHosts[0]
+		}
+		return "motlhala_endpoints", "Contacted Endpoints Scope"
+	case "credentials":
+		if len(a.FocusHosts) == 1 {
+			safeH := strings.ReplaceAll(strings.ReplaceAll(a.FocusHosts[0], "/", "_"), " ", "_")
+			return "creds_" + safeH, "Credentials — " + a.FocusHosts[0]
+		}
+		return "motlhala_credentials", "Credentials Scope"
 	default:
 		return "motlhala_case", "Motlhala Case Extract"
 	}
@@ -497,14 +509,17 @@ func (a *AppState) returnFromCSVColumnsModal() {
 
 func (a *AppState) openExtractModal() {
 	scopeIdx := 3 // "case"
+	formatIdx := 0 // "pdf"
 	if len(a.PinnedEvents) > 0 {
 		scopeIdx = 1 // "pinned"
+	} else if a.ActiveView == ViewNetEnum {
+		scopeIdx = 4 // "endpoints"
+		formatIdx = 3 // "csv"
 	} else if a.ActiveView == ViewGraph && a.InspectorTab == TabTraces && a.Detail != nil && len(a.Detail.Traces) > 0 {
 		scopeIdx = 2 // "node_traces"
 	} else if a.ActiveView == ViewEvents && (a.Leadup != nil || len(a.Events) > 0) {
 		scopeIdx = 0 // "leadup"
 	}
-	formatIdx := 0 // "pdf"
 	stem, titleDefault := a.defaultExtractStemAndTitle(extractScopeOptions[scopeIdx].key)
 	outPath := stem + extractFormatOptions[formatIdx].ext
 

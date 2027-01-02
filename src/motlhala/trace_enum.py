@@ -20,6 +20,7 @@ import os
 import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+from . import trace_creds
 from .trace_rules import SEVERITY_RANK
 
 _MAX_SCAN_CHARS = 16_000
@@ -238,8 +239,12 @@ _RE_DB_CMD = re.compile(
     re.I,
 )
 _RE_DB_PORT = re.compile(r"(?:-p|-P|--port)\s*=?(\d{1,5})\b")
+_RE_IMPACKET_TARGET = re.compile(
+    r"\b(?:impacket-[A-Za-z0-9_]+|mssqlclient\.py|smbclient\.py|psexec\.py|wmiexec\.py|smbexec\.py|atexec\.py|dcomexec\.py|secretsdump\.py|GetUserSPNs\.py|GetNPUsers\.py|getTGT\.py|getST\.py)\b[^;&|\n]{0,180}?\s['\"]?[^\s'\"]+@([A-Za-z0-9._-]+)['\"]?",
+    re.I,
+)
 _RE_SMB_WINRM_RDP = re.compile(
-    r"\b(?:smbclient|rpcclient|smbmap|enum4linux|crackmapexec|nxc|netexec|psexec\.py|wmiexec\.py|smbexec\.py|atexec\.py|dcomexec\.py|secretsdump\.py|impacket-[A-Za-z0-9_]+|evil-winrm|xfreerdp|rdesktop|vncviewer|mstsc|winrs|mount\s+-t\s+cifs|net\s+use)\b[^;&|\n]{0,180}?(?://|\\\\|-H\s+|-i\s+|-dc-ip\s+|/v:|@)([A-Za-z0-9._-]+(?:/\d{1,2})?)",
+    r"\b(?:smbclient|rpcclient|smbmap|enum4linux|crackmapexec|nxc|netexec|psexec\.py|wmiexec\.py|smbexec\.py|atexec\.py|dcomexec\.py|secretsdump\.py|mssqlclient\.py|smbclient\.py|impacket-[A-Za-z0-9_]+|evil-winrm|xfreerdp|rdesktop|vncviewer|mstsc|winrs|mount\s+-t\s+cifs|net\s+use)\b[^;&|\n]{0,180}?(?://|\\\\|-H\s+|-i\s+|-dc-ip\s+|/v:|@)([A-Za-z0-9._-]+(?:/\d{1,2})?)",
     re.I,
 )
 _RE_SMB_WINRM_BARE = re.compile(
@@ -283,6 +288,105 @@ _RE_PS_CONN_CMD = re.compile(
     re.I,
 )
 _RE_PS_PORT = re.compile(r"-Port\s+(\d{1,5})\b", re.I)
+_RE_NC_TELNET_PORT = re.compile(
+    r"\b(?:nc|ncat|netcat|telnet)\b(?:\s+-[A-Za-z0-9]+(?:\s+\d+)?){0,6}\s+(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\$_|\{\}|[A-Za-z0-9._-]+)\s+(\d{1,5}(?:-\d{1,5})?)(?=\s|$|;|'|\"|\|)",
+    re.I,
+)
+_RE_URL_ANY_PORT = re.compile(
+    r"\b(?:https?|ftp|sftp|ssh|ldap|ldaps|smb|rdp|postgres(?:ql)?|mysql|redis|mongodb)://(?:[^/@\s]+@)?(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\$_|\{\}|[A-Za-z0-9._\-\[\]]+):(\d{1,5})\b",
+    re.I,
+)
+_RE_SOCKET_PY_CONN = re.compile(
+    r"\b(?:socket\.)?(?:create_connection|connect)\s*\(\s*\(\s*['\"]?([A-Za-z0-9._\-\$]+)['\"]?\s*,\s*(\d{1,5})\s*\)",
+    re.I,
+)
+_RE_PS_TCPCLIENT = re.compile(
+    r"\bTcpClient(?:\s*\(|::new\()\s*['\"]?([A-Za-z0-9._\-\$]+)['\"]?\s*,\s*(\d{1,5})\s*\)",
+    re.I,
+)
+_RE_SQLCMD_HOST_PORT = re.compile(
+    r"\b(?:sqlcmd|osql|bcp)\b[^;&|\n]{0,160}(?<!\S)-S\s*=?\s*['\"]?([A-Za-z0-9._-]+)(?:\\[A-Za-z0-9._-]+)?,(\d{1,5})['\"]?",
+    re.I,
+)
+_RE_RDP_PORT = re.compile(r"\b(?:xfreerdp|rdesktop|mstsc)\b[^;&|\n]{0,120}/v:[A-Za-z0-9._\-]+:(\d{1,5})\b", re.I)
+_RE_WINRM_PORT = re.compile(r"\bevil-winrm\b[^;&|\n]{0,160}(?<!\S)-P\s+(\d{1,5})\b", re.I)
+_RE_SMB_PORT = re.compile(r"\bsmbclient\b[^;&|\n]{0,160}(?<!\S)-p\s+(\d{1,5})\b", re.I)
+_RE_IPV4_LAST_RANGE = re.compile(r"^(\d{1,3}\.\d{1,3}\.\d{1,3}\.)(\d{1,3})-(\d{1,3})$")
+_RE_IPV4_TWO_OCT_RANGE = re.compile(r"^\d{1,3}\.\d{1,3}\.\d{1,3}-\d{1,3}\.\d{1,3}-\d{1,3}$")
+
+_RE_NESTED_LOOP = re.compile(r"\b(?:for|while|foreach|ForEach-Object)\b", re.I)
+_RE_CMD_SUB = re.compile(r"\$\(([^)]+)\)|`([^`]+)`")
+_RE_WRAPPER_CMD = re.compile(
+    r"^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|\S+)\s+)|"
+    r"(?:sudo(?:\s+-[A-Za-z]+(?:\s+\S+)?)*\s+)|"
+    r"(?:timeout(?:\s+-[A-Za-z]+(?:\s+\S+)?)*\s+\d+[smhd]?\s+)|"
+    r"(?:env(?:\s+-[A-Za-z]+)*\s+)|"
+    r"(?:nohup\s+)|"
+    r"(?:nice(?:\s+-n\s+\S+)?\s+)|"
+    r"(?:setsid\s+)|"
+    r"(?:stdbuf(?:\s+-[A-Za-z]\S*)*\s+)|"
+    r"(?:sshpass\s+(?:-p\s*(?:'[^']*'|\"[^\"]*\"|\S+)|-f\s+\S+|-e)\s+))+",
+    re.I,
+)
+_RE_KNOWN_NET_TOOL = re.compile(
+    r"\b(curl|wget|ssh|scp|sftp|telnet|nc|ncat|netcat|socat|nmap|masscan|fping|arp-scan|nbtscan|"
+    r"ping|dig|nslookup|psql|pg_dump|mysql|mariadb|sqlcmd|osql|redis-cli|mongosh|mongo|"
+    r"smbclient|smbmap|rpcclient|enum4linux|ldapsearch|ldapwhoami|ldapmodify|ldapdomaindump|"
+    r"windapsearch|bloodhound-python|adidnsdump|evil-winrm|xfreerdp|rdesktop|vncviewer|mstsc|"
+    r"winrs|crackmapexec|netexec|nxc|kinit|klist|kerbrute|rubeus|impacket-[A-Za-z0-9_]+|"
+    r"psexec\.py|wmiexec\.py|smbexec\.py|atexec\.py|dcomexec\.py|secretsdump\.py|mssqlclient\.py|"
+    r"GetUserSPNs\.py|GetNPUsers\.py|getTGT\.py|getST\.py|ticketer\.py|"
+    r"Invoke-WebRequest|Invoke-RestMethod|Test-NetConnection|Test-Connection|"
+    r"Enter-PSSession|Invoke-Command|New-PSSession|python3?|powershell(?:\.exe)?|pwsh(?:\.exe)?)\b",
+    re.I,
+)
+
+
+def extract_main_network_command(text: str, protocol: str = "") -> str:
+    """Return just the main network/tool command name (e.g. 'curl', 'ssh', 'bash (/dev/tcp)')."""
+    s = (text or "").strip()
+    if not s:
+        return protocol or ""
+    if protocol == "dev_tcp" or "/dev/tcp/" in s.lower() or "/dev/udp/" in s.lower():
+        if re.search(r"\b(?:bash|sh|zsh)\b", s, re.I):
+            return "bash (/dev/tcp)"
+        return "/dev/tcp"
+    # Strip leading env vars / wrappers like sudo, timeout, env, sshpass.
+    cleaned = _RE_WRAPPER_CMD.sub("", s).strip()
+    # Unwrap shell -c "..." only when it invokes a known tool directly.
+    m_tool = _RE_KNOWN_NET_TOOL.search(cleaned)
+    if m_tool:
+        tok = m_tool.group(1)
+        if tok.lower() in ("bash", "sh"):
+            return tok.lower()
+        return tok
+    # Fallback: first non-empty token basename (stripping path).
+    head = cleaned.split(None, 1)[0] if cleaned else ""
+    head = head.strip("'\"();|&")
+    if head and not head.startswith("-"):
+        base = os.path.basename(head.replace("\\", "/"))
+        if base and base.lower() not in ("for", "while", "if", "do", "echo", "printf", "cat"):
+            return base
+    return protocol or ""
+
+
+def _is_deep_loop(spec: str, body: str, target_summary: str) -> bool:
+    """Return True when a loop is too complex/dynamic to cleanly expand into hosts."""
+    if _RE_NESTED_LOOP.search(body or ""):
+        return True
+    if _RE_IPV4_TWO_OCT_TMPL.search(body or "") or _RE_IPV4_TWO_OCT_RANGE.match(target_summary or ""):
+        return True
+    for m in _RE_CMD_SUB.finditer(spec or ""):
+        sub = (m.group(1) or m.group(2) or "").strip().lower()
+        if not sub:
+            continue
+        first = sub.split(None, 1)[0]
+        if first not in ("cat", "seq"):
+            return True
+    ts = (target_summary or "").strip()
+    if ts.startswith("$") or ts.startswith("(") or ts.startswith("range(") or ts.startswith("ports("):
+        return True
+    return False
 
 # ----------------------------------------------------------------------
 # Enumeration regexes
@@ -378,8 +482,10 @@ def classify_target_scope(target: str) -> str:
     t = (target or "").strip()
     if not t:
         return "hostname"
-    if t.startswith("<file:") or t.startswith("file:"):
+    if t.startswith("<file:") or t.startswith("file:") or t.lower().startswith("in file:"):
         return "file"
+    if t.lower().startswith("loop:"):
+        return ""
     m_range = _RE_IPV4_RANGE.match(t)
     if m_range:
         t = m_range.group(1)
@@ -446,18 +552,93 @@ def _summarize_range(rng: Tuple[int, int, int]) -> str:
 def _extract_concrete_ports(text: str) -> str:
     ports: List[str] = []
     seen: Set[str] = set()
-    for m in _RE_PORT_IN_DEVTCP.finditer(text):
-        p = m.group(2)
-        if p.isdigit() and p not in seen:
+
+    def _push(raw_p: str) -> None:
+        p = (raw_p or "").strip()
+        if not p or "$" in p or p in seen:
+            return
+        if re.match(r"^\d+(?:[,-]\d+)*$", p):
             seen.add(p)
             ports.append(p)
-    for pat in (_RE_PORT_FLAG, _RE_PS_PORT, _RE_SSH_PORT, _RE_DB_PORT):
+
+    for m in _RE_PORT_IN_DEVTCP.finditer(text):
+        if m.group(2).isdigit():
+            _push(m.group(2))
+    for pat in (
+        _RE_PORT_FLAG,
+        _RE_PS_PORT,
+        _RE_SSH_PORT,
+        _RE_DB_PORT,
+        _RE_NC_TELNET_PORT,
+        _RE_URL_ANY_PORT,
+        _RE_RDP_PORT,
+        _RE_WINRM_PORT,
+        _RE_SMB_PORT,
+    ):
         for m in pat.finditer(text):
-            p = m.group(1)
-            if p and "$" not in p and p not in seen and re.match(r"^\d+(?:[,-]\d+)*$", p):
-                seen.add(p)
-                ports.append(p)
+            _push(m.group(1))
+    for pat2 in (_RE_SOCKET_PY_CONN, _RE_PS_TCPCLIENT, _RE_SQLCMD_HOST_PORT):
+        for m in pat2.finditer(text):
+            _push(m.group(2))
     return ",".join(ports[:8])
+
+
+def classify_endpoint_type(target: str) -> str:
+    """Classify a contacted endpoint string into a concise scope type."""
+    t = (target or "").strip()
+    if not t:
+        return ""
+    if t.startswith("<file:") or t.lower().startswith("in file:"):
+        return "file_list"
+    if t.lower().startswith("loop:"):
+        return "loop_logic"
+    if t.startswith("$") or t.startswith("("):
+        return "dynamic"
+    if _RE_IPV4.match(t):
+        return "ip"
+    if _RE_IPV4_CIDR.match(t):
+        return "cidr"
+    if _RE_IPV4_RANGE.match(t) or _RE_IPV4_TWO_OCT_RANGE.match(t):
+        return "ip_range"
+    if "{" in t or "." not in t:
+        return "hostname"
+    return "fqdn"
+
+
+def expand_endpoint_range(target: str, *, max_expand: int = 256) -> List[str]:
+    """Expand bounded IP/hostname ranges or CIDRs into individual endpoint strings."""
+    t = (target or "").strip()
+    if not t or max_expand <= 0:
+        return [t] if t else []
+    m_lr = _RE_IPV4_LAST_RANGE.match(t)
+    if m_lr:
+        pref = m_lr.group(1)
+        a, b = int(m_lr.group(2)), int(m_lr.group(3))
+        lo, hi = (a, b) if a <= b else (b, a)
+        if 0 <= lo and hi <= 255 and (hi - lo + 1) <= max_expand:
+            return [f"{pref}{i}" for i in range(lo, hi + 1)]
+        return [t]
+    m_hb = _RE_HOST_BRACE_RANGE.match(t)
+    if m_hb:
+        p1, a_s, b_s, step_s, p2 = m_hb.groups()
+        a, b = int(a_s), int(b_s)
+        step = max(1, int(step_s)) if step_s else 1
+        pad_w = len(a_s) if (a_s.startswith("0") and len(a_s) > 1) or (b_s.startswith("0") and len(b_s) > 1) else 0
+        seq = range(a, b + 1, step) if a <= b else range(a, b - 1, -step)
+        if len(seq) <= max_expand:
+            return [f"{p1}{i:0{pad_w}d}{p2}" if pad_w else f"{p1}{i}{p2}" for i in seq]
+        return [t]
+    if _RE_IPV4_CIDR.match(t):
+        try:
+            net = ipaddress.ip_network(t, strict=False)
+            if net.num_addresses <= max_expand:
+                hosts = list(net.hosts())
+                if not hosts:
+                    return [str(net.network_address)]
+                return [str(h) for h in hosts]
+        except ValueError:
+            return [t]
+    return [t]
 
 
 def _expand_loop_target(
@@ -533,7 +714,7 @@ def _expand_loop_target(
             if len(valid_targets) > 5:
                 shown += f" (+{len(valid_targets) - 5})"
             scope = classify_target_scope(valid_targets[0])
-            return (shown, body_ports, scope, len(valid_targets), valid_targets[:10])
+            return (shown, body_ports, scope, len(valid_targets), valid_targets[:256])
 
     # Fallback: check concrete targets inside body
     body_hosts = _find_body_concrete_targets(body)
@@ -573,12 +754,15 @@ def extract_programmatic_loops(text: str) -> List[Dict[str, object]]:
     loops: List[Dict[str, object]] = []
     seen_sig: Set[Tuple[str, str, str]] = set()
 
-    def _add(loop_kind: str, var_name: str, spec: str, body: str, rng: Optional[Tuple[int, int, int]], words: Sequence[str], file_src: str) -> None:
+    def _add(loop_kind: str, var_name: str, spec: str, body: str, rng: Optional[Tuple[int, int, int]], words: Sequence[str], file_src: str, raw_snippet: str = "") -> None:
         proto = _detect_protocol(body)
         # Only keep loops that plausibly perform network/connection/enumeration actions
         if proto == "enum" and not any(pat.search(body) for _, pat in _ENUM_RULES):
             return
         tgt, ports, scope, est, concretes = _expand_loop_target(var_name, spec, body, rng, words, file_src)
+        is_deep = (not file_src) and _is_deep_loop(spec, body, tgt)
+        loop_logic = _clean_cmd_one_line(raw_snippet or body, 360)
+        cmd_used = extract_main_network_command(body, proto)
         sig = (loop_kind, tgt, ports)
         if sig in seen_sig:
             return
@@ -598,12 +782,30 @@ def extract_programmatic_loops(text: str) -> List[Dict[str, object]]:
                 "estimated_targets": est,
                 "concrete_targets": concretes,
                 "loop_detail": detail,
+                "is_deep_loop": is_deep,
+                "loop_logic": loop_logic,
+                "command_used": cmd_used,
+                "file_source": file_src.strip("'\"") if file_src else "",
             }
         )
+
+    def _capture_full_bash_loop(text_src: str, start_idx: int, match_end: int, body_str: str) -> Tuple[str, str]:
+        if _RE_NESTED_LOOP.search(body_str):
+            tail = text_src[start_idx:]
+            done_matches = list(re.finditer(r"\bdone\b", tail, re.I))
+            if done_matches:
+                full = tail[: done_matches[-1].end()].strip()
+            else:
+                full = tail.split("\n", 1)[0].strip()
+            # Expand body as well so nested command tool extraction sees inner body
+            inner = full.split("do", 1)[1].strip() if re.search(r"\bdo\b", full, re.I) else body_str
+            return full, inner
+        return text_src[start_idx:match_end].strip(), body_str
 
     # 1. Bash/POSIX `for VAR in <spec>; do <body>; done`
     for m in _RE_BASH_FOR.finditer(s):
         var_n, spec, body = m.group(1), m.group(2).strip(), m.group(3).strip()
+        full_snip, body_full = _capture_full_bash_loop(s, m.start(), m.end(), body)
         file_m = _RE_CAT_SUB.search(spec)
         file_src = file_m.group(1) if file_m else ""
         rng = _parse_range_spec(spec)
@@ -614,17 +816,19 @@ def extract_programmatic_loops(text: str) -> List[Dict[str, object]]:
                 words = [p.strip() for p in mb_l.group(1).split(",") if p.strip()]
             elif not _RE_IPV4_BRACE_RANGE.search(spec) and not _RE_HOST_BRACE_RANGE.search(spec):
                 words = spec.split()
-        _add("BASH FOR", var_n, spec, body, rng, words, file_src)
+        _add("BASH FOR", var_n, spec, body_full, rng, words, file_src, raw_snippet=full_snip)
 
     # 2. `cat FILE | while read VAR; do <body>; done`
     for m in _RE_PIPE_TO_WHILE.finditer(s):
         file_src, var_n, body = m.group(1), m.group(2), m.group(3).strip()
-        _add("WHILE READ", var_n, "", body, None, (), file_src)
+        full_snip, body_full = _capture_full_bash_loop(s, m.start(), m.end(), body)
+        _add("WHILE READ", var_n, "", body_full, None, (), file_src, raw_snippet=full_snip)
 
     # 3. `while read VAR; do <body>; done < FILE`
     for m in _RE_BASH_WHILE_READ.finditer(s):
         var_n, body, file_src = m.group(1), m.group(2).strip(), (m.group(3) or "").strip()
-        _add("WHILE READ", var_n, "", body, None, (), file_src)
+        full_snip, body_full = _capture_full_bash_loop(s, m.start(), m.end(), body)
+        _add("WHILE READ", var_n, "", body_full, None, (), file_src, raw_snippet=full_snip)
 
     # 4. `seq/cat | xargs ...`
     for m in _RE_XARGS_SWEEP.finditer(s):
@@ -637,12 +841,12 @@ def extract_programmatic_loops(text: str) -> List[Dict[str, object]]:
             parts = src_part.split(None, 1)
             if len(parts) == 2:
                 file_src = parts[1].strip()
-        _add("XARGS SWEEP", "", src_part, cmd_part, rng, (), file_src)
+        _add("XARGS SWEEP", "", src_part, cmd_part, rng, (), file_src, raw_snippet=m.group(0).strip())
 
     # 5. PowerShell `A..B | % { ... }`
     for m in _RE_PS_RANGE_FOREACH.finditer(s):
         a, b, body = int(m.group(1)), int(m.group(2)), m.group(3).strip()
-        _add("PS FOREACH", "_", f"{a}..{b}", body, (a, b, 1), (), "")
+        _add("PS FOREACH", "_", f"{a}..{b}", body, (a, b, 1), (), "", raw_snippet=m.group(0).strip())
 
     # 6. PowerShell `foreach ($v in @(...)) { ... }`
     for m in _RE_PS_FOREACH.finditer(s):
@@ -652,18 +856,19 @@ def extract_programmatic_loops(text: str) -> List[Dict[str, object]]:
         if rng is None:
             clean_spec = re.sub(r"^@\((.*)\)$", r"\1", spec).strip()
             words = [w.strip().strip("'\"") for w in re.split(r"[,\s]+", clean_spec) if w.strip()]
-        _add("PS FOREACH", var_n, spec, body, rng, words, "")
+        _add("PS FOREACH", var_n, spec, body, rng, words, "", raw_snippet=m.group(0).strip())
 
     # 7. PowerShell `Get-Content FILE | % { ... }`
     for m in _RE_PS_GET_CONTENT_FOREACH.finditer(s):
         file_src, body = m.group(1).strip(), m.group(2).strip()
-        _add("PS FOREACH", "_", "", body, None, (), file_src)
+        _add("PS FOREACH", "_", "", body, None, (), file_src, raw_snippet=m.group(0).strip())
 
     # 8. Python `for v in range(...)` (also supports list/generator comprehensions `[expr for v in range(...)]`)
     for m in _RE_PY_FOR_RANGE.finditer(s):
         var_n = m.group(1)
         g2, g3, g4 = m.group(2), m.group(3), m.group(4)
         body = m.group(5).strip()
+        raw_snip = m.group(0).strip()
         if not body.strip(" \t'\"]);"):
             # Extract preceding comprehension expression from its opening '[' (or '(' for generators)
             prefix = s[: m.start()]
@@ -672,16 +877,18 @@ def extract_programmatic_loops(text: str) -> List[Dict[str, object]]:
                 open_idx = prefix.rfind("(")
             if open_idx >= 0:
                 body = prefix[open_idx + 1 :].strip()
+                raw_snip = s[open_idx : m.end()].strip()
         if g3 is None:
             rng = (0, max(0, int(g2) - 1), 1)
         else:
             step = int(g4) if g4 else 1
             rng = (int(g2), max(int(g2), int(g3) - 1), max(1, step))
-        _add("PYTHON FOR", var_n, f"range({g2},{g3 or ''})", body, rng, (), "")
+        _add("PYTHON FOR", var_n, f"range({g2},{g3 or ''})", body, rng, (), "", raw_snippet=raw_snip)
 
     # 9. Python `for v in [...]` (also supports comprehensions `[expr for v in [...]]`)
     for m in _RE_PY_FOR_LIST.finditer(s):
         var_n, raw_list, body = m.group(1), m.group(2), m.group(3).strip()
+        raw_snip = m.group(0).strip()
         if not body.strip(" \t'\"]);"):
             prefix = s[: m.start()]
             open_idx = prefix.rfind("[")
@@ -689,8 +896,9 @@ def extract_programmatic_loops(text: str) -> List[Dict[str, object]]:
                 open_idx = prefix.rfind("(")
             if open_idx >= 0:
                 body = prefix[open_idx + 1 :].strip()
+                raw_snip = s[open_idx : m.end()].strip()
         words = [w.strip().strip("'\"") for w in raw_list.split(",") if w.strip()]
-        _add("PYTHON FOR", var_n, raw_list, body, None, words, "")
+        _add("PYTHON FOR", var_n, raw_list, body, None, words, "", raw_snippet=raw_snip)
 
     return loops
 
@@ -756,25 +964,65 @@ def extract_connection_attempts(text: str) -> List[Dict[str, object]]:
     for m in _RE_NC_CMD.finditer(s):
         _add("nc", m.group(1), m.group(2))
 
-    for m in _RE_DB_CMD.finditer(s):
-        pm = _RE_DB_PORT.search(s)
-        _add("db", m.group(1), pm.group(1) if pm else "")
+    sql_matched_hosts: Set[str] = set()
+    for m in _RE_SQLCMD_HOST_PORT.finditer(s):
+        host_s, port_s = m.group(1), m.group(2)
+        sql_matched_hosts.add(host_s.lower())
+        _add("db", host_s, port_s)
 
-    smb_matched = False
-    for m in _RE_SMB_WINRM_RDP.finditer(s):
-        smb_matched = True
+    for m in _RE_DB_CMD.finditer(s):
+        host_s = m.group(1)
+        if host_s.lower() in sql_matched_hosts:
+            continue
+        pm = _RE_DB_PORT.search(s)
+        _add("db", host_s, pm.group(1) if pm else "")
+
+    for m in _RE_SOCKET_PY_CONN.finditer(s):
+        _add("python_socket", m.group(1), m.group(2))
+
+    for m in _RE_PS_TCPCLIENT.finditer(s):
+        _add("powershell", m.group(1), m.group(2))
+
+    imp_matched = False
+    for m in _RE_IMPACKET_TARGET.finditer(s):
         low = m.group(0).lower()
         if any(k in low for k in ("gettgt", "getst", "getuserspns", "getnpusers", "ticketer")):
             proto = "kerberos"
-        elif "winrm" in low or "winrs" in low:
-            proto = "winrm"
-        elif "rdp" in low or "rdesktop" in low or "mstsc" in low or "vncviewer" in low:
-            proto = "rdp"
-        elif " ldap" in low:
-            proto = "ldap"
+        elif "mssqlclient" in low:
+            proto = "db"
         else:
             proto = "smb"
+        imp_matched = True
         _add(proto, m.group(1), "")
+
+    smb_matched = imp_matched
+    if not imp_matched:
+        for m in _RE_SMB_WINRM_RDP.finditer(s):
+            smb_matched = True
+            low = m.group(0).lower()
+            port_s = ""
+            if any(k in low for k in ("gettgt", "getst", "getuserspns", "getnpusers", "ticketer")):
+                proto = "kerberos"
+            elif "mssqlclient" in low:
+                proto = "db"
+            elif "winrm" in low or "winrs" in low:
+                proto = "winrm"
+                wm = _RE_WINRM_PORT.search(s)
+                if wm:
+                    port_s = wm.group(1)
+            elif "rdp" in low or "rdesktop" in low or "mstsc" in low or "vncviewer" in low:
+                proto = "rdp"
+                rm = _RE_RDP_PORT.search(s)
+                if rm:
+                    port_s = rm.group(1)
+            elif " ldap" in low:
+                proto = "ldap"
+            else:
+                proto = "smb"
+                sm = _RE_SMB_PORT.search(s)
+                if sm:
+                    port_s = sm.group(1)
+            _add(proto, m.group(1), port_s)
 
     if not smb_matched:
         for m in _RE_SMB_WINRM_BARE.finditer(s):
@@ -990,6 +1238,7 @@ def analyze_connections_and_enum(
         sev: str,
         via_loop: bool,
         event_id: int,
+        sample_cmd: str = "",
     ) -> None:
         key = tgt.strip().lower()
         if not key or key.startswith("$"):
@@ -1008,9 +1257,12 @@ def analyze_connections_and_enum(
                 "first_seen": ts,
                 "last_seen": ts,
                 "event_ids": [],
+                "sample_command": sample_cmd[:400] if sample_cmd else "",
                 "_seen_eids": set(),
             }
             target_acc[key] = ta
+        elif not ta.get("sample_command") and sample_cmd:
+            ta["sample_command"] = sample_cmd[:400]
         ta["hit_count"] = int(ta["hit_count"]) + 1
         if via_loop:
             ta["via_loop"] = True
@@ -1075,17 +1327,23 @@ def analyze_connections_and_enum(
                 pcat = _PROTO_TO_CAT.get(lp_proto)
                 if pcat:
                     _bump_cat(pcat, item_sev, is_loop=True)
-                _acc_target(
-                    str(lp["target_summary"]),
-                    str(lp["ip_scope"]),
-                    lp_proto,
-                    str(lp["ports"]),
-                    src_host,
-                    ts,
-                    item_sev,
-                    True,
-                    eid,
-                )
+                full_cmd = txt if is_dec else raw_text
+                ep_list = list(lp.get("concrete_targets") or ())  # type: ignore[arg-type]
+                if not ep_list and lp.get("target_summary"):
+                    ep_list = [str(lp["target_summary"])]
+                for ep_val in ep_list:
+                    _acc_target(
+                        str(ep_val),
+                        classify_target_scope(str(ep_val)) or str(lp["ip_scope"]),
+                        lp_proto,
+                        str(lp["ports"]),
+                        src_host,
+                        ts,
+                        item_sev,
+                        True,
+                        eid,
+                        sample_cmd=full_cmd,
+                    )
                 items.append(
                     {
                         "event_id": eid,
@@ -1102,6 +1360,7 @@ def analyze_connections_and_enum(
                         "is_loop": True,
                         "loop_kind": str(lp["loop_kind"]),
                         "target_summary": str(lp["target_summary"]),
+                        "contacted_endpoints": ep_list,
                         "ports": str(lp["ports"]),
                         "ip_scope": str(lp["ip_scope"]),
                         "estimated_targets": int(lp["estimated_targets"]),
@@ -1109,8 +1368,14 @@ def analyze_connections_and_enum(
                         "verified": verified,
                         "from_decoded": is_dec,
                         "mitre_techniques": mitre_techs,
-                        "snippet": (txt if is_dec else raw_text)[:400],
+                        "snippet": full_cmd[:400],
+                        "full_command": full_cmd,
                         "loop_detail": str(lp["loop_detail"]),
+                        "command_used": str(lp.get("command_used") or extract_main_network_command(full_cmd, lp_proto)),
+                        "credentials": trace_creds.extract_connection_credentials(full_cmd, "" if is_dec else dec_text, obfuscate=True),
+                        "is_deep_loop": bool(lp.get("is_deep_loop")),
+                        "loop_logic": str(lp.get("loop_logic") or ""),
+                        "file_source": str(lp.get("file_source") or ""),
                     }
                 )
 
@@ -1134,6 +1399,7 @@ def analyze_connections_and_enum(
                         if c_proto == "kerberos":
                             linux_kerberos_cnt += 1
                     _bump_cat(cat_key, item_sev, is_loop=False)
+                    full_cmd = txt if is_dec else raw_text
                     if c_tgt:
                         _acc_target(
                             c_tgt,
@@ -1145,6 +1411,7 @@ def analyze_connections_and_enum(
                             item_sev,
                             False,
                             eid,
+                            sample_cmd=full_cmd,
                         )
                     items.append(
                         {
@@ -1162,6 +1429,7 @@ def analyze_connections_and_enum(
                             "is_loop": False,
                             "loop_kind": "",
                             "target_summary": c_tgt,
+                            "contacted_endpoints": [c_tgt] if c_tgt else [],
                             "ports": c_port,
                             "ip_scope": str(cn["ip_scope"]),
                             "estimated_targets": 1 if c_tgt else 0,
@@ -1169,8 +1437,14 @@ def analyze_connections_and_enum(
                             "verified": verified,
                             "from_decoded": is_dec,
                             "mitre_techniques": mitre_techs,
-                            "snippet": (txt if is_dec else raw_text)[:400],
+                            "snippet": full_cmd[:400],
+                            "full_command": full_cmd,
                             "loop_detail": "",
+                            "command_used": extract_main_network_command(full_cmd, c_proto),
+                            "credentials": trace_creds.extract_connection_credentials(full_cmd, "" if is_dec else dec_text, obfuscate=True),
+                            "is_deep_loop": False,
+                            "loop_logic": "",
+                            "file_source": "",
                         }
                     )
 
@@ -1206,6 +1480,7 @@ def analyze_connections_and_enum(
                         "is_loop": ev_has_loop,
                         "loop_kind": "",
                         "target_summary": "",
+                        "contacted_endpoints": [],
                         "ports": "",
                         "ip_scope": "",
                         "estimated_targets": 0,
@@ -1241,6 +1516,7 @@ def analyze_connections_and_enum(
                 "first_seen": str(ta["first_seen"]),
                 "last_seen": str(ta["last_seen"]),
                 "event_ids": list(ta["event_ids"]),  # type: ignore[arg-type]
+                "sample_command": str(ta.get("sample_command") or ""),
             }
         )
     targets_out.sort(
@@ -1268,3 +1544,234 @@ def analyze_connections_and_enum(
         "targets": targets_out,
         "items": items,
     }
+
+
+def _clean_cmd_one_line(cmd: str, max_len: int = 2000) -> str:
+    s = " ".join((cmd or "").replace("\r", " ").replace("\n", " ").replace("\t", " ").split())
+    if max_len > 3 and len(s) > max_len:
+        return s[: max_len - 3] + "..."
+    return s
+
+
+def extract_contacted_endpoints(
+    events: Sequence[Dict[str, object]],
+    *,
+    explicit_host_os: Optional[Dict[str, str]] = None,
+    unique: bool = False,
+    expand_ranges: bool = False,
+    max_expand: int = 256,
+) -> List[Dict[str, object]]:
+    """Extract contacted network endpoints (direct connections + programmatic loops) for scope building."""
+    meta_by_id: Dict[int, Tuple[str, str, object]] = {}
+    for ev in events:
+        eid = int(ev.get("id") or 0)
+        if eid > 0:
+            meta_by_id[eid] = (
+                str(ev.get("source") or ""),
+                str(ev.get("file") or ""),
+                ev.get("line_no", ""),
+            )
+
+    res = analyze_connections_and_enum(events, explicit_host_os=explicit_host_os)
+    rows: List[Dict[str, object]] = []
+    seen_occ: Set[Tuple[int, str, str, str]] = set()
+
+    for it in res.get("items") or ():  # type: ignore[attr-defined]
+        kind = str(it.get("kind") or "")
+        if kind not in ("connection", "loop"):
+            continue
+        raw_eps = [str(e).strip() for e in (it.get("contacted_endpoints") or ()) if str(e).strip()]  # type: ignore[attr-defined]
+        if not raw_eps:
+            continue
+        eid = int(it.get("event_id") or 0)
+        src_name, file_p, line_no = meta_by_id.get(eid, ("", "", ""))
+        is_loop = bool(it.get("is_loop"))
+        ports_s = str(it.get("ports") or "")
+        proto_s = str(it.get("protocol") or "")
+        cmd_s = _clean_cmd_one_line(str(it.get("full_command") or it.get("snippet") or ""))
+        cmd_used_s = str(it.get("command_used") or extract_main_network_command(cmd_s, proto_s))
+        creds_s = str(it.get("credentials") or "")
+        is_deep = bool(it.get("is_deep_loop"))
+        loop_logic_s = str(it.get("loop_logic") or cmd_s)
+        file_src_s = str(it.get("file_source") or "")
+        full_cmd_raw = str(it.get("full_command") or "")
+        cmd_s = trace_creds.redact_command_secrets(cmd_s, extra_source=full_cmd_raw)
+        loop_logic_s = trace_creds.redact_command_secrets(loop_logic_s, extra_source=full_cmd_raw)
+        est_orig = int(it.get("estimated_targets") or 0)
+        attrib = "analyst_verified" if it.get("verified") else "automated"
+
+        for raw_ep in raw_eps:
+            if file_src_s or raw_ep.startswith("<file:"):
+                fname_raw = file_src_s or raw_ep[6:].rstrip(">")
+                fname_lbl = os.path.basename(fname_raw.replace("\\", "/")) or fname_raw
+                expanded = [f"in file: {fname_lbl}"]
+                was_expanded = False
+            elif is_deep and not _RE_IPV4_CIDR.match(raw_ep):
+                expanded = [f"loop: {_clean_cmd_one_line(loop_logic_s, 300)}"]
+                was_expanded = False
+            else:
+                expanded = expand_endpoint_range(raw_ep, max_expand=max_expand) if expand_ranges else [raw_ep]
+                was_expanded = len(expanded) > 1 or (expand_ranges and expanded[0] != raw_ep)
+            for ep in expanded:
+                ep_clean = ep.strip()
+                if not ep_clean:
+                    continue
+                sig = (eid, ep_clean.lower(), ports_s, proto_s)
+                if sig in seen_occ:
+                    continue
+                seen_occ.add(sig)
+                ep_type = classify_endpoint_type(ep_clean)
+                if ep_type == "file_list":
+                    ep_scope = "file"
+                elif ep_type == "loop_logic":
+                    ep_scope = ""
+                elif ep_type in ("ip", "cidr", "ip_range", "fqdn"):
+                    ep_scope = classify_target_scope(ep_clean)
+                else:
+                    ep_scope = str(it.get("ip_scope") or "")
+                if was_expanded or ep_type in ("ip", "fqdn", "hostname"):
+                    est_val: object = 1
+                elif est_orig > 0:
+                    est_val = est_orig
+                else:
+                    est_val = ""
+                rows.append(
+                    {
+                        "ts": str(it.get("ts") or ""),
+                        "source_host": str(it.get("source_host") or ""),
+                        "source_os": str(it.get("origin_os") or ""),
+                        "user": str(it.get("user") or ""),
+                        "endpoint": ep_clean,
+                        "endpoint_type": ep_type,
+                        "ip_scope": ep_scope,
+                        "ports": ports_s,
+                        "protocol": proto_s,
+                        "command_used": cmd_used_s,
+                        "credentials": creds_s,
+                        "via_loop": "yes" if is_loop else "no",
+                        "loop_kind": str(it.get("loop_kind") or ""),
+                        "estimated_targets": est_val,
+                        "severity": str(it.get("severity") or "info"),
+                        "alert_tag": str(it.get("alert_tag") or ""),
+                        "attribution": attrib,
+                        "mitre_techniques": str(it.get("mitre_techniques") or ""),
+                        "command": cmd_s,
+                        "source": src_name,
+                        "file": file_p,
+                        "line_no": line_no,
+                    }
+                )
+
+    rows.sort(key=lambda r: (str(r["ts"] or "9999"), str(r["source_host"]).lower(), str(r["endpoint"]).lower()))
+    if not unique:
+        return rows
+
+    agg: Dict[Tuple[str, str], Dict[str, object]] = {}
+    for r in rows:
+        key = (str(r["source_host"]).lower(), str(r["endpoint"]).lower())
+        rec = agg.get(key)
+        if rec is None:
+            rec = {
+                "source_host": r["source_host"],
+                "source_os": r["source_os"],
+                "endpoint": r["endpoint"],
+                "endpoint_type": r["endpoint_type"],
+                "ip_scope": r["ip_scope"],
+                "first_seen": r["ts"],
+                "last_seen": r["ts"],
+                "hit_count": 0,
+                "_ports": set(),
+                "_protocols": set(),
+                "_commands_used": set(),
+                "_credentials": set(),
+                "via_loop": False,
+                "_users": set(),
+                "max_severity": str(r["severity"] or "info"),
+                "_alert_tags": set(),
+                "_verified": False,
+                "_mitre": set(),
+                "sample_command": r["command"],
+                "sample_file": r["file"],
+                "sample_line_no": r["line_no"],
+            }
+            agg[key] = rec
+        rec["hit_count"] = int(rec["hit_count"]) + 1  # type: ignore[arg-type]
+        if not rec["source_os"] and r["source_os"]:
+            rec["source_os"] = r["source_os"]
+        ts_s = str(r["ts"] or "")
+        if ts_s:
+            if not rec["first_seen"] or ts_s < str(rec["first_seen"]):
+                rec["first_seen"] = ts_s
+            if not rec["last_seen"] or ts_s > str(rec["last_seen"]):
+                rec["last_seen"] = ts_s
+        for p_part in str(r["ports"] or "").split(","):
+            if p_part.strip():
+                rec["_ports"].add(p_part.strip())  # type: ignore[union-attr]
+        if r["protocol"]:
+            rec["_protocols"].add(str(r["protocol"]))  # type: ignore[union-attr]
+        if r["command_used"]:
+            rec["_commands_used"].add(str(r["command_used"]))  # type: ignore[union-attr]
+        for c_part in str(r["credentials"] or "").split(";"):
+            if c_part.strip():
+                rec["_credentials"].add(c_part.strip())  # type: ignore[union-attr]
+        if r["via_loop"] == "yes":
+            rec["via_loop"] = True
+        if r["user"]:
+            rec["_users"].add(str(r["user"]))  # type: ignore[union-attr]
+        rec["max_severity"] = _higher_sev(str(rec["max_severity"]), str(r["severity"] or "info"))
+        if r["alert_tag"]:
+            rec["_alert_tags"].add(str(r["alert_tag"]))  # type: ignore[union-attr]
+        if r["attribution"] == "analyst_verified":
+            rec["_verified"] = True
+        for mt in str(r["mitre_techniques"] or "").split(","):
+            if mt.strip():
+                rec["_mitre"].add(mt.strip())  # type: ignore[union-attr]
+        if not rec["sample_command"] and r["command"]:
+            rec["sample_command"] = r["command"]
+            rec["sample_file"] = r["file"]
+            rec["sample_line_no"] = r["line_no"]
+
+    def _port_sort_key(p: str) -> Tuple[int, int, str]:
+        if p.isdigit():
+            return (0, int(p), p)
+        head = p.split("-", 1)[0]
+        if head.isdigit():
+            return (1, int(head), p)
+        return (2, 0, p)
+
+    out_u: List[Dict[str, object]] = []
+    for rec in agg.values():
+        out_u.append(
+            {
+                "source_host": str(rec["source_host"]),
+                "source_os": str(rec["source_os"]),
+                "endpoint": str(rec["endpoint"]),
+                "endpoint_type": str(rec["endpoint_type"]),
+                "ip_scope": str(rec["ip_scope"]),
+                "first_seen": str(rec["first_seen"]),
+                "last_seen": str(rec["last_seen"]),
+                "hit_count": int(rec["hit_count"]),  # type: ignore[arg-type]
+                "ports": ",".join(sorted(rec["_ports"], key=_port_sort_key)),  # type: ignore[arg-type]
+                "protocols": ", ".join(sorted(rec["_protocols"])),  # type: ignore[arg-type]
+                "commands_used": ", ".join(sorted(rec["_commands_used"])),  # type: ignore[arg-type]
+                "credentials": "; ".join(sorted(rec["_credentials"])),  # type: ignore[arg-type]
+                "via_loop": "yes" if rec["via_loop"] else "no",
+                "users": "; ".join(sorted(rec["_users"])),  # type: ignore[arg-type]
+                "max_severity": str(rec["max_severity"]),
+                "alert_tags": "; ".join(sorted(rec["_alert_tags"])),  # type: ignore[arg-type]
+                "attribution": "analyst_verified" if rec["_verified"] else "automated",
+                "mitre_techniques": ", ".join(sorted(rec["_mitre"])),  # type: ignore[arg-type]
+                "sample_command": str(rec["sample_command"]),
+                "sample_file": str(rec["sample_file"]),
+                "sample_line_no": rec["sample_line_no"],
+            }
+        )
+    out_u.sort(
+        key=lambda r: (
+            -SEVERITY_RANK.get(str(r["max_severity"]), 0),
+            -int(r["hit_count"]),  # type: ignore[arg-type]
+            str(r["source_host"]).lower(),
+            str(r["endpoint"]).lower(),
+        )
+    )
+    return out_u

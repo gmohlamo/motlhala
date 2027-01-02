@@ -1486,12 +1486,91 @@ IOC_UNIQUE_CSV_COLUMNS: Tuple[str, ...] = (
 )
 
 
+ENDPOINTS_CSV_COLUMNS: Tuple[str, ...] = (
+    "ts",
+    "source_host",
+    "endpoint",
+    "ports",
+    "protocol",
+    "command_used",
+    "credentials",
+    "source_os",
+    "user",
+    "endpoint_type",
+    "ip_scope",
+    "via_loop",
+    "loop_kind",
+    "estimated_targets",
+    "severity",
+    "alert_tag",
+    "attribution",
+    "mitre_techniques",
+    "command",
+    "source",
+    "file",
+    "line_no",
+)
+
+ENDPOINTS_UNIQUE_CSV_COLUMNS: Tuple[str, ...] = (
+    "source_host",
+    "endpoint",
+    "ports",
+    "protocols",
+    "commands_used",
+    "credentials",
+    "source_os",
+    "endpoint_type",
+    "ip_scope",
+    "first_seen",
+    "last_seen",
+    "hit_count",
+    "via_loop",
+    "users",
+    "max_severity",
+    "alert_tags",
+    "attribution",
+    "mitre_techniques",
+    "sample_command",
+    "sample_file",
+    "sample_line_no",
+)
+
+CREDENTIALS_CSV_COLUMNS: Tuple[str, ...] = (
+    "ts",
+    "username",
+    "obfuscated_password",
+    "where_seen",
+    "cred_kind",
+    "source_host",
+    "source",
+    "file",
+    "line_no",
+    "command",
+)
+
+CREDENTIALS_UNIQUE_CSV_COLUMNS: Tuple[str, ...] = (
+    "first_seen",
+    "last_seen",
+    "hit_count",
+    "username",
+    "obfuscated_password",
+    "where_seen",
+    "cred_kind",
+    "source_host",
+    "sample_command",
+)
+
+
 CSV_COLUMN_SCHEMAS: Dict[str, Tuple[str, ...]] = {
     "trace": CSV_COLUMNS,
     "case": CSV_COLUMNS,
     "extract": EXTRACT_CSV_COLUMNS,
     "ioc": IOC_CSV_COLUMNS,
     "ioc_unique": IOC_UNIQUE_CSV_COLUMNS,
+    "endpoints": ENDPOINTS_CSV_COLUMNS,
+    "endpoints_unique": ENDPOINTS_UNIQUE_CSV_COLUMNS,
+    "credentials": CREDENTIALS_CSV_COLUMNS,
+    "credentials_unique": CREDENTIALS_UNIQUE_CSV_COLUMNS,
 }
 
 
@@ -1563,3 +1642,447 @@ def write_iocs_csv(
                 }
             writer.writerow([row_map[c] for c in cols])
     return len(rows)
+
+
+# ----------------------------------------------------------------------
+# Contacted Endpoints Scope writers (connections + programmatic loops)
+# ----------------------------------------------------------------------
+
+def _endpoints_summary_stats(rows: Sequence[Dict[str, object]], *, unique: bool = False) -> Dict[str, int]:
+    ep_set = {str(r.get("endpoint") or "").lower() for r in rows if r.get("endpoint")}
+    int_cnt = sum(1 for r in rows if str(r.get("ip_scope") or "").lower() == "internal")
+    ext_cnt = sum(1 for r in rows if str(r.get("ip_scope") or "").lower() == "internet")
+    loop_cnt = sum(1 for r in rows if str(r.get("via_loop") or "").lower() == "yes")
+    return {
+        "rows": len(rows),
+        "unique_endpoints": len(ep_set),
+        "internal": int_cnt,
+        "internet": ext_cnt,
+        "via_loop": loop_cnt,
+    }
+
+
+def write_endpoints_csv(
+    rows: Sequence[Dict[str, object]],
+    out_path: str,
+    *,
+    unique: bool = False,
+    columns: Optional[Sequence[str] | str] = None,
+) -> int:
+    """Write contacted endpoints (chronological or unique scope rollup) to RFC-4180 CSV."""
+    base_cols = ENDPOINTS_UNIQUE_CSV_COLUMNS if unique else ENDPOINTS_CSV_COLUMNS
+    cols = resolve_csv_columns(base_cols, columns)
+    abs_out = os.path.abspath(out_path)
+    parent = os.path.dirname(abs_out)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(abs_out, "w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(cols)
+        for r in rows:
+            writer.writerow(["" if r.get(c) is None else r.get(c, "") for c in cols])
+    return len(rows)
+
+
+def write_endpoints_json(
+    rows: Sequence[Dict[str, object]],
+    out_path: str,
+    *,
+    title: str = "Contacted Endpoints Scope",
+    subtitle: str = "",
+    unique: bool = False,
+) -> str:
+    """Write contacted endpoints JSON, omitting empty optional fields cleanly."""
+    abs_out = os.path.abspath(out_path)
+    parent = os.path.dirname(abs_out)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    keep_always = {"endpoint", "command"} if not unique else {"endpoint", "sample_command"}
+    cleaned: List[Dict[str, object]] = []
+    for r in rows:
+        item: Dict[str, object] = {}
+        for k, v in r.items():
+            if k in keep_always or (v is not None and v != ""):
+                item[k] = v
+        cleaned.append(item)
+    payload = {
+        "title": title,
+        "subtitle": subtitle,
+        "unique": bool(unique),
+        "count": len(cleaned),
+        "endpoints": cleaned,
+    }
+    with open(abs_out, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, ensure_ascii=False)
+    return abs_out
+
+
+def write_endpoints_markdown(
+    rows: Sequence[Dict[str, object]],
+    out_path: str,
+    *,
+    title: str = "Contacted Endpoints Scope",
+    subtitle: str = "",
+    unique: bool = False,
+) -> str:
+    """Write contacted endpoints scope table in Markdown, omitting completely empty optional columns."""
+    abs_out = os.path.abspath(out_path)
+    parent = os.path.dirname(abs_out)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    st = _endpoints_summary_stats(rows, unique=unique)
+    has_ports = any(str(r.get("ports") or "").strip() for r in rows)
+    has_creds = any(str(r.get("credentials") or "").strip() for r in rows)
+
+    lines: List[str] = [f"# {title}", ""]
+    if subtitle:
+        lines.extend([subtitle, ""])
+    lines.extend(
+        [
+            f"- **Rows**: {st['rows']} | **Unique Endpoints**: {st['unique_endpoints']} | "
+            f"**Internal**: {st['internal']} | **Internet**: {st['internet']} | **Via Loop**: {st['via_loop']}",
+            "",
+        ]
+    )
+    if not rows:
+        lines.append("_No contacted network endpoints detected._\n")
+    else:
+        hdr = ["Window" if unique else "Time", "Source Host", "Target Host"]
+        sep = ["---", "---", "---"]
+        if has_ports:
+            hdr.append("Target Port")
+            sep.append("---")
+        hdr.extend(["Protocol", "Command Used"])
+        sep.extend(["---", "---"])
+        if has_creds:
+            hdr.append("Credentials")
+            sep.append("---")
+        if unique:
+            hdr.append("Hits")
+            sep.append("---:")
+        lines.append("| " + " | ".join(hdr) + " |")
+        lines.append("| " + " | ".join(sep) + " |")
+        for r in rows:
+            time_cell = (
+                f"{r.get('first_seen') or 'undated'} .. {r.get('last_seen') or 'undated'}"
+                if unique
+                else str(r.get("ts") or "undated")
+            )
+            cells = [
+                _md_cell(time_cell, 44),
+                _md_cell(str(r.get("source_host") or "-"), 32),
+                f"`{_md_cell(str(r.get('endpoint') or ''), 120)}`",
+            ]
+            if has_ports:
+                cells.append(_md_cell(str(r.get("ports") or "-"), 24))
+            cells.append(_md_cell(str(r.get("protocols" if unique else "protocol") or "-"), 24))
+            cmd_used_val = str(r.get("commands_used" if unique else "command_used") or "-")
+            cells.append(f"`{_md_cell(cmd_used_val, 36)}`")
+            if has_creds:
+                cells.append(f"`{_md_cell(str(r.get('credentials') or '-'), 80)}`")
+            if unique:
+                cells.append(str(r.get("hit_count", 1)))
+            lines.append("| " + " | ".join(cells) + " |")
+        lines.append("")
+    with open(abs_out, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+    return abs_out
+
+
+def write_endpoints_typst(
+    rows: Sequence[Dict[str, object]],
+    out_path: str,
+    *,
+    title: str = "Contacted Endpoints Scope",
+    subtitle: str = "",
+    unique: bool = False,
+) -> str:
+    """Write a landscape pure-native Typst contacted endpoints scope report."""
+    abs_out = os.path.abspath(out_path)
+    parent = os.path.dirname(abs_out)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    st = _endpoints_summary_stats(rows, unique=unique)
+    has_ports = any(str(r.get("ports") or "").strip() for r in rows)
+    has_creds = any(str(r.get("credentials") or "").strip() for r in rows)
+
+    lines: List[str] = [
+        "// Generated by motlhala trace (contacted endpoints scope report)",
+        '#set page(paper: "a4", flipped: true, margin: 1.0cm, fill: rgb("#ffffff"), footer: align(right, text(size: 7pt, fill: rgb("#64748b"), context [Page #counter(page).display("1 / 1", both: true)])))',
+        '#set text(font: "Liberation Sans", size: 7.4pt, fill: rgb("#0f172a"), hyphenate: false)',
+        r'#let wrap-long(s) = s.replace(regex("[^\\s]{14,}"), m => m.text.clusters().join(sym.zws))',
+        '#let wrap-code(s) = text(font: "Liberation Mono", size: 6.4pt, wrap-long(s))',
+        "",
+        f"#heading(level: 1, {_typst_str(title)})",
+    ]
+    if subtitle:
+        lines.append(f'#text(size: 7.6pt, fill: rgb("#475569"), {_typst_str(subtitle)})')
+    lines.extend(
+        [
+            "#v(6pt)",
+            "#grid(columns: (1fr, 1fr, 1fr, 1fr, 1fr), column-gutter: 6pt,",
+            f'  rect(width: 100%, radius: 4pt, fill: rgb("#f8fafc"), stroke: 0.6pt + rgb("#cbd5e1"), inset: 6pt)[#text(size: 6.8pt, fill: rgb("#475569"))[Rows]\\ *{st["rows"]}*],',
+            f'  rect(width: 100%, radius: 4pt, fill: rgb("#f8fafc"), stroke: 0.6pt + rgb("#cbd5e1"), inset: 6pt)[#text(size: 6.8pt, fill: rgb("#475569"))[Unique Endpoints]\\ *{st["unique_endpoints"]}*],',
+            f'  rect(width: 100%, radius: 4pt, fill: rgb("#f8fafc"), stroke: 0.6pt + rgb("#cbd5e1"), inset: 6pt)[#text(size: 6.8pt, fill: rgb("#475569"))[Internal]\\ *{st["internal"]}*],',
+            f'  rect(width: 100%, radius: 4pt, fill: rgb("#f8fafc"), stroke: 0.6pt + rgb("#cbd5e1"), inset: 6pt)[#text(size: 6.8pt, fill: rgb("#475569"))[Internet]\\ *{st["internet"]}*],',
+            f'  rect(width: 100%, radius: 4pt, fill: rgb("#f8fafc"), stroke: 0.6pt + rgb("#cbd5e1"), inset: 6pt)[#text(size: 6.8pt, fill: rgb("#475569"))[Via Loop]\\ *{st["via_loop"]}*],',
+            ")",
+            "#v(8pt)",
+        ]
+    )
+    if not rows:
+        lines.append("_No contacted network endpoints detected._")
+    else:
+        col_widths = ["13%" if unique else "12%", "11%", "1fr"]
+        hdrs = [
+            f'strong({"Window" if unique else "Time"!r})'.replace("'", '"'),
+            'strong("Source Host")',
+            'strong("Target Host")',
+        ]
+        if has_ports:
+            col_widths.append("9%")
+            hdrs.append('strong("Target Port")')
+        col_widths.extend(["9%", "12%"])
+        hdrs.extend(['strong("Protocol")', 'strong("Command Used")'])
+        if has_creds:
+            col_widths.append("20%")
+            hdrs.append('strong("Credentials")')
+        if unique:
+            col_widths.append("5%")
+            hdrs.append('strong("Hits")')
+        lines.extend(
+            [
+                "#table(",
+                f"  columns: ({', '.join(col_widths)}),",
+                "  align: top,",
+                "  inset: (x: 4pt, y: 3.5pt),",
+                '  stroke: 0.5pt + rgb("#cbd5e1"),',
+                '  fill: (_, y) => if y == 0 { rgb("#e2e8f0") } else if calc.odd(y) { rgb("#f8fafc") } else { none },',
+                f"  table.header({', '.join(hdrs)}),",
+            ]
+        )
+        for r in rows:
+            time_cell = (
+                f"{r.get('first_seen') or 'undated'} .. {r.get('last_seen') or 'undated'}"
+                if unique
+                else str(r.get("ts") or "undated")
+            )
+            cells = [
+                f"wrap-long({_typst_str(time_cell)})",
+                f"wrap-long({_typst_str(str(r.get('source_host') or '-'))})",
+                f"wrap-code({_typst_str(str(r.get('endpoint') or ''))})",
+            ]
+            if has_ports:
+                cells.append(f"wrap-long({_typst_str(str(r.get('ports') or '-'))})")
+            cells.append(f"wrap-long({_typst_str(str(r.get('protocols' if unique else 'protocol') or '-'))})")
+            cmd_used_val = str(r.get("commands_used" if unique else "command_used") or "-")
+            cells.append(f"wrap-code({_typst_str(cmd_used_val)})")
+            if has_creds:
+                cells.append(f"wrap-code({_typst_str(str(r.get('credentials') or '-'))})")
+            if unique:
+                cells.append(_typst_str(str(r.get("hit_count", 1))))
+            lines.append(f"  {', '.join(cells)},")
+        lines.append(")")
+    lines.append("")
+    with open(abs_out, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+    return abs_out
+
+
+# ----------------------------------------------------------------------
+# Credentials Scope writers
+# ----------------------------------------------------------------------
+
+def write_credentials_csv(
+    rows: Sequence[Dict[str, object]],
+    out_path: str,
+    *,
+    unique: bool = False,
+    columns: Optional[Sequence[str] | str] = None,
+) -> int:
+    """Write credentials scope rows (chronological or unique rollup) to RFC-4180 CSV."""
+    base_cols = CREDENTIALS_UNIQUE_CSV_COLUMNS if unique else CREDENTIALS_CSV_COLUMNS
+    cols = resolve_csv_columns(base_cols, columns)
+    abs_out = os.path.abspath(out_path)
+    parent = os.path.dirname(abs_out)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(abs_out, "w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(cols)
+        for r in rows:
+            writer.writerow(["" if r.get(c) is None else r.get(c, "") for c in cols])
+    return len(rows)
+
+
+def write_credentials_json(
+    rows: Sequence[Dict[str, object]],
+    out_path: str,
+    *,
+    title: str = "Credentials Scope",
+    subtitle: str = "",
+    unique: bool = False,
+) -> str:
+    """Write credentials scope JSON, omitting empty optional fields (e.g. obfuscated_password on file-only rows)."""
+    abs_out = os.path.abspath(out_path)
+    parent = os.path.dirname(abs_out)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    keep_always = {"username", "where_seen"}
+    cleaned: List[Dict[str, object]] = []
+    for r in rows:
+        item: Dict[str, object] = {}
+        for k, v in r.items():
+            if k in keep_always or (v is not None and v != ""):
+                item[k] = v
+        cleaned.append(item)
+    payload = {
+        "title": title,
+        "subtitle": subtitle,
+        "unique": bool(unique),
+        "count": len(cleaned),
+        "credentials": cleaned,
+    }
+    with open(abs_out, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, ensure_ascii=False)
+    return abs_out
+
+
+def write_credentials_markdown(
+    rows: Sequence[Dict[str, object]],
+    out_path: str,
+    *,
+    title: str = "Credentials Scope",
+    subtitle: str = "",
+    unique: bool = False,
+) -> str:
+    """Write credentials scope table in Markdown."""
+    abs_out = os.path.abspath(out_path)
+    parent = os.path.dirname(abs_out)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    lines: List[str] = [f"# {title}", ""]
+    if subtitle:
+        lines.extend([subtitle, ""])
+    file_only_cnt = sum(1 for r in rows if str(r.get("cred_kind") or "") in ("cred_file", "key_file", "ticket_file"))
+    lines.extend(
+        [
+            f"- **Rows**: {len(rows)} | **File / Key / Ticket References**: {file_only_cnt}",
+            "",
+        ]
+    )
+    if not rows:
+        lines.append("_No credential indicators detected._\n")
+    else:
+        hdr = ["Window" if unique else "Time", "Username", "Obfuscated Password"]
+        sep = ["---", "---", "---"]
+        if unique:
+            hdr.append("Hits")
+            sep.append("---:")
+        hdr.append("Where Seen")
+        sep.append("---")
+        lines.append("| " + " | ".join(hdr) + " |")
+        lines.append("| " + " | ".join(sep) + " |")
+        for r in rows:
+            time_cell = (
+                f"{r.get('first_seen') or 'undated'} .. {r.get('last_seen') or 'undated'}"
+                if unique
+                else str(r.get("ts") or "undated")
+            )
+            obf = str(r.get("obfuscated_password") or "")
+            cells = [
+                _md_cell(time_cell, 44),
+                f"`{_md_cell(str(r.get('username') or '-'), 64)}`",
+                f"`{_md_cell(obf, 48)}`" if obf else "-",
+            ]
+            if unique:
+                cells.append(str(r.get("hit_count", 1)))
+            cells.append(_md_cell(str(r.get("where_seen") or "-"), 200))
+            lines.append("| " + " | ".join(cells) + " |")
+        lines.append("")
+    with open(abs_out, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+    return abs_out
+
+
+def write_credentials_typst(
+    rows: Sequence[Dict[str, object]],
+    out_path: str,
+    *,
+    title: str = "Credentials Scope",
+    subtitle: str = "",
+    unique: bool = False,
+) -> str:
+    """Write a landscape pure-native Typst credentials scope report."""
+    abs_out = os.path.abspath(out_path)
+    parent = os.path.dirname(abs_out)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    file_only_cnt = sum(1 for r in rows if str(r.get("cred_kind") or "") in ("cred_file", "key_file", "ticket_file"))
+    lines: List[str] = [
+        "// Generated by motlhala trace (credentials scope report)",
+        '#set page(paper: "a4", flipped: true, margin: 1.0cm, fill: rgb("#ffffff"), footer: align(right, text(size: 7pt, fill: rgb("#64748b"), context [Page #counter(page).display("1 / 1", both: true)])))',
+        '#set text(font: "Liberation Sans", size: 7.4pt, fill: rgb("#0f172a"), hyphenate: false)',
+        r'#let wrap-long(s) = s.replace(regex("[^\\s]{14,}"), m => m.text.clusters().join(sym.zws))',
+        '#let wrap-code(s) = text(font: "Liberation Mono", size: 6.4pt, wrap-long(s))',
+        "",
+        f"#heading(level: 1, {_typst_str(title)})",
+    ]
+    if subtitle:
+        lines.append(f'#text(size: 7.6pt, fill: rgb("#475569"), {_typst_str(subtitle)})')
+    lines.extend(
+        [
+            "#v(6pt)",
+            "#grid(columns: (1fr, 1fr), column-gutter: 6pt,",
+            f'  rect(width: 100%, radius: 4pt, fill: rgb("#f8fafc"), stroke: 0.6pt + rgb("#cbd5e1"), inset: 6pt)[#text(size: 6.8pt, fill: rgb("#475569"))[Rows]\\ *{len(rows)}*],',
+            f'  rect(width: 100%, radius: 4pt, fill: rgb("#f8fafc"), stroke: 0.6pt + rgb("#cbd5e1"), inset: 6pt)[#text(size: 6.8pt, fill: rgb("#475569"))[File / Key / Ticket Refs]\\ *{file_only_cnt}*],',
+            ")",
+            "#v(8pt)",
+        ]
+    )
+    if not rows:
+        lines.append("_No credential indicators detected._")
+    else:
+        col_widths = ["16%" if unique else "13%", "18%", "15%"]
+        hdrs = [
+            f'strong({"Window" if unique else "Time"!r})'.replace("'", '"'),
+            'strong("Username")',
+            'strong("Obfuscated Password")',
+        ]
+        if unique:
+            col_widths.append("5%")
+            hdrs.append('strong("Hits")')
+        col_widths.append("1fr")
+        hdrs.append('strong("Where Seen")')
+        lines.extend(
+            [
+                "#table(",
+                f"  columns: ({', '.join(col_widths)}),",
+                "  align: top,",
+                "  inset: (x: 4pt, y: 3.5pt),",
+                '  stroke: 0.5pt + rgb("#cbd5e1"),',
+                '  fill: (_, y) => if y == 0 { rgb("#e2e8f0") } else if calc.odd(y) { rgb("#f8fafc") } else { none },',
+                f"  table.header({', '.join(hdrs)}),",
+            ]
+        )
+        for r in rows:
+            time_cell = (
+                f"{r.get('first_seen') or 'undated'} .. {r.get('last_seen') or 'undated'}"
+                if unique
+                else str(r.get("ts") or "undated")
+            )
+            obf = str(r.get("obfuscated_password") or "")
+            cells = [
+                f"wrap-long({_typst_str(time_cell)})",
+                f"wrap-code({_typst_str(str(r.get('username') or '-'))})",
+                f"wrap-code({_typst_str(obf)})" if obf else _typst_str("-"),
+            ]
+            if unique:
+                cells.append(_typst_str(str(r.get("hit_count", 1))))
+            cells.append(f"wrap-long({_typst_str(str(r.get('where_seen') or '-'))})")
+            lines.append(f"  {', '.join(cells)},")
+        lines.append(")")
+    lines.append("")
+    with open(abs_out, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+    return abs_out

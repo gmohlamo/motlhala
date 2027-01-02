@@ -16,7 +16,7 @@ import subprocess
 import sys
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from . import csv_utils, log_hunt, mitre_attack, payloads, trace_db, trace_enum, trace_rebuild, trace_report, trace_rules
+from . import csv_utils, log_hunt, mitre_attack, payloads, trace_creds, trace_db, trace_enum, trace_rebuild, trace_report, trace_rules
 from .progress import ProgressReporter, format_bytes
 from .trace_rules import (
     SEVERITY_RANK,
@@ -2121,6 +2121,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help="Reconstruct files written in logs (echo/base64/heredoc/PowerShell) and export them + manifest.csv into DIR.",
     )
+    parser.add_argument(
+        "--export-endpoints",
+        dest="endpoints_out",
+        default=None,
+        metavar="PATH",
+        help="Export contacted network endpoints (direct connections + programmatic loops) with times, ports, IP/FQDNs, and commands (.csv, .json, .md, .typ, .pdf).",
+    )
+    parser.add_argument(
+        "--endpoints-unique",
+        action="store_true",
+        help="Collapse --export-endpoints to one deduplicated scope row per (source_host, endpoint).",
+    )
+    parser.add_argument(
+        "--expand-ranges",
+        action="store_true",
+        help="Expand bounded loop IP/hostname ranges (up to 256 targets per loop) into individual rows in --export-endpoints.",
+    )
+    parser.add_argument(
+        "--export-creds",
+        dest="creds_out",
+        default=None,
+        metavar="PATH",
+        help="Export obfuscated credentials (user, masked password, where seen; file-only accesses place filename in username) (.csv, .json, .md, .typ, .pdf).",
+    )
+    parser.add_argument(
+        "--creds-unique",
+        action="store_true",
+        help="Collapse --export-creds to one deduplicated row per (username, obfuscated_password, source_host).",
+    )
     parser.add_argument("--typst", dest="typst_out", default=None, metavar="PATH", help="Write pure-native Typst (.typ) event-chain diagram.")
     parser.add_argument("--typst-style", dest="typst_style", default=None, metavar="PATH", help="Custom Typst style override file imported by the generated diagram.")
     parser.add_argument("--compile", dest="compile_fmt", nargs="?", const="pdf", default=None, metavar="FMT", help="Compile the generated Typst diagram (pdf, svg, png) if `typst` is installed.")
@@ -2514,7 +2543,7 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                     print(f"Unverified {res_u['updated']} event(s) in {db.db_path}", file=sys.stderr)
                 did_action = True
 
-            if args.graph_summary or (not did_action and not args.pivot and not args.path_from and not args.tui and not args.extract and not args.rebuild_dir and not any((args.csv_out, args.typst_out, args.md_out, args.json_out))):
+            if args.graph_summary or (not did_action and not args.pivot and not args.path_from and not args.tui and not args.extract and not args.rebuild_dir and not args.endpoints_out and not args.creds_out and not any((args.csv_out, args.typst_out, args.md_out, args.json_out))):
                 prog.clear()
                 s = db.get_graph_summary(hosts=only_hosts, include_noise=args.include_noise)
                 print(f"Case Graph: {s['db_path']}")
@@ -2616,6 +2645,45 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                         file=sys.stderr,
                     )
                 did_action = True
+
+            if args.endpoints_out:
+                csv_cols = _parse_col_list(args.csv_columns) or None
+                res_ep = db.export_endpoints(
+                    args.endpoints_out,
+                    hosts=only_hosts,
+                    unique=args.endpoints_unique,
+                    expand_ranges=args.expand_ranges,
+                    include_noise=args.include_noise,
+                    verified_only=args.verified_only,
+                    title=args.title if args.title != "Motlhala Trace Report" else "",
+                    csv_columns=csv_cols,
+                )
+                prog.clear()
+                if not args.quiet:
+                    print(
+                        f"Exported {res_ep['count']:,} endpoint row(s) [{res_ep['format']}] -> {res_ep['path']}",
+                        file=sys.stderr,
+                    )
+                did_action = True
+
+            if args.creds_out:
+                csv_cols = _parse_col_list(args.csv_columns) or None
+                res_cr = db.export_credentials(
+                    args.creds_out,
+                    hosts=only_hosts,
+                    unique=args.creds_unique,
+                    include_noise=args.include_noise,
+                    verified_only=args.verified_only,
+                    title=args.title if args.title != "Motlhala Trace Report" else "",
+                    csv_columns=csv_cols,
+                )
+                prog.clear()
+                if not args.quiet:
+                    print(
+                        f"Exported {res_cr['count']:,} credential row(s) [{res_cr['format']}] -> {res_cr['path']}",
+                        file=sys.stderr,
+                    )
+                did_action = True
     except (ValueError, OSError) as exc:
         prog.clear()
         print(f"Error: {exc}", file=sys.stderr)
@@ -2656,7 +2724,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         sys.stdout.write(trace_report.dump_example_typst_style())
         return 0
     if args.list_csv_columns:
-        for schema_name in ("trace", "extract", "ioc", "ioc_unique"):
+        for schema_name in ("trace", "extract", "ioc", "ioc_unique", "endpoints", "endpoints_unique", "credentials", "credentials_unique"):
             cols = trace_report.CSV_COLUMN_SCHEMAS[schema_name]
             print(f"{schema_name}:")
             print(f"  {', '.join(cols)}")
@@ -2747,7 +2815,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     event_cols = _parse_col_list(args.event_cols)
     csv_cols = _parse_col_list(args.csv_columns) or None
     csv_out = args.csv_out
-    if not any((csv_out, args.typst_out, args.md_out, args.json_out)) and not extract_types and not args.rebuild_dir:
+    if not any((csv_out, args.typst_out, args.md_out, args.json_out)) and not extract_types and not args.rebuild_dir and not args.endpoints_out and not args.creds_out:
         csv_out = "motlhala_trace.csv"
 
     prog = ProgressReporter(enabled=not args.quiet, plain=args.no_progress)
@@ -2826,6 +2894,113 @@ def main(argv: Optional[List[str]] = None) -> int:
                 rebuilt = trace_rebuild.reconstruct_files(events, report.findings)
                 res_rb = trace_rebuild.export_rebuilt_files(rebuilt, args.rebuild_dir)
                 written.append(f"Rebuilt({res_rb['count']})={res_rb['out_dir']}")
+            if args.endpoints_out:
+                best_by_ev: Dict[int, Finding] = {}
+                tactics_by_ev: Dict[int, Set[str]] = defaultdict(set)
+                cats_by_ev: Dict[int, Set[str]] = defaultdict(set)
+                techs_by_ev: Dict[int, Set[str]] = defaultdict(set)
+                for f in report.findings:
+                    eid_f = f.event.event_id
+                    prev = best_by_ev.get(eid_f)
+                    if prev is None or SEVERITY_RANK.get(f.severity, 0) > SEVERITY_RANK.get(prev.severity, 0):
+                        best_by_ev[eid_f] = f
+                    cats_by_ev[eid_f].add(f.category)
+                    for ref in mitre_attack.resolve_attack_refs(f.tags, category=f.category):
+                        if ref.get("id"):
+                            techs_by_ev[eid_f].add(str(ref["id"]))
+                        if ref.get("tactic"):
+                            tactics_by_ev[eid_f].add(str(ref["tactic"]))
+                enriched_ep: List[Dict[str, object]] = []
+                for ev in events:
+                    eid_e = ev.event_id
+                    bf = best_by_ev.get(eid_e)
+                    enriched_ep.append(
+                        {
+                            "id": eid_e,
+                            "ts": ev.ts,
+                            "host": ev.host,
+                            "user": ev.user,
+                            "source": ev.source,
+                            "file": ev.file,
+                            "line_no": ev.line_no,
+                            "text": ev.text,
+                            "decoded_text": ev.decoded_text,
+                            "severity": bf.severity if bf is not None else "info",
+                            "verified": bool(ev.verified),
+                            "mitre_techniques": ", ".join(sorted(techs_by_ev.get(eid_e, ()))),
+                            "mitre_tactics_list": sorted(tactics_by_ev.get(eid_e, ())),
+                            "finding_categories": sorted(cats_by_ev.get(eid_e, ())),
+                        }
+                    )
+                explicit_os_map: Optional[Dict[str, str]] = None
+                if args.host_os:
+                    norm_os = trace_enum.normalize_host_os(args.host_os)
+                    if norm_os:
+                        explicit_os_map = {ev.host.strip().lower(): norm_os for ev in events if ev.host.strip()}
+                ep_rows = trace_enum.extract_contacted_endpoints(
+                    enriched_ep,
+                    explicit_host_os=explicit_os_map,
+                    unique=args.endpoints_unique,
+                    expand_ranges=args.expand_ranges,
+                )
+                abs_ep = os.path.abspath(args.endpoints_out)
+                ep_ext = os.path.splitext(abs_ep)[1].lstrip(".").lower() or "csv"
+                ep_title = args.title if args.title != "Motlhala Trace Report" else "Contacted Endpoints Scope"
+                ep_sub = f"{len(ep_rows)} row(s) | {'unique scope rollup' if args.endpoints_unique else 'chronological (connections + loops)'}"
+                if ep_ext == "json":
+                    trace_report.write_endpoints_json(ep_rows, abs_ep, title=ep_title, subtitle=ep_sub, unique=args.endpoints_unique)
+                elif ep_ext in ("md", "markdown"):
+                    trace_report.write_endpoints_markdown(ep_rows, abs_ep, title=ep_title, subtitle=ep_sub, unique=args.endpoints_unique)
+                elif ep_ext in ("typ", "typst"):
+                    trace_report.write_endpoints_typst(ep_rows, abs_ep, title=ep_title, subtitle=ep_sub, unique=args.endpoints_unique)
+                elif ep_ext == "pdf":
+                    import tempfile as _tempfile
+                    with _tempfile.TemporaryDirectory(prefix="motlhala_ep_pdf_") as _td:
+                        _tmp_typ = os.path.join(_td, "endpoints.typ")
+                        trace_report.write_endpoints_typst(ep_rows, _tmp_typ, title=ep_title, subtitle=ep_sub, unique=args.endpoints_unique)
+                        ok_pdf, msg_pdf = trace_report.compile_typst_file(_tmp_typ, out_format="pdf", out_path=abs_ep)
+                        if not ok_pdf:
+                            raise ValueError(msg_pdf)
+                else:
+                    trace_report.write_endpoints_csv(ep_rows, abs_ep, unique=args.endpoints_unique, columns=csv_cols)
+                written.append(f"Endpoints({len(ep_rows)})={abs_ep}")
+            if args.creds_out:
+                enriched_cr: List[Dict[str, object]] = [
+                    {
+                        "id": ev.event_id,
+                        "ts": ev.ts,
+                        "host": ev.host,
+                        "user": ev.user,
+                        "source": ev.source,
+                        "file": ev.file,
+                        "line_no": ev.line_no,
+                        "text": ev.text,
+                        "decoded_text": ev.decoded_text,
+                    }
+                    for ev in events
+                ]
+                cr_rows = trace_creds.extract_credential_records(enriched_cr, unique=args.creds_unique)
+                abs_cr = os.path.abspath(args.creds_out)
+                cr_ext = os.path.splitext(abs_cr)[1].lstrip(".").lower() or "csv"
+                cr_title = args.title if args.title != "Motlhala Trace Report" else "Credentials Scope"
+                cr_sub = f"{len(cr_rows)} row(s) | {'unique rollup' if args.creds_unique else 'chronological'}"
+                if cr_ext == "json":
+                    trace_report.write_credentials_json(cr_rows, abs_cr, title=cr_title, subtitle=cr_sub, unique=args.creds_unique)
+                elif cr_ext in ("md", "markdown"):
+                    trace_report.write_credentials_markdown(cr_rows, abs_cr, title=cr_title, subtitle=cr_sub, unique=args.creds_unique)
+                elif cr_ext in ("typ", "typst"):
+                    trace_report.write_credentials_typst(cr_rows, abs_cr, title=cr_title, subtitle=cr_sub, unique=args.creds_unique)
+                elif cr_ext == "pdf":
+                    import tempfile as _tempfile
+                    with _tempfile.TemporaryDirectory(prefix="motlhala_creds_pdf_") as _td:
+                        _tmp_typ = os.path.join(_td, "credentials.typ")
+                        trace_report.write_credentials_typst(cr_rows, _tmp_typ, title=cr_title, subtitle=cr_sub, unique=args.creds_unique)
+                        ok_pdf, msg_pdf = trace_report.compile_typst_file(_tmp_typ, out_format="pdf", out_path=abs_cr)
+                        if not ok_pdf:
+                            raise ValueError(msg_pdf)
+                else:
+                    trace_report.write_credentials_csv(cr_rows, abs_cr, unique=args.creds_unique, columns=csv_cols)
+                written.append(f"Creds({len(cr_rows)})={abs_cr}")
             prog.clear()
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)

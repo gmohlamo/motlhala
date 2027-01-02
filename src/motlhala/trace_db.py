@@ -14,7 +14,7 @@ import sys
 import tempfile
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from . import log_hunt, mitre_attack, trace_dbquery, trace_enum, trace_rebuild, trace_report, trace_rules
+from . import log_hunt, mitre_attack, trace_creds, trace_dbquery, trace_enum, trace_rebuild, trace_report, trace_rules
 from .progress import ProgressReporter
 from .trace_rules import (
     SEVERITY_RANK,
@@ -1977,14 +1977,13 @@ class TraceGraphDB:
             )
         return {"events": out, "total": total}
 
-    def get_connections_and_enum(
+    def _load_enriched_events_for_net(
         self,
         *,
         hosts: Sequence[str] = (),
         include_noise: bool = False,
         verified_only: bool = False,
-    ) -> Dict[str, object]:
-        """Analyze DB events for programmatic loops, remote connections, and enumeration."""
+    ) -> List[Dict[str, object]]:
         host_filter = _normalize_hosts(hosts=hosts)
         clauses: List[str] = []
         params: List[object] = []
@@ -1999,7 +1998,7 @@ class TraceGraphDB:
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         ev_rows = self.conn.execute(
             f"""
-            SELECT e.id, e.ts, e.host, e.user, e.source, e.file, e.text, e.decoded_text,
+            SELECT e.id, e.ts, e.host, e.user, e.source, e.file, e.line_no, e.text, e.decoded_text,
                    e.mitre_override, e.severity_override, COALESCE(e.verified, 0) AS verified
             FROM events e
             {where_sql}
@@ -2008,7 +2007,7 @@ class TraceGraphDB:
             params,
         ).fetchall()
         if not ev_rows:
-            return trace_enum.analyze_connections_and_enum(())
+            return []
 
         ev_ids = [int(r["id"]) for r in ev_rows]
         f_by_ev: Dict[int, List[Tuple[int, str, str, str]]] = {}
@@ -2062,6 +2061,7 @@ class TraceGraphDB:
                     "user": _resolve_event_user(r["user"], text_s, dec_s),
                     "source": str(r["source"] or ""),
                     "file": str(r["file"] or ""),
+                    "line_no": int(r["line_no"] or 0),
                     "text": text_s,
                     "decoded_text": dec_s,
                     "severity": best_sev,
@@ -2071,7 +2071,166 @@ class TraceGraphDB:
                     "finding_categories": finding_cats,
                 }
             )
+        return enriched
+
+    def get_connections_and_enum(
+        self,
+        *,
+        hosts: Sequence[str] = (),
+        include_noise: bool = False,
+        verified_only: bool = False,
+    ) -> Dict[str, object]:
+        """Analyze DB events for programmatic loops, remote connections, and enumeration."""
+        enriched = self._load_enriched_events_for_net(
+            hosts=hosts,
+            include_noise=include_noise,
+            verified_only=verified_only,
+        )
         return trace_enum.analyze_connections_and_enum(enriched, explicit_host_os=self.get_host_os_map())
+
+    def get_contacted_endpoints(
+        self,
+        *,
+        hosts: Sequence[str] = (),
+        include_noise: bool = False,
+        verified_only: bool = False,
+        unique: bool = False,
+        expand_ranges: bool = False,
+    ) -> List[Dict[str, object]]:
+        """Extract contacted network endpoints (direct connections + loops) from DB events."""
+        enriched = self._load_enriched_events_for_net(
+            hosts=hosts,
+            include_noise=include_noise,
+            verified_only=verified_only,
+        )
+        return trace_enum.extract_contacted_endpoints(
+            enriched,
+            explicit_host_os=self.get_host_os_map(),
+            unique=unique,
+            expand_ranges=expand_ranges,
+        )
+
+    def export_endpoints(
+        self,
+        out_path: str,
+        *,
+        fmt: str = "",
+        hosts: Sequence[str] = (),
+        unique: bool = False,
+        expand_ranges: bool = False,
+        include_noise: bool = False,
+        verified_only: bool = False,
+        title: str = "",
+        csv_columns: Optional[Sequence[str] | str] = None,
+    ) -> Dict[str, object]:
+        """Export contacted network endpoints (direct connections + loops) to CSV, JSON, MD, Typst, or PDF."""
+        abs_out = os.path.abspath(out_path or "motlhala_endpoints.csv")
+        norm_fmt = (fmt or "").strip().lower()
+        if not norm_fmt:
+            ext_guess = os.path.splitext(abs_out)[1].lstrip(".").lower()
+            norm_fmt = ext_guess if ext_guess in ("csv", "json", "md", "markdown", "typ", "typst", "pdf") else "csv"
+        ext_map = {"csv": "csv", "json": "json", "md": "md", "markdown": "md", "typ": "typ", "typst": "typ", "pdf": "pdf"}
+        if norm_fmt not in ext_map:
+            raise ValueError(f"Unsupported endpoints format {fmt!r} (use csv, json, md, typst, or pdf)")
+        ext = ext_map[norm_fmt]
+
+        rows = self.get_contacted_endpoints(
+            hosts=hosts,
+            include_noise=include_noise,
+            verified_only=verified_only,
+            unique=unique,
+            expand_ranges=expand_ranges,
+        )
+        host_list = [h.strip() for h in hosts if str(h).strip()]
+        scope_lbl = f"Hosts: {', '.join(host_list)}" if host_list else "All hosts"
+        mode_lbl = "unique scope rollup" if unique else "chronological (connections + loops)"
+        doc_title = title or ("Contacted Endpoints Scope" if not host_list else f"Contacted Endpoints — {', '.join(host_list)}")
+        subtitle = f"{scope_lbl} | {len(rows)} row(s) | {mode_lbl}"
+
+        if ext == "csv":
+            trace_report.write_endpoints_csv(rows, abs_out, unique=unique, columns=csv_columns)
+        elif ext == "json":
+            trace_report.write_endpoints_json(rows, abs_out, title=doc_title, subtitle=subtitle, unique=unique)
+        elif ext == "md":
+            trace_report.write_endpoints_markdown(rows, abs_out, title=doc_title, subtitle=subtitle, unique=unique)
+        elif ext == "typ":
+            trace_report.write_endpoints_typst(rows, abs_out, title=doc_title, subtitle=subtitle, unique=unique)
+        elif ext == "pdf":
+            with tempfile.TemporaryDirectory(prefix="motlhala_ep_pdf_") as tmp_dir:
+                tmp_typ = os.path.join(tmp_dir, "endpoints.typ")
+                trace_report.write_endpoints_typst(rows, tmp_typ, title=doc_title, subtitle=subtitle, unique=unique)
+                ok, msg = trace_report.compile_typst_file(tmp_typ, out_format="pdf", out_path=abs_out)
+                if not ok:
+                    raise ValueError(msg)
+        return {"path": abs_out, "format": ext, "scope": "endpoints", "count": len(rows), "unique": bool(unique)}
+
+    def get_credential_records(
+        self,
+        *,
+        hosts: Sequence[str] = (),
+        include_noise: bool = False,
+        verified_only: bool = False,
+        unique: bool = False,
+    ) -> List[Dict[str, object]]:
+        """Extract obfuscated credential records (including file-only accesses) from DB events."""
+        enriched = self._load_enriched_events_for_net(
+            hosts=hosts,
+            include_noise=include_noise,
+            verified_only=verified_only,
+        )
+        return trace_creds.extract_credential_records(enriched, unique=unique)
+
+    def export_credentials(
+        self,
+        out_path: str,
+        *,
+        fmt: str = "",
+        hosts: Sequence[str] = (),
+        unique: bool = False,
+        include_noise: bool = False,
+        verified_only: bool = False,
+        title: str = "",
+        csv_columns: Optional[Sequence[str] | str] = None,
+    ) -> Dict[str, object]:
+        """Export obfuscated credential records to CSV, JSON, MD, Typst, or PDF."""
+        abs_out = os.path.abspath(out_path or "motlhala_credentials.csv")
+        norm_fmt = (fmt or "").strip().lower()
+        if not norm_fmt:
+            ext_guess = os.path.splitext(abs_out)[1].lstrip(".").lower()
+            norm_fmt = ext_guess if ext_guess in ("csv", "json", "md", "markdown", "typ", "typst", "pdf") else "csv"
+        ext_map = {"csv": "csv", "json": "json", "md": "md", "markdown": "md", "typ": "typ", "typst": "typ", "pdf": "pdf"}
+        if norm_fmt not in ext_map:
+            raise ValueError(f"Unsupported credentials format {fmt!r} (use csv, json, md, typst, or pdf)")
+        ext = ext_map[norm_fmt]
+
+        rows = self.get_credential_records(
+            hosts=hosts,
+            include_noise=include_noise,
+            verified_only=verified_only,
+            unique=unique,
+        )
+        host_list = [h.strip() for h in hosts if str(h).strip()]
+        scope_lbl = f"Hosts: {', '.join(host_list)}" if host_list else "All hosts"
+        mode_lbl = "unique rollup" if unique else "chronological"
+        doc_title = title or ("Credentials Scope" if not host_list else f"Credentials — {', '.join(host_list)}")
+        subtitle = f"{scope_lbl} | {len(rows)} row(s) | {mode_lbl}"
+
+        if ext == "csv":
+            trace_report.write_credentials_csv(rows, abs_out, unique=unique, columns=csv_columns)
+        elif ext == "json":
+            trace_report.write_credentials_json(rows, abs_out, title=doc_title, subtitle=subtitle, unique=unique)
+        elif ext == "md":
+            trace_report.write_credentials_markdown(rows, abs_out, title=doc_title, subtitle=subtitle, unique=unique)
+        elif ext == "typ":
+            trace_report.write_credentials_typst(rows, abs_out, title=doc_title, subtitle=subtitle, unique=unique)
+        elif ext == "pdf":
+            with tempfile.TemporaryDirectory(prefix="motlhala_creds_pdf_") as tmp_dir:
+                tmp_typ = os.path.join(tmp_dir, "credentials.typ")
+                trace_report.write_credentials_typst(rows, tmp_typ, title=doc_title, subtitle=subtitle, unique=unique)
+                ok, msg = trace_report.compile_typst_file(tmp_typ, out_format="pdf", out_path=abs_out)
+                if not ok:
+                    raise ValueError(msg)
+        return {"path": abs_out, "format": ext, "scope": "credentials", "count": len(rows), "unique": bool(unique)}
 
     def get_db_queries(
         self,
@@ -2914,6 +3073,28 @@ class TraceGraphDB:
         if not out_path:
             out_path = f"motlhala_{norm_scope}.{ext}"
         abs_out = os.path.abspath(out_path)
+
+        if norm_scope == "endpoints":
+            return self.export_endpoints(
+                abs_out,
+                fmt=ext,
+                hosts=hosts,
+                include_noise=include_noise,
+                verified_only=verified_only,
+                title=title,
+                csv_columns=csv_columns,
+            )
+
+        if norm_scope == "credentials":
+            return self.export_credentials(
+                abs_out,
+                fmt=ext,
+                hosts=hosts,
+                include_noise=include_noise,
+                verified_only=verified_only,
+                title=title,
+                csv_columns=csv_columns,
+            )
 
         if norm_scope == "case":
             rep = self.export_report(title=title or "Motlhala Case Graph", hosts=hosts, include_noise=include_noise, verified_only=verified_only)

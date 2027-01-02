@@ -1941,6 +1941,9 @@ func renderNetEnumView(a *AppState, w, bodyH int) []string {
 
 	// --- Right Pane: Activity/Loops table OR Unique Targets Rollup ---
 	detailRows := 4
+	if !a.NetTargetMode {
+		detailRows = 5
+	}
 	tblRowsH := maxInt(2, bodyH-2-detailRows)
 	rBody := make([]string, 0, bodyH-2)
 	var rTitle, rRight string
@@ -2016,7 +2019,11 @@ func renderNetEnumView(a *AppState, w, bodyH int) []string {
 			}
 			rBody = append(rBody, padVisible(fmt.Sprintf(" %s%s%s %s%s%s%s", sCol, sb, ansiReset, ansiBold+ansiWhite, sel.Target, ansiReset, ansiOrange+loopTag+ansiReset), rInner))
 			rBody = append(rBody, ansiCyan+clipRunes(fmt.Sprintf(" Src: %s  │  %s .. %s", emptyDash(strings.Join(sel.SourceHosts, ", ")), emptyDash(shortTS(sel.FirstSeen)), emptyDash(shortTS(sel.LastSeen))), rInner)+ansiReset)
-			rBody = append(rBody, ansiMuted+clipRunes(fmt.Sprintf(" Events: %d  │  Protos: %s  │  Ports: %s", len(sel.EventIDs), emptyDash(strings.Join(sel.Protocols, ",")), emptyDash(strings.Join(sel.Ports, ","))), rInner)+ansiReset)
+			if sel.SampleCommand != "" {
+				rBody = append(rBody, ansiMuted+clipRunes(fmt.Sprintf(" Ev:%d  Protos:%s  Ports:%s │ Cmd: %s", len(sel.EventIDs), emptyDash(strings.Join(sel.Protocols, ",")), emptyDash(strings.Join(sel.Ports, ",")), sel.SampleCommand), rInner)+ansiReset)
+			} else {
+				rBody = append(rBody, ansiMuted+clipRunes(fmt.Sprintf(" Events: %d  │  Protos: %s  │  Ports: %s", len(sel.EventIDs), emptyDash(strings.Join(sel.Protocols, ",")), emptyDash(strings.Join(sel.Ports, ","))), rInner)+ansiReset)
+			}
 		} else {
 			rBody = append(rBody, ansiMuted+" Press t to switch back to Activity/Loops view."+ansiReset)
 		}
@@ -2178,6 +2185,25 @@ func renderNetEnumView(a *AppState, w, bodyH int) []string {
 			}
 			if sel.LinuxADAlert {
 				rBody = append(rBody, ansiBold+ansiRed+clipRunes(fmt.Sprintf(" Alert: [%s] (origin: %s)  Proto: %s", sel.AlertTag, originTxt, sel.Protocol), rInner)+ansiReset)
+			} else if len(sel.ContactedEndpoints) > 0 {
+				shownEPs := sel.ContactedEndpoints
+				extra := ""
+				if len(shownEPs) > 5 {
+					extra = fmt.Sprintf(" (+%d)", len(shownEPs)-5)
+					shownEPs = shownEPs[:5]
+				}
+				epLine := " Endpoints: " + strings.Join(shownEPs, ", ") + extra
+				if sel.Ports != "" {
+					epLine += "  Ports: " + sel.Ports
+				}
+				if sel.OriginOS != "" {
+					epLine += "  │  Origin: " + originTxt
+				}
+				epCol := ansiGreen
+				if sel.IsLoop {
+					epCol = ansiOrange
+				}
+				rBody = append(rBody, epCol+clipRunes(epLine, rInner)+ansiReset)
 			} else if sel.LoopDetail != "" {
 				loopLine := " Loop: " + sel.LoopDetail
 				if sel.OriginOS != "" {
@@ -2198,6 +2224,16 @@ func renderNetEnumView(a *AppState, w, bodyH int) []string {
 				rBody = append(rBody, ansiMuted+clipRunes(catLine, rInner)+ansiReset)
 			}
 			rBody = append(rBody, ansiWhite+clipRunes(" "+sel.Snippet, rInner)+ansiReset)
+			if sel.CommandUsed != "" || sel.Credentials != "" {
+				var parts []string
+				if sel.CommandUsed != "" {
+					parts = append(parts, "Cmd: "+sel.CommandUsed)
+				}
+				if sel.Credentials != "" {
+					parts = append(parts, "Creds: "+sel.Credentials)
+				}
+				rBody = append(rBody, ansiYellow+clipRunes(" "+strings.Join(parts, "  │  "), rInner)+ansiReset)
+			}
 		} else {
 			rBody = append(rBody, ansiMuted+" Select an entry and press o/Enter to inspect the full event."+ansiReset)
 		}
@@ -2907,7 +2943,7 @@ func RenderScreen(a *AppState, w, h int) string {
 		} else if a.ActiveView == ViewMitre {
 			foot = "[1]Events [2]Graph [3]ATT&CK [4]Conn [5]DB │ H:hosts Tab:pane Enter:filter F:tactic i:IOCs R:rebuild ?:help q:quit"
 		} else if a.ActiveView == ViewNetEnum {
-			foot = "[1]Events [2]Graph [3]ATT&CK [4]Conn [5]DB │ H:hosts Tab:pane K:lnx-ad L:loops t:targets o:open Space:pin ?:help"
+			foot = "[1]Events [2]Graph [3]ATT&CK [4]Conn [5]DB │ H:hosts Tab:pane K:lnx-ad L:loops t:targets x:endpoints o:open"
 		} else if a.ActiveView == ViewDBQueries {
 			foot = "[1]Events [2]Graph [3]ATT&CK [4]Conn [5]DB │ H:hosts Tab:pane K:concat t:tables y:copySQL o:open Space:pin ?:help"
 		} else {
@@ -3065,6 +3101,18 @@ var defaultIOCUniqueCSVCols = []string{
 	"sample_file", "sample_line_no",
 }
 
+var defaultEndpointsCSVCols = []string{
+	"ts", "source_host", "endpoint", "ports", "protocol", "command_used",
+	"credentials", "source_os", "user", "endpoint_type", "ip_scope",
+	"via_loop", "loop_kind", "estimated_targets", "severity", "alert_tag",
+	"attribution", "mitre_techniques", "command", "source", "file", "line_no",
+}
+
+var defaultCredentialsCSVCols = []string{
+	"ts", "username", "obfuscated_password", "where_seen", "cred_kind",
+	"source_host", "source", "file", "line_no", "command",
+}
+
 func defaultCSVColumnsForSchema(schema string) []string {
 	switch schema {
 	case "case", "trace":
@@ -3073,6 +3121,10 @@ func defaultCSVColumnsForSchema(schema string) []string {
 		return defaultIOCCSVCols
 	case "ioc_unique":
 		return defaultIOCUniqueCSVCols
+	case "endpoints":
+		return defaultEndpointsCSVCols
+	case "credentials":
+		return defaultCredentialsCSVCols
 	default:
 		return defaultExtractCSVCols
 	}
@@ -3082,6 +3134,12 @@ func (a *AppState) activeCSVSchemaForExtract() string {
 	idx := minInt(maxInt(0, a.ExtractScopeIdx), len(extractScopeOptions)-1)
 	if extractScopeOptions[idx].key == "case" {
 		return "case"
+	}
+	if extractScopeOptions[idx].key == "endpoints" {
+		return "endpoints"
+	}
+	if extractScopeOptions[idx].key == "credentials" {
+		return "credentials"
 	}
 	return "extract"
 }
@@ -3218,8 +3276,10 @@ type extractOption struct {
 var extractScopeOptions = []extractOption{
 	{key: "leadup", label: "Lead-Up"},
 	{key: "pinned", label: "Pinned"},
-	{key: "node_traces", label: "Node Traces"},
-	{key: "case", label: "Full Case"},
+	{key: "node_traces", label: "Traces"},
+	{key: "case", label: "Case"},
+	{key: "endpoints", label: "Endpoints"},
+	{key: "credentials", label: "Creds"},
 }
 
 var extractFormatOptions = []extractOption{
@@ -3335,6 +3395,10 @@ func renderExtractModal(sb *strings.Builder, a *AppState, w, h int) {
 		}
 	case "case":
 		ctxDetail = "all findings/traces"
+	case "endpoints":
+		ctxDetail = "contacted endpoints (conns + loops)"
+	case "credentials":
+		ctxDetail = "obfuscated creds + file accesses"
 	}
 	ctxLine := fmt.Sprintf("Hosts: %s", hostsTxt)
 	if ctxDetail != "" {

@@ -1691,3 +1691,78 @@ func TestHostPickerSetHostOSCycleAndRender(t *testing.T) {
 		}
 	}
 }
+
+func TestNetEnumContactedEndpointsDisplayAndExtractScope(t *testing.T) {
+	app := &AppState{
+		DBPath:     "case.db",
+		ActiveView: ViewNetEnum,
+		FocusPane:  PaneNetItems,
+		NetEnum: NetEnumBreakdown{
+			Summary:    NetEnumSummary{TotalItems: 1, TotalLoops: 1, UniqueTargets: 2},
+			Categories: []NetEnumCategory{{Key: "loop", Label: "Programmatic Loops", Count: 1, LoopCount: 1, MaxSeverity: "high"}},
+			Items: []NetEnumItem{
+				{
+					EventID: 1, TS: "2026-12-16 18:00:00", SourceHost: "lin01", OriginOS: "linux", OriginOSSource: "manual",
+					Kind: "loop", Category: "loop", Protocol: "ssh", IsLoop: true, LoopKind: "BASH FOR",
+					TargetSummary:      "10.10.0.21, 10.10.0.22",
+					ContactedEndpoints: []string{"10.10.0.21", "10.10.0.22"},
+					Ports:              "2222",
+					CommandUsed:        "ssh",
+					Credentials:        "root:pa****rd",
+					Snippet:            "for h in 10.10.0.21 10.10.0.22; do ssh -p 2222 root@$h id; done",
+					LoopDetail:         "BASH FOR over 10.10.0.21, 10.10.0.22 port(s) 2222 (~2 target(s))",
+				},
+			},
+		},
+	}
+
+	out := RenderScreen(app, 128, 30)
+	for _, needle := range []string{"Endpoints: 10.10.0.21, 10.10.0.22", "Ports: 2222", "Cmd: ssh", "Creds: root:pa****rd", "x:endpoints"} {
+		if !strings.Contains(out, needle) {
+			t.Fatalf("expected NetEnum view to contain %q, got:\n%s", needle, out)
+		}
+	}
+
+	// Pressing 'x' from [4] Conn & Enum defaults to Endpoints scope + CSV format
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'x'}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalExtract {
+		t.Fatalf("expected ModalExtract on 'x', got %+v", app.Modal)
+	}
+	if extractScopeOptions[app.ExtractScopeIdx].key != "endpoints" || extractFormatOptions[app.ExtractFormatIdx].key != "csv" {
+		t.Fatalf("expected Endpoints + CSV defaults, got scope=%q fmt=%q", extractScopeOptions[app.ExtractScopeIdx].key, extractFormatOptions[app.ExtractFormatIdx].key)
+	}
+	if app.ExtractPath != "motlhala_endpoints.csv" {
+		t.Fatalf("expected default path 'motlhala_endpoints.csv', got %q", app.ExtractPath)
+	}
+	ext128 := RenderScreen(app, 128, 30)
+	if !strings.Contains(ext128, "Endpoints") || !strings.Contains(ext128, "Creds") || !strings.Contains(ext128, "motlhala_endpoints.csv") {
+		t.Fatalf("expected extract modal to show Endpoints, Creds & motlhala_endpoints.csv")
+	}
+	ext80 := RenderScreen(app, 80, 24)
+	for _, chip := range []string{"Lead-Up", "Pinned", "Traces", "Case", "Endpoints", "Creds"} {
+		if !strings.Contains(ext80, chip) {
+			t.Fatalf("expected 80x24 extract modal to render chip %q", chip)
+		}
+	}
+
+	// Pressing 'c' opens the 22-column ENDPOINTS CSV column picker
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'c'}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalCSVColumns || app.CSVColPickerSchema != "endpoints" || len(app.CSVColPickerItems) != 22 {
+		t.Fatalf("expected 22-column ENDPOINTS CSV picker, got schema=%q count=%d", app.CSVColPickerSchema, len(app.CSVColPickerItems))
+	}
+	// Close picker and cycle Scope Right to Creds
+	handleKey(app, nil, KeyEvent{Kind: KeyEsc}, nil)
+	app.ExtractRowIdx = 0
+	handleKey(app, nil, KeyEvent{Kind: KeyRight}, nil)
+	if extractScopeOptions[app.ExtractScopeIdx].key != "credentials" {
+		t.Fatalf("expected scope cycle right to 'credentials', got %q", extractScopeOptions[app.ExtractScopeIdx].key)
+	}
+	if app.ExtractPath != "motlhala_credentials.csv" {
+		t.Fatalf("expected default path 'motlhala_credentials.csv', got %q", app.ExtractPath)
+	}
+	// Pressing 'c' opens the 10-column CREDENTIALS CSV column picker
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'c'}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalCSVColumns || app.CSVColPickerSchema != "credentials" || len(app.CSVColPickerItems) != 10 {
+		t.Fatalf("expected 10-column CREDENTIALS CSV picker, got schema=%q count=%d", app.CSVColPickerSchema, len(app.CSVColPickerItems))
+	}
+}

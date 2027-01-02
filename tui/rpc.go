@@ -12,23 +12,23 @@ import (
 )
 
 type GraphSummary struct {
-	DBPath      string         `json:"db_path"`
+	DBPath        string         `json:"db_path"`
 	Events        int            `json:"events"`
 	NoiseCount    int            `json:"noise_count"`
 	VerifiedCount int            `json:"verified_count"`
 	Findings      int            `json:"findings"`
-	Nodes       int            `json:"nodes"`
-	Edges       int            `json:"edges"`
-	Traces      int            `json:"traces"`
-	ManualNodes int            `json:"manual_nodes"`
-	ManualEdges int            `json:"manual_edges"`
-	NodeTypes   map[string]int `json:"node_types"`
-	HostsCount  int            `json:"hosts_count"`
-	TotalHosts  int            `json:"total_hosts"`
-	SevCounts   map[string]int `json:"sev_counts"`
-	Sparkline   []int          `json:"sparkline"`
-	TimeStart   string         `json:"time_start"`
-	TimeEnd     string         `json:"time_end"`
+	Nodes         int            `json:"nodes"`
+	Edges         int            `json:"edges"`
+	Traces        int            `json:"traces"`
+	ManualNodes   int            `json:"manual_nodes"`
+	ManualEdges   int            `json:"manual_edges"`
+	NodeTypes     map[string]int `json:"node_types"`
+	HostsCount    int            `json:"hosts_count"`
+	TotalHosts    int            `json:"total_hosts"`
+	SevCounts     map[string]int `json:"sev_counts"`
+	Sparkline     []int          `json:"sparkline"`
+	TimeStart     string         `json:"time_start"`
+	TimeEnd       string         `json:"time_end"`
 }
 
 type HostStat struct {
@@ -51,25 +51,25 @@ type MitreRef struct {
 }
 
 type MitreTacticStat struct {
-	Tactic      string `json:"tactic"`
+	Tactic         string `json:"tactic"`
 	Findings       int    `json:"findings"`
 	Events         int    `json:"events"`
 	VerifiedEvents int    `json:"verified_events"`
 	Techniques     int    `json:"techniques"`
-	Hosts       int    `json:"hosts"`
-	MaxSeverity string `json:"max_severity"`
+	Hosts          int    `json:"hosts"`
+	MaxSeverity    string `json:"max_severity"`
 }
 
 type MitreTechStat struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	Tactic      string   `json:"tactic"`
-	URL         string   `json:"url"`
+	ID             string   `json:"id"`
+	Name           string   `json:"name"`
+	Tactic         string   `json:"tactic"`
+	URL            string   `json:"url"`
 	Findings       int      `json:"findings"`
 	Events         int      `json:"events"`
 	VerifiedEvents int      `json:"verified_events"`
 	Hosts          []string `json:"hosts"`
-	MaxSeverity string   `json:"max_severity"`
+	MaxSeverity    string   `json:"max_severity"`
 }
 
 type MitreBreakdown struct {
@@ -101,43 +101,47 @@ type NetEnumCategory struct {
 }
 
 type NetEnumTarget struct {
-	Target      string   `json:"target"`
-	IPScope     string   `json:"ip_scope"`
-	Protocols   []string `json:"protocols"`
-	Ports       []string `json:"ports"`
-	SourceHosts []string `json:"source_hosts"`
-	HitCount    int      `json:"hit_count"`
-	ViaLoop     bool     `json:"via_loop"`
-	MaxSeverity string   `json:"max_severity"`
-	FirstSeen   string   `json:"first_seen"`
-	LastSeen    string   `json:"last_seen"`
-	EventIDs    []int    `json:"event_ids"`
+	Target        string   `json:"target"`
+	IPScope       string   `json:"ip_scope"`
+	Protocols     []string `json:"protocols"`
+	Ports         []string `json:"ports"`
+	SourceHosts   []string `json:"source_hosts"`
+	HitCount      int      `json:"hit_count"`
+	ViaLoop       bool     `json:"via_loop"`
+	MaxSeverity   string   `json:"max_severity"`
+	FirstSeen     string   `json:"first_seen"`
+	LastSeen      string   `json:"last_seen"`
+	EventIDs      []int    `json:"event_ids"`
+	SampleCommand string   `json:"sample_command"`
 }
 
 type NetEnumItem struct {
-	EventID          int    `json:"event_id"`
-	TS               string `json:"ts"`
-	SourceHost       string `json:"source_host"`
-	User             string `json:"user"`
-	OriginOS         string `json:"origin_os"`
-	OriginOSSource   string `json:"origin_os_source"`
-	LinuxADAlert     bool   `json:"linux_ad_alert"`
-	AlertTag         string `json:"alert_tag"`
-	Kind             string `json:"kind"`
-	Category         string `json:"category"`
-	Protocol         string `json:"protocol"`
-	IsLoop           bool   `json:"is_loop"`
-	LoopKind         string `json:"loop_kind"`
-	TargetSummary    string `json:"target_summary"`
-	Ports            string `json:"ports"`
-	IPScope          string `json:"ip_scope"`
-	EstimatedTargets int    `json:"estimated_targets"`
-	Severity         string `json:"severity"`
-	Verified         bool   `json:"verified"`
-	FromDecoded      bool   `json:"from_decoded"`
-	MitreTechniques  string `json:"mitre_techniques"`
-	Snippet          string `json:"snippet"`
-	LoopDetail       string `json:"loop_detail"`
+	EventID            int      `json:"event_id"`
+	TS                 string   `json:"ts"`
+	SourceHost         string   `json:"source_host"`
+	User               string   `json:"user"`
+	OriginOS           string   `json:"origin_os"`
+	OriginOSSource     string   `json:"origin_os_source"`
+	LinuxADAlert       bool     `json:"linux_ad_alert"`
+	AlertTag           string   `json:"alert_tag"`
+	Kind               string   `json:"kind"`
+	Category           string   `json:"category"`
+	Protocol           string   `json:"protocol"`
+	IsLoop             bool     `json:"is_loop"`
+	LoopKind           string   `json:"loop_kind"`
+	TargetSummary      string   `json:"target_summary"`
+	ContactedEndpoints []string `json:"contacted_endpoints"`
+	Ports              string   `json:"ports"`
+	IPScope            string   `json:"ip_scope"`
+	EstimatedTargets   int      `json:"estimated_targets"`
+	Severity           string   `json:"severity"`
+	Verified           bool     `json:"verified"`
+	FromDecoded        bool     `json:"from_decoded"`
+	MitreTechniques    string   `json:"mitre_techniques"`
+	Snippet            string   `json:"snippet"`
+	LoopDetail         string   `json:"loop_detail"`
+	CommandUsed        string   `json:"command_used"`
+	Credentials        string   `json:"credentials"`
 }
 
 type NetEnumBreakdown struct {
@@ -219,15 +223,15 @@ type DBQueryBreakdown struct {
 }
 
 type EventListItem struct {
-	ID              int        `json:"id"`
-	TS              string     `json:"ts"`
-	Host            string     `json:"host"`
-	User            string     `json:"user"`
-	Source          string     `json:"source"`
-	File            string     `json:"file"`
-	LineNo          int        `json:"line_no"`
-	Text            string     `json:"text"`
-	DecodedText     string     `json:"decoded_text"`
+	ID               int        `json:"id"`
+	TS               string     `json:"ts"`
+	Host             string     `json:"host"`
+	User             string     `json:"user"`
+	Source           string     `json:"source"`
+	File             string     `json:"file"`
+	LineNo           int        `json:"line_no"`
+	Text             string     `json:"text"`
+	DecodedText      string     `json:"decoded_text"`
 	Notes            string     `json:"notes"`
 	Manual           int        `json:"manual"`
 	TriageStatus     string     `json:"triage_status"`
@@ -236,13 +240,13 @@ type EventListItem struct {
 	Verified         bool       `json:"verified"`
 	VerifiedAt       string     `json:"verified_at"`
 	Severity         string     `json:"severity"`
-	RuleName        string     `json:"rule_name"`
-	Category        string     `json:"category"`
-	TraceCount      int        `json:"trace_count"`
-	MitreTechniques string     `json:"mitre_techniques"`
-	MitreTactics    string     `json:"mitre_tactics"`
-	MitreURLs       string     `json:"mitre_urls"`
-	MitreAttack     []MitreRef `json:"mitre_attack"`
+	RuleName         string     `json:"rule_name"`
+	Category         string     `json:"category"`
+	TraceCount       int        `json:"trace_count"`
+	MitreTechniques  string     `json:"mitre_techniques"`
+	MitreTactics     string     `json:"mitre_tactics"`
+	MitreURLs        string     `json:"mitre_urls"`
+	MitreAttack      []MitreRef `json:"mitre_attack"`
 }
 
 type EventListResult struct {
@@ -251,20 +255,20 @@ type EventListResult struct {
 }
 
 type LeadupStep struct {
-	StepIndex       int        `json:"step_index"`
-	EventID         int        `json:"event_id"`
-	Priority        int        `json:"priority"`
-	Stage           string     `json:"stage"`
-	Reason          string     `json:"reason"`
-	IsTarget        bool       `json:"is_target"`
-	TS              string     `json:"ts"`
-	Host            string     `json:"host"`
-	User            string     `json:"user"`
-	Source          string     `json:"source"`
-	File            string     `json:"file"`
-	LineNo          int        `json:"line_no"`
-	Text            string     `json:"text"`
-	DecodedText     string     `json:"decoded_text"`
+	StepIndex        int        `json:"step_index"`
+	EventID          int        `json:"event_id"`
+	Priority         int        `json:"priority"`
+	Stage            string     `json:"stage"`
+	Reason           string     `json:"reason"`
+	IsTarget         bool       `json:"is_target"`
+	TS               string     `json:"ts"`
+	Host             string     `json:"host"`
+	User             string     `json:"user"`
+	Source           string     `json:"source"`
+	File             string     `json:"file"`
+	LineNo           int        `json:"line_no"`
+	Text             string     `json:"text"`
+	DecodedText      string     `json:"decoded_text"`
 	Notes            string     `json:"notes"`
 	TriageStatus     string     `json:"triage_status"`
 	SeverityOverride string     `json:"severity_override"`
@@ -275,10 +279,10 @@ type LeadupStep struct {
 	RuleName         string     `json:"rule_name"`
 	Category         string     `json:"category"`
 	Entities         string     `json:"entities"`
-	MitreTechniques string     `json:"mitre_techniques"`
-	MitreTactics    string     `json:"mitre_tactics"`
-	MitreURLs       string     `json:"mitre_urls"`
-	MitreAttack     []MitreRef `json:"mitre_attack"`
+	MitreTechniques  string     `json:"mitre_techniques"`
+	MitreTactics     string     `json:"mitre_tactics"`
+	MitreURLs        string     `json:"mitre_urls"`
+	MitreAttack      []MitreRef `json:"mitre_attack"`
 }
 
 type EventLeadup struct {
