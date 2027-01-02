@@ -16,7 +16,7 @@ import subprocess
 import sys
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from . import csv_utils, log_hunt, mitre_attack, payloads, trace_db, trace_rebuild, trace_report, trace_rules
+from . import csv_utils, log_hunt, mitre_attack, payloads, trace_db, trace_enum, trace_rebuild, trace_report, trace_rules
 from .progress import ProgressReporter, format_bytes
 from .trace_rules import (
     SEVERITY_RANK,
@@ -1954,6 +1954,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--exclude", action="append", default=[], metavar="GLOB", help="Skip files matching GLOB.")
     parser.add_argument("--host", "--hostname", dest="hostname", default="", metavar="HOST", help="Default hostname tag.")
     parser.add_argument(
+        "--host-os",
+        dest="host_os",
+        default="",
+        metavar="OS",
+        help="Specify OS for ingested host(s) or --host in --db (linux, windows, macos, other, auto). Overrides OS heuristics.",
+    )
+    parser.add_argument(
         "--only-host",
         "--filter-host",
         dest="only_hosts",
@@ -2141,6 +2148,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--unmark-noise", action="append", default=[], metavar="EVENT_IDS", help="Restore event ID(s) from noise back to active in --db.")
     parser.add_argument("--include-noise", action="store_true", help="Include noise-marked events in --db summaries, IOC extracts, file rebuilds, and report exports.")
     parser.add_argument("--set-mitre", action="append", default=[], metavar="EVENT_ID=TECH_IDS", help="Override an event's MITRE ATT&CK marker in --db (e.g. 42=T1518.001, or 42= to reset to auto).")
+    parser.add_argument(
+        "--set-host-os",
+        dest="set_host_os",
+        action="append",
+        default=[],
+        metavar="HOST=OS",
+        help="Set or clear OS for a host in --db (e.g. web01=linux, dc01=windows, or web01=auto; repeatable).",
+    )
     parser.add_argument("--verify", action="append", default=[], metavar="EVENT_IDS", help="Mark event ID(s) as analyst-verified in --db.")
     parser.add_argument("--unverify", action="append", default=[], metavar="EVENT_IDS", help="Clear analyst-verified flag on event ID(s) in --db.")
     parser.add_argument("--verified-only", action="store_true", help="Include only analyst-verified events in --db IOC extracts, file rebuilds, and report exports.")
@@ -2313,6 +2328,8 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
         end_dt = log_hunt.parse_user_datetime(args.end_date, is_end=True, tz=out_tz_obj) if args.end_date else None
         window_override = parse_duration_seconds(args.window) if args.window is not None else None
         lookback_sec = parse_duration_seconds(args.lookback)
+        if args.host_os:
+            trace_enum.normalize_host_os(args.host_os)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
@@ -2392,6 +2409,10 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                     progress=prog,
                 )
                 stats = db.ingest_report(rep, evs, progress=prog)
+                if args.host_os:
+                    hosts_to_tag = sorted({ev.host.strip() for ev in evs if ev.host.strip()} | ({args.hostname.strip()} if args.hostname.strip() else set()))
+                    for h_tag in hosts_to_tag:
+                        db.set_host_os(h_tag, args.host_os)
                 prog.finish_phase(
                     f"Ingested into {db.db_path}: +{stats['events_added']} event(s) "
                     f"({stats['events_skipped']} duplicate(s) skipped), "
@@ -2399,6 +2420,26 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                 )
                 for p, err in rep.errors:
                     prog.log(f"[ERROR] {p}: {err}")
+                did_action = True
+
+            if not inputs and args.host_os and args.hostname.strip():
+                res_os = db.set_host_os(args.hostname.strip(), args.host_os)
+                prog.clear()
+                if not args.quiet:
+                    os_lbl = res_os["os_type"] or "auto-detect"
+                    print(f"Set host OS: {res_os['host']} -> {os_lbl}", file=sys.stderr)
+                did_action = True
+
+            if args.set_host_os:
+                for spec in args.set_host_os:
+                    if "=" not in spec:
+                        raise ValueError(f"Invalid --set-host-os value {spec!r}; expected HOST=OS (e.g. dc01=windows)")
+                    h_s, os_s = spec.split("=", 1)
+                    res_os = db.set_host_os(h_s, os_s)
+                    prog.clear()
+                    if not args.quiet:
+                        os_lbl = res_os["os_type"] or "auto-detect"
+                        print(f"Set host OS: {res_os['host']} -> {os_lbl}", file=sys.stderr)
                 did_action = True
 
             if args.rescan:
@@ -2483,6 +2524,10 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                 if s["node_types"]:
                     parts = ", ".join(f"{k}={v}" for k, v in s["node_types"].items())  # type: ignore[union-attr]
                     print(f"  Types:  {parts}")
+                manual_os_map = db.get_host_os_map()
+                if manual_os_map:
+                    os_parts = ", ".join(f"{k}={v}" for k, v in sorted(manual_os_map.items()))
+                    print(f"  Host OS: {os_parts}")
                 did_action = True
 
             if args.pivot:
@@ -2623,6 +2668,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.b64_depth < 1:
         print("Error: --b64-depth must be >= 1.", file=sys.stderr)
         return 2
+    if args.host_os:
+        try:
+            trace_enum.normalize_host_os(args.host_os)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
 
     reg = RuleRegistry() if args.no_default_rules else build_default_registry()
     for rp in args.rules:
@@ -2672,6 +2723,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         end_dt = log_hunt.parse_user_datetime(args.end_date, is_end=True, tz=out_tz_obj) if args.end_date else None
         window_override = parse_duration_seconds(args.window) if args.window is not None else None
         lookback_sec = parse_duration_seconds(args.lookback)
+        if args.host_os:
+            trace_enum.normalize_host_os(args.host_os)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2

@@ -16,6 +16,7 @@ Extracts:
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
@@ -23,9 +24,67 @@ from .trace_rules import SEVERITY_RANK
 
 _MAX_SCAN_CHARS = 16_000
 
+VALID_HOST_OS: Tuple[str, ...] = ("linux", "windows", "macos", "other")
+
+_HOST_OS_ALIASES: Dict[str, str] = {
+    "": "",
+    "auto": "",
+    "clear": "",
+    "none": "",
+    "default": "",
+    "linux": "linux",
+    "lin": "linux",
+    "ubuntu": "linux",
+    "debian": "linux",
+    "rhel": "linux",
+    "centos": "linux",
+    "fedora": "linux",
+    "alpine": "linux",
+    "kali": "linux",
+    "arch": "linux",
+    "suse": "linux",
+    "unix": "linux",
+    "bsd": "linux",
+    "freebsd": "linux",
+    "windows": "windows",
+    "win": "windows",
+    "win32": "windows",
+    "win64": "windows",
+    "win10": "windows",
+    "win11": "windows",
+    "winserver": "windows",
+    "nt": "windows",
+    "macos": "macos",
+    "mac": "macos",
+    "osx": "macos",
+    "darwin": "macos",
+    "other": "other",
+    "network": "other",
+    "appliance": "other",
+    "esxi": "other",
+    "unknown": "other",
+}
+
+
+def normalize_host_os(raw: str) -> str:
+    """Normalize an analyst-supplied host OS label (or '' to clear/auto-detect)."""
+    key = (raw or "").strip().lower()
+    if key in _HOST_OS_ALIASES:
+        return _HOST_OS_ALIASES[key]
+    raise ValueError(
+        f"Unsupported host OS {raw!r}; choose from: linux, windows, macos, other, auto"
+    )
+
 _CATEGORY_META: Tuple[Tuple[str, str], ...] = (
     ("loop", "Programmatic Loops"),
-    ("connection", "Remote Connections"),
+    ("proto_ssh", "SSH / SFTP / SCP"),
+    ("proto_winrm", "WinRM / PSRemote"),
+    ("proto_ldap", "LDAP / LDAPS"),
+    ("proto_kerberos", "Kerberos / Tickets"),
+    ("proto_smb", "SMB / WMI / RPC"),
+    ("proto_rdp", "RDP / VNC / Telnet"),
+    ("proto_http_net", "HTTP / Netcat / DevTCP"),
+    ("connection", "Other Connections"),
     ("network_sweep", "Network Sweeps"),
     ("network_enum", "Network Enumeration"),
     ("ad_domain_enum", "AD / Domain Enum"),
@@ -34,6 +93,19 @@ _CATEGORY_META: Tuple[Tuple[str, str], ...] = (
     ("defense_enum", "Defense Enumeration"),
 )
 _CATEGORY_LABEL: Dict[str, str] = dict(_CATEGORY_META)
+
+_PROTO_TO_CAT: Dict[str, str] = {
+    "ssh": "proto_ssh",
+    "winrm": "proto_winrm",
+    "ldap": "proto_ldap",
+    "kerberos": "proto_kerberos",
+    "smb": "proto_smb",
+    "rdp": "proto_rdp",
+    "telnet": "proto_rdp",
+    "http": "proto_http_net",
+    "nc": "proto_http_net",
+    "dev_tcp": "proto_http_net",
+}
 
 # ----------------------------------------------------------------------
 # IP / Target scope helpers
@@ -80,16 +152,18 @@ _NON_TARGET_EXTS: Tuple[str, ...] = (
 
 _PROTO_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("dev_tcp", re.compile(r"/dev/(?:tcp|udp)/", re.I)),
+    ("kerberos", re.compile(r"\b(?:kinit|klist|kdestroy|kvno|KRB5CCNAME|kerbrute|rubeus|getTGT(?:\.py)?|getST(?:\.py)?|GetUserSPNs(?:\.py)?|GetNPUsers(?:\.py)?|ticketer(?:\.py)?|impacket-(?:getTGT|getST|GetUserSPNs|GetNPUsers|ticketer))\b|\.(?:ccache|kirbi)\b|--kerberos\b|\s-k\s+-no-pass\b", re.I)),
+    ("ldap", re.compile(r"\b(?:ldapsearch|ldapwhoami|ldapmodify|ldapdomaindump|windapsearch|bloodhound-python|adidnsdump|DirectorySearcher)\b|ldaps?://|\b(?:nxc|netexec|crackmapexec)\s+ldap\b", re.I)),
+    ("winrm", re.compile(r"\b(?:evil-winrm|Enter-PSSession|Invoke-Command|New-PSSession|winrs|pywinrm)\b|\b(?:nxc|netexec|crackmapexec)\s+winrm\b", re.I)),
+    ("smb", re.compile(r"\b(?:smbclient|rpcclient|smbmap|enum4linux|crackmapexec|nxc|netexec|psexec\.py|wmiexec\.py|smbexec\.py|atexec\.py|dcomexec\.py|secretsdump\.py|impacket-(?:psexec|wmiexec|smbexec|atexec|dcomexec|secretsdump|smbclient))\b|\bmount\s+-t\s+cifs\b|\bnet\s+use\s+\\\\|smb://", re.I)),
     ("nmap", re.compile(r"\bnmap\b|\bmasscan\b", re.I)),
-    ("ssh", re.compile(r"\b(?:ssh|scp|sftp|rsync)\b", re.I)),
+    ("ssh", re.compile(r"\b(?:ssh|scp|sftp|sshpass|ssh-keyscan)\b|\brsync\b[^\n;|&]*-e\s+['\"]?ssh\b|ssh://", re.I)),
     ("telnet", re.compile(r"\btelnet\b", re.I)),
+    ("rdp", re.compile(r"\b(?:xfreerdp|rdesktop|mstsc|vncviewer)\b|rdp://", re.I)),
     ("nc", re.compile(r"\b(?:nc|ncat|netcat|socat)\b", re.I)),
     ("http", re.compile(r"\b(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b|https?://", re.I)),
-    ("smb", re.compile(r"\b(?:smbclient|rpcclient|smbmap|crackmapexec|nxc|netexec|impacket-[A-Za-z0-9_]+)\b", re.I)),
-    ("winrm", re.compile(r"\b(?:evil-winrm|Enter-PSSession|Invoke-Command|winrs)\b", re.I)),
-    ("rdp", re.compile(r"\b(?:xfreerdp|rdesktop|mstsc)\b", re.I)),
     ("db", re.compile(r"\b(?:psql|mysql|mariadb|sqlcmd|redis-cli|mongosh|mongo)\b", re.I)),
-    ("dns", re.compile(r"\b(?:dig|nslookup|host\s+-|Resolve-DnsName|adidnsdump)\b", re.I)),
+    ("dns", re.compile(r"\b(?:dig|nslookup|host\s+-|Resolve-DnsName)\b", re.I)),
     ("ping", re.compile(r"\b(?:ping|fping|arping|arp-scan|nbtscan|Test-Connection)\b", re.I)),
     ("powershell", re.compile(r"\b(?:Test-NetConnection|tnc|Net\.Sockets\.TcpClient|TcpClient)\b", re.I)),
     ("python_socket", re.compile(r"\bsocket\.(?:create_connection|connect|socket)\b|\.connect\s*\(", re.I)),
@@ -165,7 +239,35 @@ _RE_DB_CMD = re.compile(
 )
 _RE_DB_PORT = re.compile(r"(?:-p|-P|--port)\s*=?(\d{1,5})\b")
 _RE_SMB_WINRM_RDP = re.compile(
-    r"\b(?:smbclient|rpcclient|smbmap|crackmapexec|nxc|netexec|impacket-[A-Za-z0-9_]+|evil-winrm|xfreerdp|rdesktop)\b[^;&|\n]{0,160}(?://|\\\\|-H\s+|-i\s+|/v:|@)([A-Za-z0-9._-]+(?:/\d{1,2})?)",
+    r"\b(?:smbclient|rpcclient|smbmap|enum4linux|crackmapexec|nxc|netexec|psexec\.py|wmiexec\.py|smbexec\.py|atexec\.py|dcomexec\.py|secretsdump\.py|impacket-[A-Za-z0-9_]+|evil-winrm|xfreerdp|rdesktop|vncviewer|mstsc|winrs|mount\s+-t\s+cifs|net\s+use)\b[^;&|\n]{0,180}?(?://|\\\\|-H\s+|-i\s+|-dc-ip\s+|/v:|@)([A-Za-z0-9._-]+(?:/\d{1,2})?)",
+    re.I,
+)
+_RE_SMB_WINRM_BARE = re.compile(
+    r"\b(?:smbclient|rpcclient|smbmap|enum4linux|crackmapexec|nxc|netexec|evil-winrm|xfreerdp|rdesktop|vncviewer|mstsc|winrs)\b([^;&|\n]{1,160})",
+    re.I,
+)
+_RE_KERBEROS_ACT = re.compile(
+    r"\b(?:kinit|klist|kdestroy|kvno|KRB5CCNAME|kerbrute|rubeus|getTGT(?:\.py)?|getST(?:\.py)?|GetUserSPNs(?:\.py)?|GetNPUsers(?:\.py)?|ticketer(?:\.py)?|impacket-(?:getTGT|getST|GetUserSPNs|GetNPUsers|ticketer))\b|\.(?:ccache|kirbi)\b|\b(?:nxc|netexec|crackmapexec)\b[^\n;&|]*(?:\s-k\b|--kerberos\b)",
+    re.I,
+)
+_RE_KERBEROS_OFFENSIVE = re.compile(
+    r"\b(?:GetUserSPNs|GetNPUsers|getTGT|getST|ticketer|kerbrute|rubeus|KRB5CCNAME)\b|\.ccache\b|\.kirbi\b|-k\s+-no-pass\b",
+    re.I,
+)
+_RE_LDAP_ACT = re.compile(
+    r"\b(?:ldapsearch|ldapwhoami|ldapmodify|ldapdomaindump|windapsearch|bloodhound-python|adidnsdump|DirectorySearcher)\b|ldaps?://|\b(?:nxc|netexec|crackmapexec)\s+ldap\b",
+    re.I,
+)
+_RE_DC_IP_FLAG = re.compile(r"(?:-dc-ip|--dc-ip|-H|-i|-Server|-server|-ComputerName)\s+['\"]?(?:ldaps?://)?([A-Za-z0-9._-]+)", re.I)
+_RE_AT_REALM = re.compile(r"@([A-Za-z0-9][A-Za-z0-9._-]*\.[A-Za-z]{2,})")
+_RE_TICKET_FILE = re.compile(r"([A-Za-z0-9._/\-]+\.(?:ccache|kirbi))", re.I)
+_RE_SSH_EXTRA = re.compile(r"\b(?:sshpass|ssh-keyscan)\b[^;&|\n]{0,160}?(?:@|\s)([A-Za-z0-9._-]+)(?=\s|$|;|'|\"|\|)", re.I)
+_RE_LINUX_OS_CUE = re.compile(
+    r"(?:/(?:bin|usr|etc|tmp|var|home|root|opt|proc|dev)/|\b(?:sudo|sshd|systemctl|bash|zsh|chmod|chown|apt|yum|dnf|uname|auth\.log|syslog|auditd|bash_history|journal|kinit|KRB5CCNAME|evil-winrm|ldapsearch|smbclient|impacket-|enum4linux|xfreerdp|bloodhound-python)\b|\.ccache\b)",
+    re.I,
+)
+_RE_WIN_OS_CUE = re.compile(
+    r"(?:\b[A-Za-z]:\\|\b(?:powershell(?:\.exe)?|pwsh\.exe|cmd\.exe|wmic\.exe|rundll32\.exe|reg\.exe|sc\.exe|Sysmon|Security\.evtx|HKLM\\|HKCU\\|NT\s+AUTHORITY\\|Invoke-Command|Enter-PSSession|Test-NetConnection|Get-AD(?:User|Computer|Group)|mstsc|rubeus\.exe)\b|EventID\s*=)",
     re.I,
 )
 _RE_NMAP_CMD = re.compile(
@@ -648,6 +750,9 @@ def extract_connection_attempts(text: str) -> List[Dict[str, object]]:
         port = pm.group(1) if pm else (m.group(2) or "")
         _add("ssh" if "telnet" not in m.group(0).lower() else "telnet", m.group(1), port)
 
+    for m in _RE_SSH_EXTRA.finditer(s):
+        _add("ssh", m.group(1), "")
+
     for m in _RE_NC_CMD.finditer(s):
         _add("nc", m.group(1), m.group(2))
 
@@ -655,14 +760,75 @@ def extract_connection_attempts(text: str) -> List[Dict[str, object]]:
         pm = _RE_DB_PORT.search(s)
         _add("db", m.group(1), pm.group(1) if pm else "")
 
+    smb_matched = False
     for m in _RE_SMB_WINRM_RDP.finditer(s):
+        smb_matched = True
         low = m.group(0).lower()
-        proto = "smb"
-        if "winrm" in low:
+        if any(k in low for k in ("gettgt", "getst", "getuserspns", "getnpusers", "ticketer")):
+            proto = "kerberos"
+        elif "winrm" in low or "winrs" in low:
             proto = "winrm"
-        elif "rdp" in low or "rdesktop" in low:
+        elif "rdp" in low or "rdesktop" in low or "mstsc" in low or "vncviewer" in low:
             proto = "rdp"
+        elif " ldap" in low:
+            proto = "ldap"
+        else:
+            proto = "smb"
         _add(proto, m.group(1), "")
+
+    if not smb_matched:
+        for m in _RE_SMB_WINRM_BARE.finditer(s):
+            low = m.group(0).lower()
+            if "winrm" in low or "winrs" in low:
+                proto = "winrm"
+            elif "rdp" in low or "rdesktop" in low or "mstsc" in low or "vncviewer" in low:
+                proto = "rdp"
+            elif " ldap" in low:
+                proto = "ldap"
+            else:
+                proto = "smb"
+            for tok in m.group(1).split():
+                if _is_valid_target_token(tok):
+                    _add(proto, tok, "")
+                    break
+
+    if _RE_KERBEROS_ACT.search(s):
+        k_tgt = ""
+        dm = _RE_DC_IP_FLAG.search(s)
+        if dm and _is_valid_target_token(dm.group(1)):
+            k_tgt = dm.group(1)
+        if not k_tgt:
+            rm = _RE_AT_REALM.search(s)
+            if rm and _is_valid_target_token(rm.group(1)):
+                k_tgt = rm.group(1)
+        if not k_tgt:
+            tm = _RE_TICKET_FILE.search(s)
+            if tm:
+                k_tgt = f"<file:{tm.group(1)}>"
+        if k_tgt:
+            key = ("kerberos", k_tgt.lower(), "")
+            if key not in seen:
+                seen.add(key)
+                out.append(
+                    {
+                        "protocol": "kerberos",
+                        "target": k_tgt,
+                        "port": "88" if not k_tgt.startswith("<file:") else "",
+                        "ip_scope": classify_target_scope(k_tgt),
+                    }
+                )
+        elif not any(x["protocol"] == "kerberos" for x in out):
+            out.append({"protocol": "kerberos", "target": "", "port": "", "ip_scope": ""})
+
+    if _RE_LDAP_ACT.search(s) and not any(x["protocol"] == "ldap" for x in out):
+        l_tgt = ""
+        dm = _RE_DC_IP_FLAG.search(s)
+        if dm and _is_valid_target_token(dm.group(1)):
+            l_tgt = dm.group(1)
+        if l_tgt:
+            _add("ldap", l_tgt, "389")
+        else:
+            out.append({"protocol": "ldap", "target": "", "port": "", "ip_scope": ""})
 
     for m in _RE_NMAP_CMD.finditer(s):
         args = m.group(1)
@@ -677,9 +843,80 @@ def extract_connection_attempts(text: str) -> List[Dict[str, object]]:
 
     for m in _RE_PS_CONN_CMD.finditer(s):
         pm = _RE_PS_PORT.search(s)
-        _add("powershell", m.group(1), pm.group(1) if pm else "")
+        proto = "winrm" if "enter-pssession" in m.group(0).lower() else "powershell"
+        _add(proto, m.group(1), pm.group(1) if pm else "")
 
     return out
+
+
+def _score_os_cues(text: str, source: str = "", file_p: str = "", user: str = "") -> Tuple[int, int]:
+    fname = os.path.basename((file_p or "").replace("\\", "/"))
+    blob = f"{source} {fname} {text[:2000]}"
+    lx = len(_RE_LINUX_OS_CUE.findall(blob))
+    wn = len(_RE_WIN_OS_CUE.findall(blob))
+    u = (user or "").strip()
+    if u and "\\" in u and not u.startswith("/"):
+        wn += 1
+    return lx, wn
+
+
+def _infer_host_os_map(events: Sequence[Dict[str, object]]) -> Dict[str, str]:
+    scores: Dict[str, List[int]] = {}
+    for ev in events:
+        h = str(ev.get("host") or "").strip().lower()
+        if not h:
+            continue
+        lx, wn = _score_os_cues(
+            str(ev.get("text") or ""),
+            str(ev.get("source") or ""),
+            str(ev.get("file") or ""),
+            str(ev.get("user") or ""),
+        )
+        if lx or wn:
+            sc = scores.setdefault(h, [0, 0])
+            sc[0] += lx
+            sc[1] += wn
+    out: Dict[str, str] = {}
+    for h, (lx, wn) in scores.items():
+        if lx > wn:
+            out[h] = "linux"
+        elif wn > lx:
+            out[h] = "windows"
+    return out
+
+
+def _resolve_origin_os(
+    ev: Dict[str, object],
+    host_os: Dict[str, str],
+    explicit_host_os: Optional[Dict[str, str]] = None,
+) -> Tuple[str, str]:
+    h = str(ev.get("host") or "").strip().lower()
+    if explicit_host_os and h in explicit_host_os and explicit_host_os[h]:
+        return explicit_host_os[h], "manual"
+    lx, wn = _score_os_cues(
+        str(ev.get("text") or ""),
+        str(ev.get("source") or ""),
+        str(ev.get("file") or ""),
+        str(ev.get("user") or ""),
+    )
+    if wn > lx:
+        return "windows", "auto"
+    if lx > wn:
+        return "linux", "auto"
+    inferred = host_os.get(h, "")
+    if inferred:
+        return inferred, "auto"
+    return "", ""
+
+
+def _eval_linux_ad_alert(proto: str, origin_os: str, txt: str, base_sev: str) -> Tuple[bool, str, str]:
+    if origin_os != "linux" or proto not in ("kerberos", "winrm", "ldap", "smb"):
+        return False, "", base_sev
+    tag = f"LINUX->{proto.upper()}"
+    if proto == "kerberos":
+        sev = "critical" if _RE_KERBEROS_OFFENSIVE.search(txt) else _higher_sev(base_sev, "high")
+        return True, tag, sev
+    return True, tag, _higher_sev(base_sev, "high")
 
 
 def classify_enumeration(
@@ -702,14 +939,30 @@ def classify_enumeration(
     return cats
 
 
-def analyze_connections_and_enum(events: Sequence[Dict[str, object]]) -> Dict[str, object]:
+def analyze_connections_and_enum(
+    events: Sequence[Dict[str, object]],
+    *,
+    explicit_host_os: Optional[Dict[str, str]] = None,
+) -> Dict[str, object]:
     """Analyze enriched event dicts into categories, unique targets rollup, and chronological items."""
+    host_os = _infer_host_os_map(events)
+    explicit_map: Dict[str, str] = {}
+    if explicit_host_os:
+        for k, v in explicit_host_os.items():
+            hk = str(k or "").strip().lower()
+            if not hk:
+                continue
+            norm = normalize_host_os(str(v or ""))
+            if norm:
+                explicit_map[hk] = norm
     items: List[Dict[str, object]] = []
     cat_stats: Dict[str, Dict[str, object]] = {}
     target_acc: Dict[str, Dict[str, object]] = {}
     total_loops = 0
     total_conns = 0
     total_enum = 0
+    linux_kerberos_cnt = 0
+    linux_ad_alert_cnt = 0
 
     def _bump_cat(cat_key: str, sev: str, is_loop: bool = False) -> None:
         st = cat_stats.get(cat_key)
@@ -786,6 +1039,7 @@ def analyze_connections_and_enum(events: Sequence[Dict[str, object]]) -> Dict[st
         eid = int(ev.get("id") or 0)
         ts = str(ev.get("ts") or "")
         src_host = str(ev.get("host") or "")
+        ev_user = str(ev.get("user") or "")
         sev = str(ev.get("severity") or "info")
         verified = bool(ev.get("verified"))
         mitre_techs = str(ev.get("mitre_techniques") or "")
@@ -793,6 +1047,7 @@ def analyze_connections_and_enum(events: Sequence[Dict[str, object]]) -> Dict[st
         raw_fcats = ev.get("finding_categories") or ()
         raw_text = str(ev.get("text") or "")
         dec_text = str(ev.get("decoded_text") or "")
+        origin_os, origin_os_source = _resolve_origin_os(ev, host_os, explicit_map)
 
         # Scan raw text first; also scan decoded Base64 payload when distinct.
         variants: List[Tuple[str, bool]] = [(raw_text, False)]
@@ -810,15 +1065,24 @@ def analyze_connections_and_enum(events: Sequence[Dict[str, object]]) -> Dict[st
                 loop_seen_for_ev.add(sig)
                 ev_has_loop = True
                 total_loops += 1
-                _bump_cat("loop", sev, is_loop=True)
+                lp_proto = str(lp["protocol"])
+                is_lnx_ad, alert_tag, item_sev = _eval_linux_ad_alert(lp_proto, origin_os, txt, sev)
+                if is_lnx_ad:
+                    linux_ad_alert_cnt += 1
+                    if lp_proto == "kerberos":
+                        linux_kerberos_cnt += 1
+                _bump_cat("loop", item_sev, is_loop=True)
+                pcat = _PROTO_TO_CAT.get(lp_proto)
+                if pcat:
+                    _bump_cat(pcat, item_sev, is_loop=True)
                 _acc_target(
                     str(lp["target_summary"]),
                     str(lp["ip_scope"]),
-                    str(lp["protocol"]),
+                    lp_proto,
                     str(lp["ports"]),
                     src_host,
                     ts,
-                    sev,
+                    item_sev,
                     True,
                     eid,
                 )
@@ -827,16 +1091,21 @@ def analyze_connections_and_enum(events: Sequence[Dict[str, object]]) -> Dict[st
                         "event_id": eid,
                         "ts": ts,
                         "source_host": src_host,
+                        "user": ev_user,
+                        "origin_os": origin_os,
+                        "origin_os_source": origin_os_source,
+                        "linux_ad_alert": is_lnx_ad,
+                        "alert_tag": alert_tag,
                         "kind": "loop",
                         "category": "loop",
-                        "protocol": str(lp["protocol"]),
+                        "protocol": lp_proto,
                         "is_loop": True,
                         "loop_kind": str(lp["loop_kind"]),
                         "target_summary": str(lp["target_summary"]),
                         "ports": str(lp["ports"]),
                         "ip_scope": str(lp["ip_scope"]),
                         "estimated_targets": int(lp["estimated_targets"]),
-                        "severity": sev,
+                        "severity": item_sev,
                         "verified": verified,
                         "from_decoded": is_dec,
                         "mitre_techniques": mitre_techs,
@@ -845,43 +1114,58 @@ def analyze_connections_and_enum(events: Sequence[Dict[str, object]]) -> Dict[st
                     }
                 )
 
-        # 2. Direct connection attempts (skip duplicate concrete hits already summarized by a loop)
+        # 2. Direct connection / protocol attempts (skip duplicate concrete hits already summarized by a loop)
         if not ev_has_loop:
             conn_seen_for_ev: Set[Tuple[str, str, str]] = set()
             for txt, is_dec in variants:
                 for cn in extract_connection_attempts(txt):
-                    sig = (str(cn["protocol"]), str(cn["target"]).lower(), str(cn["port"]))
+                    c_proto = str(cn["protocol"])
+                    c_tgt = str(cn["target"])
+                    c_port = str(cn["port"])
+                    sig = (c_proto, c_tgt.lower(), c_port)
                     if sig in conn_seen_for_ev:
                         continue
                     conn_seen_for_ev.add(sig)
                     total_conns += 1
-                    _bump_cat("connection", sev, is_loop=False)
-                    _acc_target(
-                        str(cn["target"]),
-                        str(cn["ip_scope"]),
-                        str(cn["protocol"]),
-                        str(cn["port"]),
-                        src_host,
-                        ts,
-                        sev,
-                        False,
-                        eid,
-                    )
+                    cat_key = _PROTO_TO_CAT.get(c_proto, "connection")
+                    is_lnx_ad, alert_tag, item_sev = _eval_linux_ad_alert(c_proto, origin_os, txt, sev)
+                    if is_lnx_ad:
+                        linux_ad_alert_cnt += 1
+                        if c_proto == "kerberos":
+                            linux_kerberos_cnt += 1
+                    _bump_cat(cat_key, item_sev, is_loop=False)
+                    if c_tgt:
+                        _acc_target(
+                            c_tgt,
+                            str(cn["ip_scope"]),
+                            c_proto,
+                            c_port,
+                            src_host,
+                            ts,
+                            item_sev,
+                            False,
+                            eid,
+                        )
                     items.append(
                         {
                             "event_id": eid,
                             "ts": ts,
                             "source_host": src_host,
+                            "user": ev_user,
+                            "origin_os": origin_os,
+                            "origin_os_source": origin_os_source,
+                            "linux_ad_alert": is_lnx_ad,
+                            "alert_tag": alert_tag,
                             "kind": "connection",
-                            "category": "connection",
-                            "protocol": str(cn["protocol"]),
+                            "category": cat_key,
+                            "protocol": c_proto,
                             "is_loop": False,
                             "loop_kind": "",
-                            "target_summary": str(cn["target"]),
-                            "ports": str(cn["port"]),
+                            "target_summary": c_tgt,
+                            "ports": c_port,
                             "ip_scope": str(cn["ip_scope"]),
-                            "estimated_targets": 1,
-                            "severity": sev,
+                            "estimated_targets": 1 if c_tgt else 0,
+                            "severity": item_sev,
                             "verified": verified,
                             "from_decoded": is_dec,
                             "mitre_techniques": mitre_techs,
@@ -903,22 +1187,29 @@ def analyze_connections_and_enum(events: Sequence[Dict[str, object]]) -> Dict[st
                     continue
                 enum_seen.add(ek)
                 total_enum += 1
-                _bump_cat(ek, sev, is_loop=ev_has_loop)
+                e_proto = _detect_protocol(txt)
+                is_lnx_ad, alert_tag, item_sev = _eval_linux_ad_alert(e_proto, origin_os, txt, sev)
+                _bump_cat(ek, item_sev, is_loop=ev_has_loop)
                 items.append(
                     {
                         "event_id": eid,
                         "ts": ts,
                         "source_host": src_host,
+                        "user": ev_user,
+                        "origin_os": origin_os,
+                        "origin_os_source": origin_os_source,
+                        "linux_ad_alert": is_lnx_ad,
+                        "alert_tag": alert_tag,
                         "kind": "enum",
                         "category": ek,
-                        "protocol": _detect_protocol(txt),
+                        "protocol": e_proto,
                         "is_loop": ev_has_loop,
                         "loop_kind": "",
                         "target_summary": "",
                         "ports": "",
                         "ip_scope": "",
                         "estimated_targets": 0,
-                        "severity": sev,
+                        "severity": item_sev,
                         "verified": verified,
                         "from_decoded": is_dec,
                         "mitre_techniques": mitre_techs,
@@ -970,6 +1261,8 @@ def analyze_connections_and_enum(events: Sequence[Dict[str, object]]) -> Dict[st
             "unique_targets": len(targets_out),
             "internal_targets": internal_cnt,
             "internet_targets": internet_cnt,
+            "linux_kerberos": linux_kerberos_cnt,
+            "linux_ad_alerts": linux_ad_alert_cnt,
         },
         "categories": ordered_cats,
         "targets": targets_out,

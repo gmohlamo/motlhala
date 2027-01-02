@@ -14,7 +14,7 @@ import sys
 import tempfile
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from . import log_hunt, mitre_attack, trace_enum, trace_rebuild, trace_report, trace_rules
+from . import log_hunt, mitre_attack, trace_dbquery, trace_enum, trace_rebuild, trace_report, trace_rules
 from .progress import ProgressReporter
 from .trace_rules import (
     SEVERITY_RANK,
@@ -164,14 +164,32 @@ def _attack_fields_from_rows(rows: Sequence[Tuple[int, str, str]]) -> Dict[str, 
     }
 
 
+MITRE_OVERRIDE_NONE = "NONE"
+
+
 def _override_marker_fields(mitre_override: str) -> Optional[Dict[str, object]]:
-    """Build active marker fields when an event has a manual MITRE ATT&CK override."""
-    ids = mitre_attack.extract_attack_ids((mitre_override or "").split(","))
+    """Build active marker fields when an event has a manual MITRE ATT&CK override (or 'NONE' to clear)."""
+    raw = (mitre_override or "").strip()
+    if not raw:
+        return None
+    if raw.upper() == MITRE_OVERRIDE_NONE:
+        return {
+            "cleared": True,
+            "ids": [],
+            "rule_name": "",
+            "category": "",
+            "mitre_techniques": "",
+            "mitre_tactics": "",
+            "mitre_urls": "",
+            "mitre_attack": [],
+        }
+    ids = mitre_attack.extract_attack_ids(raw.split(","))
     if not ids:
         return None
     refs = mitre_attack.resolve_attack_refs(ids)
     primary = refs[0] if refs else {"id": ids[0], "name": ids[0], "tactic": "Other", "url": mitre_attack.technique_url(ids[0])}
     return {
+        "cleared": False,
         "ids": ids,
         "rule_name": str(primary["name"]),
         "category": mitre_attack.tactic_to_category(str(primary["tactic"])),
@@ -437,8 +455,16 @@ class TraceGraphDB:
                 FOREIGN KEY(event_id) REFERENCES events(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS host_metadata (
+                host_key TEXT PRIMARY KEY,
+                host_label TEXT NOT NULL DEFAULT '',
+                os_type TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+
             CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts_epoch);
             CREATE INDEX IF NOT EXISTS idx_events_host ON events(host);
+            CREATE INDEX IF NOT EXISTS idx_events_host_lower ON events(LOWER(host));
             CREATE INDEX IF NOT EXISTS idx_events_host_ts ON events(host, ts_epoch, id);
             CREATE INDEX IF NOT EXISTS idx_nodes_type ON nodes(node_type);
             CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src_node_id);
@@ -1245,6 +1271,10 @@ class TraceGraphDB:
                 params.append("")
                 if auto_verify is None:
                     auto_verify = False
+            elif raw_m.upper() == MITRE_OVERRIDE_NONE:
+                updates.append("mitre_override = ?")
+                params.append(MITRE_OVERRIDE_NONE)
+                auto_verify = True
             else:
                 parsed_ids = mitre_attack.parse_attack_override(raw_m)
                 updates.append("mitre_override = ?")
@@ -1374,6 +1404,10 @@ class TraceGraphDB:
                 base_params.append("")
                 if auto_verify is None:
                     auto_verify = False
+            elif raw_m.upper() == MITRE_OVERRIDE_NONE:
+                set_parts.append("mitre_override = ?")
+                base_params.append(MITRE_OVERRIDE_NONE)
+                auto_verify = True
             else:
                 parsed_ids = mitre_attack.parse_attack_override(raw_m)
                 set_parts.append("mitre_override = ?")
@@ -1437,9 +1471,48 @@ class TraceGraphDB:
             self._rebuild_fts()
         return {"deleted": deleted}
 
+    def set_host_os(self, host: str, os_type: str) -> Dict[str, object]:
+        """Set or clear an explicit analyst OS classification for a host (survives --rescan)."""
+        h_label = (host or "").strip()
+        if not h_label:
+            raise ValueError("Host name cannot be empty")
+        h_key = h_label.lower()
+        norm_os = trace_enum.normalize_host_os(os_type)
+        now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+        with self.conn:
+            if norm_os == "":
+                self.conn.execute("DELETE FROM host_metadata WHERE host_key = ?", (h_key,))
+            else:
+                self.conn.execute(
+                    """
+                    INSERT INTO host_metadata (host_key, host_label, os_type, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(host_key) DO UPDATE SET
+                        host_label = excluded.host_label,
+                        os_type = excluded.os_type,
+                        updated_at = excluded.updated_at
+                    """,
+                    (h_key, h_label, norm_os, now_utc),
+                )
+        return {
+            "host": h_label,
+            "host_key": h_key,
+            "os_type": norm_os,
+            "os_source": "manual" if norm_os else "auto",
+        }
+
+    def get_host_os_map(self) -> Dict[str, str]:
+        """Return lowercase host_key -> explicit analyst OS override map."""
+        rows = self.conn.execute(
+            "SELECT host_key, os_type FROM host_metadata WHERE os_type != ''"
+        ).fetchall()
+        return {str(r["host_key"]): str(r["os_type"]) for r in rows}
+
     def list_hosts(self, *, include_noise: bool = False) -> List[Dict[str, object]]:
-        """Return all observed hostnames in the DB with event/finding/severity counts."""
+        """Return all observed hostnames in the DB with event/finding/severity/OS metadata."""
         noise_sql = "" if include_noise else "AND e.triage_status != 'noise'"
+        noise_ev_sql = "" if include_noise else "AND triage_status != 'noise'"
+        manual_os = self.get_host_os_map()
         rows = self.conn.execute(
             f"""
             SELECT e.host AS host,
@@ -1456,18 +1529,57 @@ class TraceGraphDB:
             ORDER BY findings DESC, events DESC, LOWER(e.host) ASC
             """
         ).fetchall()
-        return [
-            {
-                "host": str(r["host"]),
-                "events": int(r["events"] or 0),
-                "findings": int(r["findings"] or 0),
-                "critical": int(r["critical"] or 0),
-                "high": int(r["high"] or 0),
-                "first_seen": str(r["first_seen"] or ""),
-                "last_seen": str(r["last_seen"] or ""),
-            }
-            for r in rows
-        ]
+        out: List[Dict[str, object]] = []
+        for r in rows:
+            host_label = str(r["host"])
+            hk = host_label.strip().lower()
+            if hk in manual_os:
+                os_type = manual_os[hk]
+                os_source = "manual"
+            else:
+                lx_tot = 0
+                wn_tot = 0
+                sample_rows = self.conn.execute(
+                    f"""
+                    SELECT source, file, user, SUBSTR(text, 1, 500) AS text
+                    FROM events
+                    WHERE LOWER(host) = ? {noise_ev_sql}
+                    LIMIT 40
+                    """,
+                    (hk,),
+                ).fetchall()
+                for sr in sample_rows:
+                    lx, wn = trace_enum._score_os_cues(
+                        str(sr["text"] or ""),
+                        str(sr["source"] or ""),
+                        str(sr["file"] or ""),
+                        str(sr["user"] or ""),
+                    )
+                    lx_tot += lx
+                    wn_tot += wn
+                if lx_tot > wn_tot:
+                    os_type = "linux"
+                    os_source = "auto"
+                elif wn_tot > lx_tot:
+                    os_type = "windows"
+                    os_source = "auto"
+                else:
+                    os_type = ""
+                    os_source = ""
+            out.append(
+                {
+                    "host": host_label,
+                    "events": int(r["events"] or 0),
+                    "findings": int(r["findings"] or 0),
+                    "critical": int(r["critical"] or 0),
+                    "high": int(r["high"] or 0),
+                    "first_seen": str(r["first_seen"] or ""),
+                    "last_seen": str(r["last_seen"] or ""),
+                    "os_type": os_type,
+                    "os_source": os_source,
+                }
+            )
+        return out
 
     def get_graph_summary(self, *, hosts: Sequence[str] = (), include_noise: bool = False) -> Dict[str, object]:
         host_filter = _normalize_hosts(hosts=hosts)
@@ -1642,7 +1754,7 @@ class TraceGraphDB:
         if verified_only:
             clauses.append("e.verified = 1")
         if findings_only:
-            clauses.append("(e.mitre_override != '' OR EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id))")
+            clauses.append("((e.mitre_override != '' AND UPPER(e.mitre_override) != 'NONE') OR (e.mitre_override = '' AND EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id)))")
         if host_filter:
             hph = ",".join("?" for _ in host_filter)
             clauses.append(f"LOWER(e.host) IN ({hph})")
@@ -1821,6 +1933,8 @@ class TraceGraphDB:
             sev_ov = str(ev.get("severity_override") or "").strip().lower()
             if sev_ov:
                 sev_val = sev_ov
+            elif ov is not None and ov.get("cleared"):
+                sev_val = "info"
             elif bf:
                 sev_val = bf["severity"]
             elif ov is not None:
@@ -1885,7 +1999,7 @@ class TraceGraphDB:
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         ev_rows = self.conn.execute(
             f"""
-            SELECT e.id, e.ts, e.host, e.text, e.decoded_text,
+            SELECT e.id, e.ts, e.host, e.user, e.source, e.file, e.text, e.decoded_text,
                    e.mitre_override, e.severity_override, COALESCE(e.verified, 0) AS verified
             FROM events e
             {where_sql}
@@ -1921,7 +2035,7 @@ class TraceGraphDB:
             finding_cats: List[str] = []
 
             if ov is not None:
-                best_sev = sev_ov or "medium"
+                best_sev = sev_ov or ("info" if ov.get("cleared") else "medium")
                 mitre_techs = str(ov["mitre_techniques"] or "")
                 mitre_tactics_list = [str(ref.get("tactic") or "") for ref in ov["mitre_attack"] if ref.get("tactic")]  # type: ignore[union-attr]
             else:
@@ -1938,13 +2052,18 @@ class TraceGraphDB:
                 elif sev_ov:
                     best_sev = sev_ov
 
+            text_s = str(r["text"] or "")
+            dec_s = str(r["decoded_text"] or "")
             enriched.append(
                 {
                     "id": eid,
                     "ts": str(r["ts"] or ""),
                     "host": str(r["host"] or ""),
-                    "text": str(r["text"] or ""),
-                    "decoded_text": str(r["decoded_text"] or ""),
+                    "user": _resolve_event_user(r["user"], text_s, dec_s),
+                    "source": str(r["source"] or ""),
+                    "file": str(r["file"] or ""),
+                    "text": text_s,
+                    "decoded_text": dec_s,
                     "severity": best_sev,
                     "verified": bool(r["verified"]),
                     "mitre_techniques": mitre_techs,
@@ -1952,7 +2071,93 @@ class TraceGraphDB:
                     "finding_categories": finding_cats,
                 }
             )
-        return trace_enum.analyze_connections_and_enum(enriched)
+        return trace_enum.analyze_connections_and_enum(enriched, explicit_host_os=self.get_host_os_map())
+
+    def get_db_queries(
+        self,
+        *,
+        hosts: Sequence[str] = (),
+        include_noise: bool = False,
+        verified_only: bool = False,
+    ) -> Dict[str, object]:
+        """Analyze DB events for SQL queries, DB interpreters, and concatenated/obfuscated SQL."""
+        host_filter = _normalize_hosts(hosts=hosts)
+        clauses: List[str] = []
+        params: List[object] = []
+        if not include_noise:
+            clauses.append("e.triage_status != 'noise'")
+        if verified_only:
+            clauses.append("e.verified = 1")
+        if host_filter:
+            hph = ",".join("?" for _ in host_filter)
+            clauses.append(f"LOWER(e.host) IN ({hph})")
+            params.extend(host_filter)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        ev_rows = self.conn.execute(
+            f"""
+            SELECT e.id, e.ts, e.ts_epoch, e.host, e.user, e.source, e.text, e.decoded_text,
+                   e.mitre_override, e.severity_override, COALESCE(e.verified, 0) AS verified
+            FROM events e
+            {where_sql}
+            ORDER BY (e.ts_epoch IS NULL) ASC, e.ts_epoch ASC, e.id ASC
+            """,
+            params,
+        ).fetchall()
+        if not ev_rows:
+            return trace_dbquery.analyze_db_queries(())
+
+        ev_ids = [int(r["id"]) for r in ev_rows]
+        f_by_ev: Dict[int, List[Tuple[int, str, str, str]]] = {}
+        for start in range(0, len(ev_ids), 900):
+            chunk = ev_ids[start : start + 900]
+            ph = ",".join("?" for _ in chunk)
+            for fr in self.conn.execute(
+                f"SELECT event_id, LOWER(severity) AS severity, category, tags_json FROM findings WHERE event_id IN ({ph})",
+                chunk,
+            ).fetchall():
+                rk = SEVERITY_RANK.get(str(fr["severity"] or "low"), 1)
+                f_by_ev.setdefault(int(fr["event_id"]), []).append(
+                    (rk, str(fr["tags_json"] or "[]"), str(fr["category"] or ""), str(fr["severity"] or "low"))
+                )
+
+        enriched: List[Dict[str, object]] = []
+        for r in ev_rows:
+            eid = int(r["id"])
+            ov = _override_marker_fields(str(r["mitre_override"] or ""))
+            sev_ov = str(r["severity_override"] or "").strip().lower()
+            best_sev = "info"
+            mitre_techs = ""
+            if ov is not None:
+                best_sev = sev_ov or ("info" if ov.get("cleared") else "medium")
+                mitre_techs = str(ov["mitre_techniques"] or "")
+            else:
+                frows = f_by_ev.get(eid, ())
+                if frows:
+                    att = _attack_fields_from_rows([(rk, tj, cat) for rk, tj, cat, _ in frows])
+                    mitre_techs = str(att["mitre_techniques"] or "")
+                    top_sev = max(frows, key=lambda x: x[0])[3]
+                    best_sev = sev_ov or top_sev
+                elif sev_ov:
+                    best_sev = sev_ov
+
+            text_s = str(r["text"] or "")
+            dec_s = str(r["decoded_text"] or "")
+            enriched.append(
+                {
+                    "id": eid,
+                    "ts": str(r["ts"] or ""),
+                    "ts_epoch": float(r["ts_epoch"]) if r["ts_epoch"] is not None else None,
+                    "host": str(r["host"] or ""),
+                    "user": _resolve_event_user(r["user"], text_s, dec_s),
+                    "source": str(r["source"] or ""),
+                    "text": text_s,
+                    "decoded_text": dec_s,
+                    "severity": best_sev,
+                    "verified": bool(r["verified"]),
+                    "mitre_techniques": mitre_techs,
+                }
+            )
+        return trace_dbquery.analyze_db_queries(enriched)
 
     def get_mitre_breakdown(self, *, hosts: Sequence[str] = (), include_noise: bool = False) -> Dict[str, object]:
         """Aggregate findings (and manual marker overrides) into kill-chain-ordered MITRE ATT&CK stats."""
@@ -2394,7 +2599,7 @@ class TraceGraphDB:
                     "mitre_override": mitre_ov_raw,
                     "verified": bool(ev.get("verified")),
                     "verified_at": str(ev.get("verified_at") or ""),
-                    "severity": str(ev.get("severity_override") or "") or (bf["severity"] if bf else ("medium" if ov is not None else "info")),
+                    "severity": str(ev.get("severity_override") or "") or ("info" if (ov is not None and ov.get("cleared")) else (bf["severity"] if bf else ("medium" if ov is not None else "info"))),
                     "rule_name": rname_s,
                     "category": cat_s,
                     "entities": ", ".join(ent_map.get(eid, ())),
@@ -2487,6 +2692,8 @@ class TraceGraphDB:
         sev_ov = str(ev.get("severity_override") or "").strip().lower()
         if sev_ov:
             ev["severity"] = sev_ov
+        elif ov is not None and ov.get("cleared"):
+            ev["severity"] = "info"
         elif findings_out:
             ev["severity"] = str(findings_out[0]["severity"])
         elif ov is not None:
@@ -2622,7 +2829,8 @@ class TraceGraphDB:
                 else:
                     findings.append(f)
             for eid_ov, (ov_d, sev_ov_s) in ev_ov_map.items():
-                findings.append(_build_override_finding(ev_map[eid_ov], ov_d, by_ev_rf.get(eid_ov, ()), severity_override=sev_ov_s))
+                if not ov_d.get("cleared"):
+                    findings.append(_build_override_finding(ev_map[eid_ov], ov_d, by_ev_rf.get(eid_ov, ()), severity_override=sev_ov_s))
         else:
             findings = raw_findings
         return events, findings
@@ -2830,6 +3038,7 @@ class TraceGraphDB:
                        ev.file AS event_file, ev.line_no AS event_line_no,
                        ev.text AS event_text, ev.decoded_text AS event_decoded, ev.notes AS event_notes,
                        ev.mitre_override AS event_mitre_override,
+                       COALESCE(ev.severity_override, '') AS event_severity_override,
                        COALESCE(ev.verified, 0) AS event_verified,
                        COALESCE(ev.verified_at, '') AS event_verified_at
                 FROM trace_steps ts
@@ -2859,6 +3068,14 @@ class TraceGraphDB:
                 ev_id_r = int(r["event_id"]) if r["event_id"] is not None else None
                 rid_r = str(r["rule_id"] or "")
                 ov_st = _override_marker_fields(str(r["event_mitre_override"] or ""))
+                sev_ov_nt = str(r["event_severity_override"] or "").strip().lower()
+                if sev_ov_nt:
+                    sev_nt = sev_ov_nt
+                elif ov_st is not None and ov_st.get("cleared"):
+                    sev_nt = "info"
+                else:
+                    sev_nt = str(r["severity"] or tr.get("severity") or "info")
+                rule_name_nt = str(ov_st["rule_name"]) if ov_st is not None else str(r["rule_id"] or tr.get("title") or "")
                 if ov_st is not None:
                     att_s = {
                         "mitre_techniques": ov_st["mitre_techniques"],
@@ -2888,8 +3105,8 @@ class TraceGraphDB:
                         "text": str(r["event_text"] or r["summary"] or ""),
                         "decoded_text": str(r["event_decoded"] or ""),
                         "notes": str(r["event_notes"] or ""),
-                        "severity": str(r["severity"] or tr.get("severity") or "info"),
-                        "rule_name": str(r["rule_id"] or tr.get("title") or ""),
+                        "severity": sev_nt,
+                        "rule_name": rule_name_nt,
                         "entities": str(tr.get("target") or nrow["node_key"]),
                         "verified": bool(r["event_verified"]),
                         "verified_at": str(r["event_verified_at"] or ""),
@@ -2971,7 +3188,7 @@ class TraceGraphDB:
                         "text": str(r["text"] or ""),
                         "decoded_text": str(r["decoded_text"] or ""),
                         "notes": str(r["notes"] or ""),
-                        "severity": str(r["severity_override"] or "") or (bf["severity"] if bf else ("medium" if ov_p is not None else "info")),
+                        "severity": str(r["severity_override"] or "") or ("info" if (ov_p is not None and ov_p.get("cleared")) else (bf["severity"] if bf else ("medium" if ov_p is not None else "info"))),
                         "rule_name": str(ov_p["rule_name"]) if ov_p is not None else (bf["rule_name"] if bf else ""),
                         "entities": ", ".join(ent_map.get(eid_r, ())),
                         "verified": bool(r["verified"]),
@@ -3081,7 +3298,7 @@ class TraceGraphDB:
         if verified_only:
             clauses.append("e.verified = 1")
         if findings_only:
-            clauses.append("(e.mitre_override != '' OR EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id))")
+            clauses.append("((e.mitre_override != '' AND UPPER(e.mitre_override) != 'NONE') OR (e.mitre_override = '' AND EXISTS (SELECT 1 FROM findings f WHERE f.event_id = e.id)))")
         if host_filter:
             hph = ",".join("?" for _ in host_filter)
             clauses.append(f"LOWER(e.host) IN ({hph})")
@@ -3211,7 +3428,8 @@ class TraceGraphDB:
                 else:
                     findings.append(f)
             for eid_ov, (ov_d, sev_ov_s) in ev_ov_map.items():
-                findings.append(_build_override_finding(ev_map[eid_ov], ov_d, by_ev_rf.get(eid_ov, ()), severity_override=sev_ov_s))
+                if not ov_d.get("cleared"):
+                    findings.append(_build_override_finding(ev_map[eid_ov], ov_d, by_ev_rf.get(eid_ov, ()), severity_override=sev_ov_s))
         else:
             findings = raw_findings
 
@@ -3814,7 +4032,7 @@ class TraceGraphDB:
                 else:
                     findings.append(f)
             for eid_ov, (ov_d, sev_ov_s) in ev_ov_rep.items():
-                if eid_ov in ev_map:
+                if eid_ov in ev_map and not ov_d.get("cleared"):
                     findings.append(_build_override_finding(ev_map[eid_ov], ov_d, by_ev_rep.get(eid_ov, ()), severity_override=sev_ov_s))
         else:
             findings = raw_findings
@@ -3940,6 +4158,15 @@ def serve_rpc(db_path: str) -> int:
                     result: object = {"ok": True}
                 elif method == "list_hosts":
                     result = db.list_hosts(include_noise=bool(params.get("include_noise", False)))
+                elif method == "set_host_os":
+                    res_os = db.set_host_os(
+                        str(params.get("host") or ""),
+                        str(params.get("os_type") or ""),
+                    )
+                    result = {
+                        **res_os,
+                        "hosts": db.list_hosts(include_noise=bool(params.get("include_noise", False))),
+                    }
                 elif method == "summary":
                     result = db.get_graph_summary(
                         hosts=params.get("hosts") or (),
@@ -4041,6 +4268,12 @@ def serve_rpc(db_path: str) -> int:
                     )
                 elif method == "connections_enum":
                     result = db.get_connections_and_enum(
+                        hosts=params.get("hosts") or (),
+                        include_noise=bool(params.get("include_noise", False)),
+                        verified_only=bool(params.get("verified_only", False)),
+                    )
+                elif method == "db_queries":
+                    result = db.get_db_queries(
                         hosts=params.get("hosts") or (),
                         include_noise=bool(params.get("include_noise", False)),
                         verified_only=bool(params.get("verified_only", False)),

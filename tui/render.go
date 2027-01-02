@@ -43,6 +43,7 @@ const (
 	ViewGraph
 	ViewMitre
 	ViewNetEnum
+	ViewDBQueries
 )
 
 type PaneID int
@@ -57,6 +58,8 @@ const (
 	PaneMitreTechs
 	PaneNetCats
 	PaneNetItems
+	PaneDBCats
+	PaneDBItems
 )
 
 type InspectorTab int
@@ -162,6 +165,20 @@ type AppState struct {
 	NetTargetScroll int
 	NetTargetMode   bool
 	NetLoopsOnly    bool
+	NetLinuxADOnly  bool
+
+	// [5] DB Queries view state
+	DBQueries        DBQueryBreakdown
+	LoadingDBQueries bool
+	dbQueriesSeq     int
+	DBCatIdx         int
+	DBCatScroll      int
+	DBItemIdx        int
+	DBItemScroll     int
+	DBConcatOnly     bool
+	DBTargetMode     bool
+	DBTargetIdx      int
+	DBTargetScroll   int
 
 	// Multi-host focus filter state (empty = all hosts)
 	AvailableHosts   []HostStat
@@ -186,6 +203,7 @@ type AppState struct {
 	EditEventVerified       bool
 	EditEventVerifiedMode   int // bulk: 0=Keep, 1=Verified, 2=Automated
 	EditEventMitre          string
+	EditEventDefaultMitre   string
 	EditEventMitreAction    int // bulk: 0=Keep, 1=Set, 2=ResetAuto
 	EditEventNotes          string
 	EditEventNotesCursor    int
@@ -201,6 +219,10 @@ type AppState struct {
 	MitrePickerEventIDs     []int
 	MitrePickerQuery        string
 	MitrePickerIdx          int
+	MitrePickerOrigAuto     map[string]bool
+	MitrePickerCurrentLabel string
+	MitrePickerHadInitial   bool
+	MitrePickerDirty        bool
 	MitrePickerScroll       int
 	MitrePickerChecks       map[string]bool
 	MitrePickerReturnDetail bool
@@ -998,6 +1020,10 @@ func (a *AppState) visualRangeBounds(pane PaneID) (int, int, bool) {
 		if !a.NetTargetMode {
 			cur, n = a.NetItemIdx, len(a.filteredNetEnumItems())
 		}
+	case PaneDBItems:
+		if !a.DBTargetMode {
+			cur, n = a.DBItemIdx, len(a.filteredDBQueryItems())
+		}
 	default:
 		return 0, 0, false
 	}
@@ -1049,6 +1075,13 @@ func (a *AppState) selectedEventIDsForAction() []int {
 						seen[items[i].EventID] = true
 					}
 				}
+			case PaneDBItems:
+				items := a.filteredDBQueryItems()
+				for i := lo; i <= hi && i < len(items); i++ {
+					if items[i].EventID > 0 {
+						seen[items[i].EventID] = true
+					}
+				}
 			}
 		}
 	}
@@ -1075,6 +1108,12 @@ func (a *AppState) selectedEventIDsForAction() []int {
 			return []int{items[a.NetItemIdx].EventID}
 		}
 	}
+	if a.ActiveView == ViewDBQueries && a.FocusPane == PaneDBItems && !a.DBTargetMode {
+		items := a.filteredDBQueryItems()
+		if a.DBItemIdx >= 0 && a.DBItemIdx < len(items) && items[a.DBItemIdx].EventID > 0 {
+			return []int{items[a.DBItemIdx].EventID}
+		}
+	}
 	if a.ActiveView == ViewEvents {
 		if a.FocusPane == PaneLeadup && a.Leadup != nil && a.LeadupSelIdx >= 0 && a.LeadupSelIdx < len(a.Leadup.Steps) && a.Leadup.Steps[a.LeadupSelIdx].EventID > 0 {
 			return []int{a.Leadup.Steps[a.LeadupSelIdx].EventID}
@@ -1092,13 +1131,19 @@ func renderTopHeader(a *AppState, w int) string {
 	p2 := " [2] Graph Explorer "
 	p3 := " [3] MITRE ATT&CK "
 	p4 := " [4] Conn & Enum "
+	p5 := " [5] DB Queries "
 	if w < 102 {
 		p1 = " [1]Events "
 		p2 = " [2]Graph "
 		p3 = " [3]ATT&CK "
 		p4 = " [4]Net "
-	} else if w < 122 {
+		p5 = " [5]DB "
+	} else if w < 126 {
+		p2 = " [2] Graph "
 		p4 = " [4] Net "
+		p5 = " [5] DB "
+	} else if w < 144 {
+		p2 = " [2] Graph "
 	}
 	pill := func(lbl string, active bool) string {
 		if active {
@@ -1106,12 +1151,15 @@ func renderTopHeader(a *AppState, w int) string {
 		}
 		return ansiMuted + lbl + ansiBgHdr
 	}
-	pills := pill(p1, a.ActiveView == ViewEvents) + " " + pill(p2, a.ActiveView == ViewGraph) + " " + pill(p3, a.ActiveView == ViewMitre) + " " + pill(p4, a.ActiveView == ViewNetEnum)
+	pills := pill(p1, a.ActiveView == ViewEvents) + " " + pill(p2, a.ActiveView == ViewGraph) + " " + pill(p3, a.ActiveView == ViewMitre) + " " + pill(p4, a.ActiveView == ViewNetEnum) + " " + pill(p5, a.ActiveView == ViewDBQueries)
 	brand := " ◆ MOTLHALA CASE GRAPH "
+	sep := "│ "
+	gap := "  "
 	if w < 90 {
 		brand = " ◆ MOTLHALA "
+		gap = " "
 	}
-	left := ansiBgHdr + ansiBold + ansiAccent + brand + ansiReset + ansiBgHdr + ansiMuted + "│ " + ansiWhite + dbName + ansiBgHdr + "  " + pills
+	left := ansiBgHdr + ansiBold + ansiAccent + brand + ansiReset + ansiBgHdr + ansiMuted + sep + ansiWhite + dbName + ansiBgHdr + gap + pills
 	right := ""
 	if a.Summary.TimeStart != "" && w >= 142 {
 		right = ansiMuted + shortTS(a.Summary.TimeStart) + " → " + shortTS(a.Summary.TimeEnd) + " "
@@ -1709,6 +1757,27 @@ func renderMitreView(a *AppState, w, bodyH int) []string {
 	return joinHorizontal(leftBox, rightBox, leftW, rightW, "")
 }
 
+func netProtoMatchesCategory(proto, catKey string) bool {
+	switch catKey {
+	case "proto_ssh":
+		return proto == "ssh"
+	case "proto_winrm":
+		return proto == "winrm"
+	case "proto_ldap":
+		return proto == "ldap"
+	case "proto_kerberos":
+		return proto == "kerberos"
+	case "proto_smb":
+		return proto == "smb"
+	case "proto_rdp":
+		return proto == "rdp" || proto == "telnet"
+	case "proto_http_net":
+		return proto == "http" || proto == "nc" || proto == "dev_tcp"
+	default:
+		return false
+	}
+}
+
 func (a *AppState) filteredNetEnumItems() []NetEnumItem {
 	catKey := ""
 	if a.NetCatIdx > 0 && a.NetCatIdx <= len(a.NetEnum.Categories) {
@@ -1716,7 +1785,10 @@ func (a *AppState) filteredNetEnumItems() []NetEnumItem {
 	}
 	var out []NetEnumItem
 	for _, it := range a.NetEnum.Items {
-		if catKey != "" && it.Category != catKey {
+		if a.NetLinuxADOnly && !it.LinuxADAlert {
+			continue
+		}
+		if catKey != "" && it.Category != catKey && !(it.Kind == "loop" && netProtoMatchesCategory(it.Protocol, catKey)) {
 			continue
 		}
 		if a.NetLoopsOnly && !it.IsLoop {
@@ -1725,6 +1797,24 @@ func (a *AppState) filteredNetEnumItems() []NetEnumItem {
 		out = append(out, it)
 	}
 	return out
+}
+
+func shortAlertBadge(tag string) string {
+	switch strings.ToUpper(tag) {
+	case "LINUX->KERBEROS":
+		return "[LNX→KRB]"
+	case "LINUX->WINRM":
+		return "[LNX→WINRM]"
+	case "LINUX->SMB":
+		return "[LNX→SMB]"
+	case "LINUX->LDAP":
+		return "[LNX→LDAP]"
+	default:
+		if tag != "" {
+			return "[" + tag + "]"
+		}
+		return ""
+	}
 }
 
 func netScopeBadge(scope string) (string, string) {
@@ -1807,8 +1897,19 @@ func renderNetEnumView(a *AppState, w, bodyH int) []string {
 			}
 			cat := a.NetEnum.Categories[idx-1]
 			col := sevColor(cat.MaxSeverity)
-			if cat.Key == "loop" {
+			switch cat.Key {
+			case "loop":
 				col = ansiOrange
+			case "proto_kerberos":
+				if a.NetEnum.Summary.LinuxKerberos > 0 {
+					col = ansiBold + ansiRed
+				} else {
+					col = ansiMagenta
+				}
+			case "proto_winrm", "proto_smb", "proto_ldap":
+				col = ansiYellow
+			case "proto_ssh":
+				col = ansiCyan
 			}
 			bar := renderBar(cat.Count, maxHits, barW, col)
 			pfx := " "
@@ -1831,7 +1932,10 @@ func renderNetEnumView(a *AppState, w, bodyH int) []string {
 	for len(cBody) < bodyH-3 {
 		cBody = append(cBody, "")
 	}
-	sumLine := fmt.Sprintf(" INT:%d  EXT:%d  ENUM:%d", a.NetEnum.Summary.InternalTargets, a.NetEnum.Summary.InternetTargets, a.NetEnum.Summary.TotalEnum)
+	sumLine := fmt.Sprintf(" INT:%d  EXT:%d  LNX-KRB:%d  ENUM:%d", a.NetEnum.Summary.InternalTargets, a.NetEnum.Summary.InternetTargets, a.NetEnum.Summary.LinuxKerberos, a.NetEnum.Summary.TotalEnum)
+	if a.NetEnum.Summary.LinuxKerberos == 0 && a.NetEnum.Summary.LinuxADAlerts > 0 {
+		sumLine = fmt.Sprintf(" INT:%d  EXT:%d  LNX-AD:%d  ENUM:%d", a.NetEnum.Summary.InternalTargets, a.NetEnum.Summary.InternetTargets, a.NetEnum.Summary.LinuxADAlerts, a.NetEnum.Summary.TotalEnum)
+	}
 	cBody = append(cBody, ansiMuted+clipRunes(sumLine, lInner)+ansiReset)
 	leftBox := renderBox(cTitle, cRight, cBody, leftW, bodyH, a.FocusPane == PaneNetCats, ansiAccent)
 
@@ -1933,17 +2037,20 @@ func renderNetEnumView(a *AppState, w, bodyH int) []string {
 		if a.NetLoopsOnly {
 			rTags = append(rTags, "LOOPS-ONLY")
 		}
+		if a.NetLinuxADOnly {
+			rTags = append(rTags, "LINUX-AD")
+		}
 		if lo, hi, ok := a.visualRangeBounds(PaneNetItems); ok {
 			rTags = append(rTags, fmt.Sprintf("VISUAL:%d", hi-lo+1))
 		}
 		if len(a.PinnedEvents) > 0 {
 			rTags = append(rTags, fmt.Sprintf("PIN:%d", len(a.PinnedEvents)))
 		}
-		rTags = append(rTags, "s:sel  L:loops  t:targets  o:open")
+		rTags = append(rTags, "K:lnx-ad  L:loops  t:targets  o:open")
 		rRight = strings.Join(rTags, "  ")
 
-		sumW := maxInt(10, rInner-46)
-		hdr := fmt.Sprintf("  %-11s %-9s %-10s %-14s %s", "TIME", "HOST", "TYPE", "TARGET", padRunes("SUMMARY / LOOP", sumW))
+		sumW := maxInt(10, rInner-43)
+		hdr := fmt.Sprintf("  %-8s %-9s %-10s %-14s %s", "TIME", "HOST", "TYPE", "TARGET", padRunes("SUMMARY / LOOP", sumW))
 		rBody = append(rBody, ansiBold+ansiBlue+padRunes(hdr, rInner)+ansiReset)
 
 		listVis := maxInt(1, tblRowsH-1)
@@ -1974,7 +2081,7 @@ func renderNetEnumView(a *AppState, w, bodyH int) []string {
 					pinMark = "✓"
 				}
 				tsShort := shortTS(it.TS)
-				if len(tsShort) > 11 {
+				if len(tsShort) > 8 {
 					tsShort = tsShort[len(tsShort)-8:]
 				}
 				kindLbl := it.Protocol
@@ -1994,6 +2101,9 @@ func renderNetEnumView(a *AppState, w, bodyH int) []string {
 				if it.LoopDetail != "" {
 					sumTxt = it.LoopDetail
 				}
+				if it.LinuxADAlert {
+					sumTxt = shortAlertBadge(it.AlertTag) + " " + sumTxt
+				}
 				if it.FromDecoded {
 					sumTxt = "[B64] " + sumTxt
 				}
@@ -2009,17 +2119,19 @@ func renderNetEnumView(a *AppState, w, bodyH int) []string {
 					} else if inVis {
 						bg = ansiBgVisual
 					}
-					row := fmt.Sprintf("▸%s%-11s %-9s %-10s %-14s %s", pinMark, padRunes(tsShort, 11), padRunes(emptyDash(it.SourceHost), 9), padRunes(kindLbl, 10), padRunes(tgtTxt, 14), clipRunes(sumTxt, sumW))
+					row := fmt.Sprintf("▸%s%-8s %-9s %-10s %-14s %s", pinMark, padRunes(tsShort, 8), padRunes(emptyDash(it.SourceHost), 9), padRunes(kindLbl, 10), padRunes(tgtTxt, 14), clipRunes(sumTxt, sumW))
 					rBody = append(rBody, bg+padRunes(row, rInner)+ansiReset)
 				} else if inVis {
-					row := fmt.Sprintf("▌%s%-11s %-9s %-10s %-14s %s", pinMark, padRunes(tsShort, 11), padRunes(emptyDash(it.SourceHost), 9), padRunes(kindLbl, 10), padRunes(tgtTxt, 14), clipRunes(sumTxt, sumW))
+					row := fmt.Sprintf("▌%s%-8s %-9s %-10s %-14s %s", pinMark, padRunes(tsShort, 8), padRunes(emptyDash(it.SourceHost), 9), padRunes(kindLbl, 10), padRunes(tgtTxt, 14), clipRunes(sumTxt, sumW))
 					rBody = append(rBody, ansiBgVisual+padRunes(row, rInner)+ansiReset)
 				} else if isPin {
-					row := fmt.Sprintf(" %s%-11s %-9s %-10s %-14s %s", pinMark, padRunes(tsShort, 11), padRunes(emptyDash(it.SourceHost), 9), padRunes(kindLbl, 10), padRunes(tgtTxt, 14), clipRunes(sumTxt, sumW))
+					row := fmt.Sprintf(" %s%-8s %-9s %-10s %-14s %s", pinMark, padRunes(tsShort, 8), padRunes(emptyDash(it.SourceHost), 9), padRunes(kindLbl, 10), padRunes(tgtTxt, 14), clipRunes(sumTxt, sumW))
 					rBody = append(rBody, ansiBgPin+padRunes(row, rInner)+ansiReset)
 				} else {
 					kCol := ansiCyan
-					if it.IsLoop {
+					if it.LinuxADAlert {
+						kCol = ansiBold + ansiRed
+					} else if it.IsLoop {
 						kCol = ansiOrange
 					} else if it.Kind == "enum" {
 						kCol = ansiMagenta
@@ -2028,9 +2140,9 @@ func renderNetEnumView(a *AppState, w, bodyH int) []string {
 					if pinMark == " " {
 						pCol = ansiMuted
 					}
-					rBody = append(rBody, fmt.Sprintf(" %s%s%s%s%-11s%s %-9s %s%-10s%s %-14s %s",
+					rBody = append(rBody, fmt.Sprintf(" %s%s%s%s%-8s%s %-9s %s%-10s%s %-14s %s",
 						pCol, pinMark, ansiReset,
-						ansiCyan, padRunes(tsShort, 11), ansiReset,
+						ansiCyan, padRunes(tsShort, 8), ansiReset,
 						padRunes(emptyDash(it.SourceHost), 9),
 						kCol, padRunes(kindLbl, 10), ansiReset,
 						padRunes(tgtTxt, 14),
@@ -2060,12 +2172,30 @@ func renderNetEnumView(a *AppState, w, bodyH int) []string {
 			}
 			meta := fmt.Sprintf(" Event #%d  │  %s  │  %s%s", sel.EventID, emptyDash(sel.TS), emptyDash(sel.SourceHost), tags)
 			rBody = append(rBody, ansiCyan+clipRunes(meta, rInner)+ansiReset)
-			if sel.LoopDetail != "" {
-				rBody = append(rBody, ansiOrange+clipRunes(" Loop: "+sel.LoopDetail, rInner)+ansiReset)
+			originTxt := emptyDash(sel.OriginOS)
+			if sel.OriginOSSource == "manual" && sel.OriginOS != "" {
+				originTxt = sel.OriginOS + " [manual]"
+			}
+			if sel.LinuxADAlert {
+				rBody = append(rBody, ansiBold+ansiRed+clipRunes(fmt.Sprintf(" Alert: [%s] (origin: %s)  Proto: %s", sel.AlertTag, originTxt, sel.Protocol), rInner)+ansiReset)
+			} else if sel.LoopDetail != "" {
+				loopLine := " Loop: " + sel.LoopDetail
+				if sel.OriginOS != "" {
+					loopLine += "  │  Origin: " + originTxt
+				}
+				rBody = append(rBody, ansiOrange+clipRunes(loopLine, rInner)+ansiReset)
 			} else if sel.TargetSummary != "" {
-				rBody = append(rBody, ansiGreen+clipRunes(fmt.Sprintf(" Target: %s (%s)  Ports: %s  Proto: %s", sel.TargetSummary, emptyDash(sel.IPScope), emptyDash(sel.Ports), sel.Protocol), rInner)+ansiReset)
+				tgtLine := fmt.Sprintf(" Target: %s (%s)  Ports: %s  Proto: %s", sel.TargetSummary, emptyDash(sel.IPScope), emptyDash(sel.Ports), sel.Protocol)
+				if sel.OriginOS != "" {
+					tgtLine += "  │  Origin: " + originTxt
+				}
+				rBody = append(rBody, ansiGreen+clipRunes(tgtLine, rInner)+ansiReset)
 			} else {
-				rBody = append(rBody, ansiMuted+clipRunes(" Category: "+sel.Category+"  │  Proto: "+sel.Protocol, rInner)+ansiReset)
+				catLine := " Category: " + sel.Category + "  │  Proto: " + sel.Protocol
+				if sel.OriginOS != "" {
+					catLine += "  │  Origin: " + originTxt
+				}
+				rBody = append(rBody, ansiMuted+clipRunes(catLine, rInner)+ansiReset)
 			}
 			rBody = append(rBody, ansiWhite+clipRunes(" "+sel.Snippet, rInner)+ansiReset)
 		} else {
@@ -2073,6 +2203,413 @@ func renderNetEnumView(a *AppState, w, bodyH int) []string {
 		}
 	}
 	rightBox := renderBox(rTitle, rRight, rBody, rightW, bodyH, a.FocusPane == PaneNetItems, ansiCyan)
+	return joinHorizontal(leftBox, rightBox, leftW, rightW, "")
+}
+
+func (a *AppState) filteredDBQueryItems() []DBQueryItem {
+	catKey := ""
+	if a.DBCatIdx > 0 && a.DBCatIdx <= len(a.DBQueries.Categories) {
+		catKey = a.DBQueries.Categories[a.DBCatIdx-1].Key
+	}
+	var out []DBQueryItem
+	for _, it := range a.DBQueries.Items {
+		if catKey != "" && it.Category != catKey {
+			continue
+		}
+		if a.DBConcatOnly && !it.IsConcatenated {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
+func dbTargetKindBadge(kind string) (string, string) {
+	switch strings.ToLower(kind) {
+	case "table":
+		return "TBL ", ansiCyan
+	case "database":
+		return " DB ", ansiMagenta
+	case "db_host":
+		return "HOST", ansiYellow
+	default:
+		return "    ", ansiMuted
+	}
+}
+
+func renderDBQueriesView(a *AppState, w, bodyH int) []string {
+	leftW := maxInt(24, minInt(40, w*31/100))
+	rightW := maxInt(30, w-leftW)
+	lInner := maxInt(18, leftW-2)
+	rInner := maxInt(22, rightW-2)
+
+	// --- Left Pane: Categories ---
+	cTitle := fmt.Sprintf("DB Queries (%d)", a.DBQueries.Summary.TotalQueries)
+	cRight := fmt.Sprintf("%d⊕ %dI %dT", a.DBQueries.Summary.TotalConcat, a.DBQueries.Summary.TotalInterpreter, a.DBQueries.Summary.UniqueTables)
+	if hb := hostFocusBadge(a); hb != "" {
+		cRight = hb
+	}
+	if a.LoadingDBQueries && len(a.DBQueries.Categories) == 0 {
+		cTitle = "Loading DB Queries..."
+		cRight = ""
+	}
+	barW := maxInt(3, minInt(7, lInner-25))
+	catNameW := maxInt(9, lInner-barW-9)
+	cHdr := fmt.Sprintf(" %s  %4s  %s", padRunes("CATEGORY", catNameW), "HITS", padRunes("SHARE", barW))
+	cBody := make([]string, 0, bodyH-2)
+	cBody = append(cBody, ansiBold+ansiBlue+padRunes(cHdr, lInner)+ansiReset)
+
+	totalRows := 1 + len(a.DBQueries.Categories)
+	cVis := maxInt(1, bodyH-4)
+	if a.DBCatIdx < a.DBCatScroll {
+		a.DBCatScroll = a.DBCatIdx
+	}
+	if a.DBCatIdx >= a.DBCatScroll+cVis {
+		a.DBCatScroll = a.DBCatIdx - cVis + 1
+	}
+	if a.DBCatScroll < 0 {
+		a.DBCatScroll = 0
+	}
+	maxHits := 0
+	for _, cat := range a.DBQueries.Categories {
+		if cat.Count > maxHits {
+			maxHits = cat.Count
+		}
+	}
+	if a.LoadingDBQueries && len(a.DBQueries.Categories) == 0 {
+		cBody = append(cBody, ansiMuted+" Scanning SQL & DB clients..."+ansiReset)
+	} else {
+		for r := 0; r < cVis; r++ {
+			idx := a.DBCatScroll + r
+			if idx >= totalRows {
+				break
+			}
+			isSel := idx == a.DBCatIdx
+			if idx == 0 {
+				raw := fmt.Sprintf("▸%s  %4d  %s", padRunes("ALL QUERIES", catNameW), a.DBQueries.Summary.TotalQueries, strings.Repeat(" ", barW))
+				if isSel {
+					bg := ansiBgSel
+					if a.FocusPane != PaneDBCats {
+						bg = ansiBgSelDim
+					}
+					cBody = append(cBody, bg+padRunes(raw, lInner)+ansiReset)
+				} else {
+					cBody = append(cBody, ansiAccent+" "+padRunes("ALL QUERIES", catNameW)+ansiReset+fmt.Sprintf("  %4d", a.DBQueries.Summary.TotalQueries))
+				}
+				continue
+			}
+			cat := a.DBQueries.Categories[idx-1]
+			col := sevColor(cat.MaxSeverity)
+			if cat.Key == "rce_os" {
+				col = ansiRed
+			}
+			bar := renderBar(cat.Count, maxHits, barW, col)
+			pfx := " "
+			if isSel {
+				pfx = "▸"
+			}
+			nm := padRunes(cat.Label, catNameW)
+			if isSel {
+				bg := ansiBgSel
+				if a.FocusPane != PaneDBCats {
+					bg = ansiBgSelDim
+				}
+				plain := fmt.Sprintf("%s%s  %4d  %s", pfx, nm, cat.Count, strings.Repeat("█", maxInt(1, cat.Count*barW/maxInt(1, maxHits))))
+				cBody = append(cBody, bg+padRunes(plain, lInner)+ansiReset)
+			} else {
+				cBody = append(cBody, fmt.Sprintf("%s%s%s%s  %4d  %s", pfx, col, nm, ansiReset, cat.Count, bar))
+			}
+		}
+	}
+	for len(cBody) < bodyH-3 {
+		cBody = append(cBody, "")
+	}
+	sumLine := fmt.Sprintf(" CONCAT:%d  CRED:%d  HOST:%d  TBL:%d", a.DBQueries.Summary.TotalConcat, a.DBQueries.Summary.TotalWithCreds, a.DBQueries.Summary.UniqueDBHosts, a.DBQueries.Summary.UniqueTables)
+	cBody = append(cBody, ansiMuted+clipRunes(sumLine, lInner)+ansiReset)
+	leftBox := renderBox(cTitle, cRight, cBody, leftW, bodyH, a.FocusPane == PaneDBCats, ansiAccent)
+
+	// --- Right Pane: Queries table OR Tables/Targets Rollup ---
+	detailRows := 5
+	if bodyH >= 15 {
+		detailRows = 6
+	}
+	tblRowsH := maxInt(2, bodyH-2-detailRows)
+	rBody := make([]string, 0, bodyH-2)
+	var rTitle, rRight string
+
+	if a.DBTargetMode {
+		targets := a.DBQueries.Targets
+		if a.DBTargetIdx >= len(targets) && len(targets) > 0 {
+			a.DBTargetIdx = len(targets) - 1
+		}
+		if a.DBTargetIdx < 0 {
+			a.DBTargetIdx = 0
+		}
+		rTitle = fmt.Sprintf("Tables & DB Targets (%d)", len(targets))
+		rRight = "t:queries  Enter:filter  o:inspect"
+		tgtW := maxInt(12, rInner-36)
+		hdr := fmt.Sprintf(" %-4s  %s  %-9s  %-10s  %4s  %s", "KIND", padRunes("TABLE / DB TARGET", tgtW), "ENGINE", "OPS", "HITS", "⊕")
+		rBody = append(rBody, ansiBold+ansiBlue+padRunes(hdr, rInner)+ansiReset)
+
+		listVis := maxInt(1, tblRowsH-1)
+		if len(targets) == 0 {
+			rBody = append(rBody, ansiMuted+" No tables, databases, or DB hosts extracted."+ansiReset)
+		} else {
+			if a.DBTargetIdx < a.DBTargetScroll {
+				a.DBTargetScroll = a.DBTargetIdx
+			}
+			if a.DBTargetIdx >= a.DBTargetScroll+listVis {
+				a.DBTargetScroll = a.DBTargetIdx - listVis + 1
+			}
+			if a.DBTargetScroll < 0 {
+				a.DBTargetScroll = 0
+			}
+			for r := 0; r < listVis; r++ {
+				idx := a.DBTargetScroll + r
+				if idx >= len(targets) {
+					break
+				}
+				tg := targets[idx]
+				kb, kCol := dbTargetKindBadge(tg.Kind)
+				cMark := " "
+				if tg.ViaConcat {
+					cMark = "⊕"
+				}
+				engS := padRunes(emptyDash(strings.Join(tg.Engines, ",")), 9)
+				opS := padRunes(emptyDash(strings.Join(tg.Operations, ",")), 10)
+				tgtS := padRunes(tg.Target, tgtW)
+				if idx == a.DBTargetIdx {
+					bg := ansiBgSel
+					if a.FocusPane != PaneDBItems {
+						bg = ansiBgSelDim
+					}
+					line := fmt.Sprintf("▸%s  %s  %s  %s  %4d  %s", kb, tgtS, engS, opS, tg.HitCount, cMark)
+					rBody = append(rBody, bg+padRunes(line, rInner)+ansiReset)
+				} else {
+					rBody = append(rBody, fmt.Sprintf(" %s%s%s  %s%s%s  %s  %s  %4d  %s%s%s",
+						kCol, kb, ansiReset,
+						sevColor(tg.MaxSeverity), tgtS, ansiReset,
+						engS, opS, tg.HitCount,
+						ansiOrange, cMark, ansiReset,
+					))
+				}
+			}
+		}
+		for len(rBody) < tblRowsH {
+			rBody = append(rBody, "")
+		}
+		rBody = append(rBody, ansiBorder+strings.Repeat("─", rInner)+ansiReset)
+		if len(targets) > 0 && a.DBTargetIdx >= 0 && a.DBTargetIdx < len(targets) {
+			sel := targets[a.DBTargetIdx]
+			kb, kCol := dbTargetKindBadge(sel.Kind)
+			cTag := ""
+			if sel.ViaConcat {
+				cTag = "  [VIA CONCAT]"
+			}
+			rBody = append(rBody, padVisible(fmt.Sprintf(" %s%s%s %s%s%s%s", kCol, kb, ansiReset, ansiBold+ansiWhite, sel.Target, ansiReset, ansiOrange+cTag+ansiReset), rInner))
+			rBody = append(rBody, ansiCyan+clipRunes(fmt.Sprintf(" Src: %s  │  %s .. %s", emptyDash(strings.Join(sel.SourceHosts, ", ")), emptyDash(shortTS(sel.FirstSeen)), emptyDash(shortTS(sel.LastSeen))), rInner)+ansiReset)
+			if len(sel.Creds) > 0 || len(sel.DBUsers) > 0 {
+				ucCol := ansiYellow
+				if len(sel.Creds) > 0 {
+					ucCol = ansiRed
+				}
+				rBody = append(rBody, ucCol+clipRunes(fmt.Sprintf(" DB Users: %s  │  Creds: %s", emptyDash(strings.Join(sel.DBUsers, ", ")), emptyDash(strings.Join(sel.Creds, "; "))), rInner)+ansiReset)
+			}
+			rBody = append(rBody, ansiMuted+clipRunes(fmt.Sprintf(" Events: %d  │  Engines: %s  │  Ops: %s", len(sel.EventIDs), emptyDash(strings.Join(sel.Engines, ",")), emptyDash(strings.Join(sel.Operations, ","))), rInner)+ansiReset)
+			rBody = append(rBody, ansiMuted+clipRunes(" Enter:filter Events by target  │  o:open event  │  t:queries", rInner)+ansiReset)
+		} else {
+			rBody = append(rBody, ansiMuted+" Press t to switch back to DB Queries view."+ansiReset)
+		}
+	} else {
+		items := a.filteredDBQueryItems()
+		activeCat := "ALL QUERIES"
+		if a.DBCatIdx > 0 && a.DBCatIdx <= len(a.DBQueries.Categories) {
+			activeCat = a.DBQueries.Categories[a.DBCatIdx-1].Label
+		}
+		if a.DBItemIdx >= len(items) && len(items) > 0 {
+			a.DBItemIdx = len(items) - 1
+		}
+		if a.DBItemIdx < 0 {
+			a.DBItemIdx = 0
+		}
+		rTitle = fmt.Sprintf("%s (%d)", activeCat, len(items))
+		var rTags []string
+		if a.DBConcatOnly {
+			rTags = append(rTags, "CONCAT-ONLY")
+		}
+		if lo, hi, ok := a.visualRangeBounds(PaneDBItems); ok {
+			rTags = append(rTags, fmt.Sprintf("VISUAL:%d", hi-lo+1))
+		}
+		if len(a.PinnedEvents) > 0 {
+			rTags = append(rTags, fmt.Sprintf("PIN:%d", len(a.PinnedEvents)))
+		}
+		rTags = append(rTags, "K:concat  t:tables  y:copy  o:open")
+		rRight = strings.Join(rTags, "  ")
+
+		timeW := 8
+		hostW, tgtW, engW, opW := 8, 13, 8, 12
+		qW := maxInt(10, rInner-56)
+		if rInner < 74 {
+			hostW, tgtW, engW, opW = 7, 11, 7, 8
+			qW = maxInt(10, rInner-46)
+		}
+		hdr := fmt.Sprintf("  %-*s %-*s %-*s %-*s %-*s %s", timeW, "TIME", hostW, "HOST", tgtW, "TARGET", engW, "ENGINE", opW, "OP", padRunes("RECONSTRUCTED QUERY", qW))
+		rBody = append(rBody, ansiBold+ansiBlue+padRunes(hdr, rInner)+ansiReset)
+
+		listVis := maxInt(1, tblRowsH-1)
+		if len(items) == 0 {
+			msg := " No matching DB queries, SQL syntax, or interpreters."
+			if a.LoadingDBQueries {
+				msg = " Loading DB query analysis..."
+			}
+			rBody = append(rBody, ansiMuted+msg+ansiReset)
+		} else {
+			if a.DBItemIdx < a.DBItemScroll {
+				a.DBItemScroll = a.DBItemIdx
+			}
+			if a.DBItemIdx >= a.DBItemScroll+listVis {
+				a.DBItemScroll = a.DBItemIdx - listVis + 1
+			}
+			if a.DBItemScroll < 0 {
+				a.DBItemScroll = 0
+			}
+			for r := 0; r < listVis; r++ {
+				idx := a.DBItemScroll + r
+				if idx >= len(items) {
+					break
+				}
+				it := items[idx]
+				pinMark := " "
+				if a.PinnedEvents[it.EventID] {
+					pinMark = "✓"
+				}
+				tsShort := shortTS(it.TS)
+				if len(tsShort) > timeW {
+					tsShort = tsShort[len(tsShort)-timeW:]
+				}
+				tgtLbl := it.DBHost
+				if tgtLbl != "" && it.DBPort != "" {
+					tgtLbl += ":" + it.DBPort
+				}
+				if tgtLbl == "" {
+					tgtLbl = it.DBName
+				}
+				if tgtLbl == "" {
+					tgtLbl = "-"
+				}
+				engLbl := emptyDash(it.Engine)
+				if it.IsConcatenated {
+					engLbl = "⊕" + engLbl
+				}
+				qTxt := it.Snippet
+				if len(it.DBCreds) > 0 {
+					qTxt = "[CRED] " + qTxt
+				}
+				if it.IsConcatenated {
+					qTxt = "[CAT] " + qTxt
+				}
+				if it.FromDecoded {
+					qTxt = "[B64] " + qTxt
+				}
+				if it.Verified {
+					qTxt = "[✓] " + qTxt
+				}
+				inVis := a.isRowInVisualRange(PaneDBItems, idx)
+				isPin := a.PinnedEvents[it.EventID]
+				if idx == a.DBItemIdx {
+					bg := ansiBgSel
+					if a.FocusPane != PaneDBItems {
+						bg = ansiBgSelDim
+					} else if inVis {
+						bg = ansiBgVisual
+					}
+					row := fmt.Sprintf("▸%s%-*s %-*s %-*s %-*s %-*s %s", pinMark, timeW, padRunes(tsShort, timeW), hostW, padRunes(emptyDash(it.Host), hostW), tgtW, padRunes(tgtLbl, tgtW), engW, padRunes(engLbl, engW), opW, padRunes(emptyDash(it.Operation), opW), clipRunes(qTxt, qW))
+					rBody = append(rBody, bg+padRunes(row, rInner)+ansiReset)
+				} else if inVis {
+					row := fmt.Sprintf("▌%s%-*s %-*s %-*s %-*s %-*s %s", pinMark, timeW, padRunes(tsShort, timeW), hostW, padRunes(emptyDash(it.Host), hostW), tgtW, padRunes(tgtLbl, tgtW), engW, padRunes(engLbl, engW), opW, padRunes(emptyDash(it.Operation), opW), clipRunes(qTxt, qW))
+					rBody = append(rBody, ansiBgVisual+padRunes(row, rInner)+ansiReset)
+				} else if isPin {
+					row := fmt.Sprintf(" %s%-*s %-*s %-*s %-*s %-*s %s", pinMark, timeW, padRunes(tsShort, timeW), hostW, padRunes(emptyDash(it.Host), hostW), tgtW, padRunes(tgtLbl, tgtW), engW, padRunes(engLbl, engW), opW, padRunes(emptyDash(it.Operation), opW), clipRunes(qTxt, qW))
+					rBody = append(rBody, ansiBgPin+padRunes(row, rInner)+ansiReset)
+				} else {
+					eCol := ansiCyan
+					if it.IsConcatenated {
+						eCol = ansiOrange
+					}
+					oCol := sevColor(it.Severity)
+					pCol := ansiGreen
+					if pinMark == " " {
+						pCol = ansiMuted
+					}
+					rBody = append(rBody, fmt.Sprintf(" %s%s%s%s%-*s%s %-*s %s%-*s%s %s%-*s%s %s%-*s%s %s",
+						pCol, pinMark, ansiReset,
+						ansiCyan, timeW, padRunes(tsShort, timeW), ansiReset,
+						hostW, padRunes(emptyDash(it.Host), hostW),
+						ansiYellow, tgtW, padRunes(tgtLbl, tgtW), ansiReset,
+						eCol, engW, padRunes(engLbl, engW), ansiReset,
+						oCol, opW, padRunes(emptyDash(it.Operation), opW), ansiReset,
+						clipRunes(qTxt, qW),
+					))
+				}
+			}
+		}
+		for len(rBody) < tblRowsH {
+			rBody = append(rBody, "")
+		}
+		rBody = append(rBody, ansiBorder+strings.Repeat("─", rInner)+ansiReset)
+		if len(items) > 0 && a.DBItemIdx >= 0 && a.DBItemIdx < len(items) {
+			sel := items[a.DBItemIdx]
+			badges := fmt.Sprintf("[%s", emptyDash(sel.Engine))
+			if sel.Interpreter != "" {
+				badges += "/" + sel.Interpreter
+			}
+			badges += "] [" + emptyDash(sel.DetectVia) + "]"
+			if sel.IsConcatenated {
+				badges += fmt.Sprintf(" [%s ×%d]", sel.ConcatMethod, sel.FragmentCount)
+			}
+			if len(sel.DBCreds) > 0 {
+				badges += " [CRED]"
+			}
+			if sel.FromDecoded {
+				badges += " [B64]"
+			}
+			if sel.Verified {
+				badges += " [VER]"
+			}
+			rBody = append(rBody, ansiOrange+clipRunes(fmt.Sprintf(" Event #%d  %s", sel.EventID, badges), rInner)+ansiReset)
+			tgtHost := emptyDash(sel.DBHost)
+			if sel.DBHost != "" && sel.DBPort != "" {
+				tgtHost += ":" + sel.DBPort
+			}
+			srcLbl := emptyDash(sel.Host)
+			if sel.User != "" {
+				srcLbl += " (" + sel.User + ")"
+			}
+			tblStr := emptyDash(strings.Join(sel.Tables, ", "))
+			meta := fmt.Sprintf(" Src: %s │ Target: %s │ DB: %s │ Tables: %s", srcLbl, tgtHost, emptyDash(sel.DBName), tblStr)
+			rBody = append(rBody, ansiCyan+clipRunes(meta, rInner)+ansiReset)
+			credStr := emptyDash(strings.Join(sel.DBCreds, "; "))
+			credCol := ansiMuted
+			if len(sel.DBCreds) > 0 {
+				credCol = ansiRed
+			} else if sel.DBUser != "" {
+				credCol = ansiYellow
+			}
+			rBody = append(rBody, credCol+clipRunes(fmt.Sprintf(" Creds: %s  │  DB User: %s", credStr, emptyDash(sel.DBUser)), rInner)+ansiReset)
+			maxSQL := 1
+			if detailRows >= 6 {
+				maxSQL = 2
+			}
+			wrapped := wrapRunes(sanitizeOneLine(sel.ReconstructedQuery), maxInt(12, rInner-2), maxSQL)
+			for i := 0; i < len(wrapped) && i < maxSQL; i++ {
+				ln := wrapped[i]
+				rBody = append(rBody, ansiWhite+clipRunes(" "+ln, rInner)+ansiReset)
+			}
+		} else {
+			rBody = append(rBody, ansiMuted+" Select a query and press y to copy SQL or o/Enter to inspect event."+ansiReset)
+		}
+	}
+	rightBox := renderBox(rTitle, rRight, rBody, rightW, bodyH, a.FocusPane == PaneDBItems, ansiCyan)
 	return joinHorizontal(leftBox, rightBox, leftW, rightW, "")
 }
 
@@ -2350,6 +2887,8 @@ func RenderScreen(a *AppState, w, h int) string {
 		body = renderMitreView(a, w, bodyH)
 	} else if a.ActiveView == ViewNetEnum {
 		body = renderNetEnumView(a, w, bodyH)
+	} else if a.ActiveView == ViewDBQueries {
+		body = renderDBQueriesView(a, w, bodyH)
 	} else {
 		body = renderGraphView(a, w, bodyH)
 	}
@@ -2361,16 +2900,18 @@ func RenderScreen(a *AppState, w, h int) string {
 	if foot == "" {
 		if a.ActiveView == ViewEvents {
 			if a.MitreFilter != "" {
-				foot = " [1]Events [2]Graph [3]ATT&CK [4]Conn │ H:hosts M:clear o:open m:marker N:noise V:noise e:edit i:IOCs R:rebuild "
+				foot = "[1]Events [2]Graph [3]ATT&CK [4]Conn [5]DB │ H:hosts M:clr o:open m:marker N:noise V:noise e:edit i:IOCs R:rebuild"
 			} else {
-				foot = " [1]Events [2]Graph [3]ATT&CK [4]Conn │ H:hosts o:open m:marker N:noise V:noise e:edit i:IOCs R:rebuild ?:help "
+				foot = "[1]Events [2]Graph [3]ATT&CK [4]Conn [5]DB │ H:hosts o:open m:marker N:noise V:noise e:edit i:IOCs R:rebuild ?:help"
 			}
 		} else if a.ActiveView == ViewMitre {
-			foot = " [1]Events [2]Graph [3]ATT&CK [4]Conn │ H:hosts Tab:pane Enter:filter F:tactic i:IOCs R:rebuild ?:help q:quit "
+			foot = "[1]Events [2]Graph [3]ATT&CK [4]Conn [5]DB │ H:hosts Tab:pane Enter:filter F:tactic i:IOCs R:rebuild ?:help q:quit"
 		} else if a.ActiveView == ViewNetEnum {
-			foot = " [1]Events [2]Graph [3]ATT&CK [4]Conn │ H:hosts Tab:pane L:loops-only t:targets o:open Space:pin x:extract ?:help "
+			foot = "[1]Events [2]Graph [3]ATT&CK [4]Conn [5]DB │ H:hosts Tab:pane K:lnx-ad L:loops t:targets o:open Space:pin ?:help"
+		} else if a.ActiveView == ViewDBQueries {
+			foot = "[1]Events [2]Graph [3]ATT&CK [4]Conn [5]DB │ H:hosts Tab:pane K:concat t:tables y:copySQL o:open Space:pin ?:help"
 		} else {
-			foot = " [1]Events [2]Graph [3]ATT&CK [4]Conn │ H:hosts Tab:pane Enter:pivot c:type B:b64 x:extract i:IOCs R:rebuild q:quit "
+			foot = "[1]Events [2]Graph [3]ATT&CK [4]Conn [5]DB │ H:hosts Tab:pane Enter:pivot c:type B:b64 x:extract i:IOCs q:quit"
 		}
 	}
 	sb.WriteString(fmt.Sprintf("\x1b[%d;1H", h))
@@ -2413,9 +2954,9 @@ func renderModal(sb *strings.Builder, m *ModalState, w, h int) {
 	if m.Kind == ModalHelp {
 		content = []string{
 			ansiBold + ansiAccent + "Views & Navigation:" + ansiReset,
-			"  1 / 2 / 3 / 4  Switch view ([1]Events [2]Graph [3]ATT&CK [4]Conn & Enum)",
-			"  L / t          [4] Conn & Enum: toggle loops-only / unique targets rollup",
-			"  H              Choose host(s) to focus on across all views & extracts",
+			"  1 / 2 / 3 / 4 / 5  Switch views ([4]Conn & Enum, [5]DB Queries)",
+			"  L / t / K / y  [4]L:loops K:lnx-ad t:targets | [5]K:concat t:tables y:copy",
+			"  H              Choose focus host(s) & tag host OS (o:linux/windows/macos/auto)",
 			"  M              Open MITRE ATT&CK view (or clear active filter in [1])",
 			"  Tab/Shift+Tab  Cycle panes in current view (also h/l, Left/Right)",
 			"  Up/Down, j/k   Move selection or scroll",
@@ -3061,18 +3602,28 @@ func renderEditEventModal(sb *strings.Builder, a *AppState, w, h int) {
 	if isBulk {
 		switch a.EditEventMitreAction {
 		case 1:
-			mkVal = a.EditEventMitre
+			if strings.EqualFold(strings.TrimSpace(a.EditEventMitre), "NONE") {
+				mkVal = "NONE (all markings cleared)"
+			} else {
+				mkVal = a.EditEventMitre
+			}
 		case 2:
 			mkVal = "Reset to auto (rule-matched)"
 		default:
 			mkVal = "Keep existing"
 		}
+	} else if strings.EqualFold(strings.TrimSpace(a.EditEventMitre), "NONE") {
+		mkVal = "NONE (all markings cleared)"
 	} else if strings.TrimSpace(a.EditEventMitre) != "" {
 		mkVal = a.EditEventMitre
+	} else if strings.TrimSpace(a.EditEventDefaultMitre) != "" {
+		mkVal = "Auto: " + a.EditEventDefaultMitre
 	}
 	mkLine := fmt.Sprintf("%s%-9s: %s  (Space/m:pick ATT&CK  Ctrl+X:auto)", mkPfx, "Marker", mkVal)
 	if a.EditEventRowIdx == 3 {
 		mkLine = ansiBgSel + padRunes(clipRunes(mkLine, innerW), innerW) + ansiReset
+	} else if strings.EqualFold(strings.TrimSpace(a.EditEventMitre), "NONE") {
+		mkLine = ansiYellow + padRunes(clipRunes(mkLine, innerW), innerW) + ansiReset
 	} else if (isBulk && a.EditEventMitreAction == 1) || (!isBulk && strings.TrimSpace(a.EditEventMitre) != "") {
 		mkLine = ansiGreen + padRunes(clipRunes(mkLine, innerW), innerW) + ansiReset
 	} else {
@@ -3235,7 +3786,10 @@ func renderEventDetailModal(sb *strings.Builder, a *AppState, w, h int) {
 	}
 	lines = append(lines, ansiBorder+strings.Repeat("─", innerW)+ansiReset)
 
-	if ev.MitreOverride != "" {
+	if strings.EqualFold(strings.TrimSpace(ev.MitreOverride), "NONE") {
+		lines = append(lines, ansiBold+ansiYellow+"[MARKINGS CLEARED] No MITRE ATT&CK classification (analyst-verified)"+ansiReset)
+		lines = append(lines, "")
+	} else if ev.MitreOverride != "" {
 		lines = append(lines, ansiBold+ansiGreen+"[MARKER OVERRIDE] Active MITRE ATT&CK Classification:"+ansiReset)
 		if len(ev.MitreAttack) > 0 {
 			for _, mr := range ev.MitreAttack {
@@ -3351,30 +3905,48 @@ func renderEventDetailModal(sb *strings.Builder, a *AppState, w, h int) {
 
 func (a *AppState) filteredMitreCatalog() []MitreCatalogItem {
 	q := strings.ToLower(strings.TrimSpace(a.MitrePickerQuery))
+	var matched []MitreCatalogItem
 	if q == "" {
-		return a.MitreCatalog
-	}
-	tokens := strings.Fields(q)
-	var out []MitreCatalogItem
-	for _, item := range a.MitreCatalog {
-		hay := strings.ToLower(item.ID + " " + item.Name + " " + item.Tactic + " " + item.Category)
-		if strings.EqualFold(item.Tactic, "Discovery") {
-			hay += " enumeration enum recon"
-		}
-		if strings.EqualFold(item.ID, "T1518.001") {
-			hay += " defense defenses av edr security"
-		}
-		ok := true
-		for _, tok := range tokens {
-			if !strings.Contains(hay, tok) {
-				ok = false
-				break
+		matched = a.MitreCatalog
+	} else {
+		tokens := strings.Fields(q)
+		for _, item := range a.MitreCatalog {
+			hay := strings.ToLower(item.ID + " " + item.Name + " " + item.Tactic + " " + item.Category)
+			if strings.EqualFold(item.Tactic, "Discovery") {
+				hay += " enumeration enum recon"
+			}
+			if strings.EqualFold(item.ID, "T1518.001") {
+				hay += " defense defenses av edr security"
+			}
+			ok := true
+			for _, tok := range tokens {
+				if !strings.Contains(hay, tok) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				matched = append(matched, item)
 			}
 		}
-		if ok {
-			out = append(out, item)
+	}
+	if len(a.MitrePickerChecks) == 0 {
+		return matched
+	}
+	var checked, unchecked []MitreCatalogItem
+	for _, item := range matched {
+		if a.MitrePickerChecks[item.ID] {
+			checked = append(checked, item)
+		} else {
+			unchecked = append(unchecked, item)
 		}
 	}
+	if len(checked) == 0 {
+		return matched
+	}
+	out := make([]MitreCatalogItem, 0, len(matched))
+	out = append(out, checked...)
+	out = append(out, unchecked...)
 	return out
 }
 
@@ -3412,11 +3984,17 @@ func renderMitrePickerModal(sb *strings.Builder, a *AppState, w, h int) {
 	selTxt := "highlighted row"
 	if len(checkedIDs) > 0 {
 		selTxt = strings.Join(checkedIDs, ", ")
+	} else if a.MitrePickerDirty {
+		selTxt = "NONE (Enter removes all)"
+	}
+	curTxt := a.MitrePickerCurrentLabel
+	if curTxt == "" {
+		curTxt = "none"
 	}
 
 	var lines []string
 	lines = append(lines, ansiReverse+padRunes("Search: "+a.MitrePickerQuery+"_", innerW)+ansiReset)
-	meta := fmt.Sprintf("Matches: %d/%d  │  Selected: %s", len(items), len(a.MitreCatalog), selTxt)
+	meta := fmt.Sprintf("Current: %s  │  Selected: %s", curTxt, selTxt)
 	lines = append(lines, ansiCyan+clipRunes(meta, innerW)+ansiReset)
 	lines = append(lines, ansiBorder+strings.Repeat("─", innerW)+ansiReset)
 
@@ -3426,7 +4004,7 @@ func renderMitrePickerModal(sb *strings.Builder, a *AppState, w, h int) {
 			lines = append(lines, "")
 		}
 	} else {
-		tacW := 22
+		tacW := 20
 		idW := 10
 		nameW := maxInt(12, innerW-tacW-idW-9)
 		for r := 0; r < listH; r++ {
@@ -3440,7 +4018,11 @@ func renderMitrePickerModal(sb *strings.Builder, a *AppState, w, h int) {
 			if a.MitrePickerChecks[it.ID] {
 				chk = "[✓]"
 			}
-			raw := fmt.Sprintf(" %s %s  %s  %s", chk, padRunes(it.ID, idW), padRunes(it.Name, nameW), padRunes(it.Tactic, tacW))
+			nm := it.Name
+			if a.MitrePickerOrigAuto[it.ID] {
+				nm = "[AUTO] " + nm
+			}
+			raw := fmt.Sprintf(" %s %s  %s  %s", chk, padRunes(it.ID, idW), padRunes(nm, nameW), padRunes(it.Tactic, tacW))
 			if idx == a.MitrePickerIdx {
 				lines = append(lines, ansiBgSel+padRunes("▸"+raw[1:], innerW)+ansiReset)
 			} else if a.MitrePickerChecks[it.ID] {
@@ -3470,7 +4052,7 @@ func renderMitrePickerModal(sb *strings.Builder, a *AppState, w, h int) {
 	}
 	footRow := top + 1 + len(lines)
 	writeAt(footRow, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ansiBorder+strings.Repeat("─", innerW)+ansiReset, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
-	foot := "Type:search  Up/Down:scroll  Tab:multi-select  Enter:apply  Ctrl+X:reset auto  Esc:cancel"
+	foot := "Type:search  Tab:toggle  Enter:apply  Ctrl+K:clear all  Ctrl+X:reset auto  Esc:cancel"
 	writeAt(footRow+1, left, ansiBgBox+ansiAccent+"│ "+ansiReset+ansiBgBox+padVisible(ansiMuted+foot+ansiReset, innerW)+ansiBgBox+ansiAccent+" │"+ansiReset)
 	writeAt(footRow+2, left, ansiBgBox+ansiAccent+"╰"+strings.Repeat("─", inner)+"╯"+ansiReset)
 }
@@ -3680,10 +4262,38 @@ func renderRebuildModal(sb *strings.Builder, a *AppState, w, h int) {
 	writeAt(footRow+2, left, ansiBgBox+ansiAccent+"╰"+strings.Repeat("─", inner)+"╯"+ansiReset)
 }
 
+func hostOSBadge(osType, osSource string) (string, string) {
+	isManual := strings.EqualFold(osSource, "manual")
+	switch strings.ToLower(strings.TrimSpace(osType)) {
+	case "linux":
+		if isManual {
+			return "[LIN*]", ansiBold + ansiCyan
+		}
+		return "[LIN ]", ansiCyan
+	case "windows":
+		if isManual {
+			return "[WIN*]", ansiBold + ansiYellow
+		}
+		return "[WIN ]", ansiYellow
+	case "macos":
+		if isManual {
+			return "[MAC*]", ansiBold + ansiMagenta
+		}
+		return "[MAC ]", ansiMagenta
+	case "other":
+		if isManual {
+			return "[OTH*]", ansiBold + ansiWhite
+		}
+		return "[OTH ]", ansiMuted
+	default:
+		return "[auto]", ansiMuted
+	}
+}
+
 func renderHostPickerModal(sb *strings.Builder, a *AppState, w, h int) {
-	boxW := minInt(w-6, 70)
-	if boxW < 42 {
-		boxW = 42
+	boxW := minInt(w-4, 78)
+	if boxW < 46 {
+		boxW = 46
 	}
 	vis := minInt(14, maxInt(4, h-10))
 	if a.HostPickerIdx < a.HostPickerScroll {
@@ -3710,7 +4320,7 @@ func renderHostPickerModal(sb *strings.Builder, a *AppState, w, h int) {
 	if len(a.AvailableHosts) == 0 {
 		content = append(content, ansiMuted+"No named hosts found in DB."+ansiReset)
 	} else {
-		hostW := maxInt(10, boxW-35)
+		hostW := maxInt(10, boxW-43)
 		for r := 0; r < vis; r++ {
 			idx := a.HostPickerScroll + r
 			if idx >= len(a.AvailableHosts) {
@@ -3722,24 +4332,27 @@ func renderHostPickerModal(sb *strings.Builder, a *AppState, w, h int) {
 			if checked {
 				chk = "[✓]"
 			}
+			osBadge, osCol := hostOSBadge(hs.OSType, hs.OSSource)
 			meta := fmt.Sprintf("%4d ev · %3d find · %dC %dH", hs.Events, hs.Findings, hs.Critical, hs.High)
-			raw := fmt.Sprintf(" %s %s %s", chk, padRunes(hs.Host, hostW), meta)
 			if idx == a.HostPickerIdx {
-				content = append(content, ansiBgSel+padRunes("▸"+raw[1:], boxW-4)+ansiReset)
+				raw := fmt.Sprintf("▸%s %s %s %s", chk, padRunes(hs.Host, hostW), osBadge, meta)
+				content = append(content, ansiBgSel+padRunes(raw, boxW-4)+ansiReset)
 			} else if checked {
-				content = append(content, ansiGreen+padRunes(raw, boxW-4)+ansiReset)
+				raw := fmt.Sprintf(" %s %s ", chk, padRunes(hs.Host, hostW))
+				content = append(content, ansiGreen+raw+ansiReset+ansiBgBox+osCol+osBadge+ansiReset+ansiBgBox+ansiGreen+" "+meta+ansiReset)
 			} else {
-				content = append(content, padRunes(raw, boxW-4))
+				raw := fmt.Sprintf(" %s %s ", chk, padRunes(hs.Host, hostW))
+				content = append(content, raw+osCol+osBadge+ansiReset+ansiBgBox+" "+meta)
 			}
 		}
 	}
-	content = append(content, "", ansiMuted+"Space:toggle  a:all/clear  Enter:apply  Esc:cancel"+ansiReset)
+	content = append(content, "", ansiMuted+clipRunes("Space:focus  o:set OS (*=manual)  a:all/clear  Enter:apply  Esc:cancel", boxW-4)+ansiReset)
 
 	boxH := len(content) + 4
 	top := maxInt(2, (h-boxH)/2)
 	left := maxInt(2, (w-boxW)/2)
 	inner := boxW - 2
-	title := " Focus Hosts "
+	title := " Focus Hosts & OS "
 	dash := maxInt(0, inner-1-len([]rune(title)))
 
 	writeAt := func(row, col int, s string) {

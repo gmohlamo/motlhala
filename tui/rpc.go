@@ -39,6 +39,8 @@ type HostStat struct {
 	High      int    `json:"high"`
 	FirstSeen string `json:"first_seen"`
 	LastSeen  string `json:"last_seen"`
+	OSType    string `json:"os_type"`
+	OSSource  string `json:"os_source"`
 }
 
 type MitreRef struct {
@@ -86,6 +88,8 @@ type NetEnumSummary struct {
 	UniqueTargets    int `json:"unique_targets"`
 	InternalTargets  int `json:"internal_targets"`
 	InternetTargets  int `json:"internet_targets"`
+	LinuxKerberos    int `json:"linux_kerberos"`
+	LinuxADAlerts    int `json:"linux_ad_alerts"`
 }
 
 type NetEnumCategory struct {
@@ -114,6 +118,11 @@ type NetEnumItem struct {
 	EventID          int    `json:"event_id"`
 	TS               string `json:"ts"`
 	SourceHost       string `json:"source_host"`
+	User             string `json:"user"`
+	OriginOS         string `json:"origin_os"`
+	OriginOSSource   string `json:"origin_os_source"`
+	LinuxADAlert     bool   `json:"linux_ad_alert"`
+	AlertTag         string `json:"alert_tag"`
 	Kind             string `json:"kind"`
 	Category         string `json:"category"`
 	Protocol         string `json:"protocol"`
@@ -136,6 +145,77 @@ type NetEnumBreakdown struct {
 	Categories []NetEnumCategory `json:"categories"`
 	Targets    []NetEnumTarget   `json:"targets"`
 	Items      []NetEnumItem     `json:"items"`
+}
+
+type DBQuerySummary struct {
+	TotalQueries     int `json:"total_queries"`
+	TotalConcat      int `json:"total_concat"`
+	TotalInterpreter int `json:"total_interpreter"`
+	TotalSQLSyntax   int `json:"total_sql_syntax"`
+	TotalRCE         int `json:"total_rce"`
+	TotalWithCreds   int `json:"total_with_creds"`
+	UniqueTables     int `json:"unique_tables"`
+	UniqueDBs        int `json:"unique_dbs"`
+	UniqueDBHosts    int `json:"unique_db_hosts"`
+}
+
+type DBQueryCategory struct {
+	Key         string `json:"key"`
+	Label       string `json:"label"`
+	Count       int    `json:"count"`
+	ConcatCount int    `json:"concat_count"`
+	MaxSeverity string `json:"max_severity"`
+}
+
+type DBQueryTarget struct {
+	Target      string   `json:"target"`
+	Kind        string   `json:"kind"`
+	Engines     []string `json:"engines"`
+	Operations  []string `json:"operations"`
+	SourceHosts []string `json:"source_hosts"`
+	DBUsers     []string `json:"db_users"`
+	Creds       []string `json:"creds"`
+	HitCount    int      `json:"hit_count"`
+	ViaConcat   bool     `json:"via_concat"`
+	MaxSeverity string   `json:"max_severity"`
+	FirstSeen   string   `json:"first_seen"`
+	LastSeen    string   `json:"last_seen"`
+	EventIDs    []int    `json:"event_ids"`
+}
+
+type DBQueryItem struct {
+	EventID            int      `json:"event_id"`
+	EventIDs           []int    `json:"event_ids"`
+	TS                 string   `json:"ts"`
+	Host               string   `json:"host"`
+	User               string   `json:"user"`
+	Engine             string   `json:"engine"`
+	Interpreter        string   `json:"interpreter"`
+	Category           string   `json:"category"`
+	Operation          string   `json:"operation"`
+	DetectVia          string   `json:"detect_via"`
+	DBHost             string   `json:"db_host"`
+	DBPort             string   `json:"db_port"`
+	DBName             string   `json:"db_name"`
+	DBUser             string   `json:"db_user"`
+	DBCreds            []string `json:"db_creds"`
+	Tables             []string `json:"tables"`
+	IsConcatenated     bool     `json:"is_concatenated"`
+	ConcatMethod       string   `json:"concat_method"`
+	FragmentCount      int      `json:"fragment_count"`
+	FromDecoded        bool     `json:"from_decoded"`
+	Severity           string   `json:"severity"`
+	Verified           bool     `json:"verified"`
+	MitreTechniques    string   `json:"mitre_techniques"`
+	Snippet            string   `json:"snippet"`
+	ReconstructedQuery string   `json:"reconstructed_query"`
+}
+
+type DBQueryBreakdown struct {
+	Summary    DBQuerySummary    `json:"summary"`
+	Categories []DBQueryCategory `json:"categories"`
+	Targets    []DBQueryTarget   `json:"targets"`
+	Items      []DBQueryItem     `json:"items"`
 }
 
 type EventListItem struct {
@@ -486,6 +566,18 @@ func (c *RPCClient) ListHosts() ([]HostStat, error) {
 	return hs, err
 }
 
+func (c *RPCClient) SetHostOS(host, osType string, includeNoise bool) ([]HostStat, error) {
+	var res struct {
+		Hosts []HostStat `json:"hosts"`
+	}
+	err := c.callInto("set_host_os", map[string]any{
+		"host":          host,
+		"os_type":       osType,
+		"include_noise": includeNoise,
+	}, &res)
+	return res.Hosts, err
+}
+
 func (c *RPCClient) Summary(hosts []string) (GraphSummary, error) {
 	var params map[string]any
 	if len(hosts) > 0 {
@@ -597,6 +689,19 @@ func (c *RPCClient) ConnectionsEnum(hosts []string, includeNoise, verifiedOnly b
 	}
 	var out NetEnumBreakdown
 	err := c.callInto("connections_enum", params, &out)
+	return out, err
+}
+
+func (c *RPCClient) DBQueries(hosts []string, includeNoise, verifiedOnly bool) (DBQueryBreakdown, error) {
+	params := map[string]any{
+		"include_noise": includeNoise,
+		"verified_only": verifiedOnly,
+	}
+	if len(hosts) > 0 {
+		params["hosts"] = hosts
+	}
+	var out DBQueryBreakdown
+	err := c.callInto("db_queries", params, &out)
 	return out, err
 }
 

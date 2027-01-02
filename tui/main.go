@@ -26,6 +26,7 @@ const (
 	cmdFindPaths
 	cmdMitreBreakdown
 	cmdNetEnum
+	cmdDBQueries
 )
 
 type rpcCmd struct {
@@ -64,6 +65,7 @@ const (
 	resPaths
 	resMitreBreakdown
 	resNetEnum
+	resDBQueries
 )
 
 type rpcResult struct {
@@ -98,6 +100,9 @@ type rpcResult struct {
 
 	// resNetEnum
 	netEnum NetEnumBreakdown
+
+	// resDBQueries
+	dbQueries DBQueryBreakdown
 
 	err error
 }
@@ -300,6 +305,20 @@ func (a *AppState) requestNetEnumRefresh(q *rpcQueues) {
 		enqueueCmd(q.cmdReqCh, rpcCmd{
 			kind:         cmdNetEnum,
 			seq:          a.netEnumSeq,
+			hosts:        append([]string(nil), a.FocusHosts...),
+			includeNoise: a.ShowNoise,
+			verifiedOnly: a.VerifiedOnly,
+		})
+	}
+}
+
+func (a *AppState) requestDBQueriesRefresh(q *rpcQueues) {
+	a.dbQueriesSeq++
+	a.LoadingDBQueries = true
+	if q != nil {
+		enqueueCmd(q.cmdReqCh, rpcCmd{
+			kind:         cmdDBQueries,
+			seq:          a.dbQueriesSeq,
 			hosts:        append([]string(nil), a.FocusHosts...),
 			includeNoise: a.ShowNoise,
 			verifiedOnly: a.VerifiedOnly,
@@ -786,20 +805,55 @@ func (a *AppState) commitVisualRangeToPins() int {
 	return len(ids)
 }
 
+func collectMitreIDs(ev EventListItem, findings []EventFindingDetail) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(raw string) {
+		id := strings.ToUpper(strings.TrimSpace(raw))
+		if id != "" && id != "NONE" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	for _, mr := range ev.MitreAttack {
+		add(mr.ID)
+	}
+	if len(out) == 0 && ev.MitreTechniques != "" {
+		for _, tok := range strings.FieldsFunc(ev.MitreTechniques, func(r rune) bool {
+			return r == ',' || r == ';' || r == ' '
+		}) {
+			if strings.HasPrefix(strings.ToUpper(tok), "T1") {
+				add(tok)
+			}
+		}
+	}
+	if len(out) == 0 && len(findings) > 0 {
+		for _, f := range findings {
+			for _, mr := range f.MitreAttack {
+				add(mr.ID)
+			}
+		}
+	}
+	return out
+}
+
 func (a *AppState) openEditEventModal(rpc *RPCClient, eventID int, returnDetail bool) {
 	if eventID <= 0 {
 		return
 	}
 	var ev EventListItem
+	var detFindings []EventFindingDetail
 	found := false
 	if rpc != nil {
 		if det, err := rpc.EventDetail(eventID); err == nil && det != nil {
 			ev = det.Event
+			detFindings = det.Findings
 			found = true
 		}
 	}
 	if !found && a.EventDetail != nil && a.EventDetail.Event.ID == eventID {
 		ev = a.EventDetail.Event
+		detFindings = a.EventDetail.Findings
 		found = true
 	}
 	if !found {
@@ -833,6 +887,21 @@ func (a *AppState) openEditEventModal(rpc *RPCClient, eventID int, returnDetail 
 	if ev.File != "" {
 		loc = fmt.Sprintf("%s:%d", filepath.Base(ev.File), ev.LineNo)
 	}
+	var defIDs []string
+	if strings.TrimSpace(ev.MitreOverride) == "" {
+		defIDs = collectMitreIDs(ev, detFindings)
+	} else {
+		seen := make(map[string]bool)
+		for _, f := range detFindings {
+			for _, mr := range f.MitreAttack {
+				id := strings.ToUpper(strings.TrimSpace(mr.ID))
+				if id != "" && !seen[id] {
+					seen[id] = true
+					defIDs = append(defIDs, id)
+				}
+			}
+		}
+	}
 	a.EditEventID = eventID
 	a.EditEventIDs = nil
 	a.EditEventHost = ev.Host
@@ -843,6 +912,7 @@ func (a *AppState) openEditEventModal(rpc *RPCClient, eventID int, returnDetail 
 	a.EditEventSevIdx = sevIdx
 	a.EditEventVerified = ev.Verified
 	a.EditEventMitre = ev.MitreOverride
+	a.EditEventDefaultMitre = strings.Join(defIDs, ", ")
 	a.EditEventNotes = ev.Notes
 	a.EditEventNotesCursor = len([]rune(ev.Notes))
 	a.EditEventReturnDetail = returnDetail
@@ -861,21 +931,70 @@ func (a *AppState) openMitrePickerModal(rpc *RPCClient, eventID int, returnDetai
 		}
 		a.MitreCatalog = cat
 	}
-	checks := make(map[string]bool)
-	existing := ""
+	var ev EventListItem
+	var detFindings []EventFindingDetail
+	found := false
 	if a.EventDetail != nil && a.EventDetail.Event.ID == eventID {
-		existing = a.EventDetail.Event.MitreOverride
-	} else {
+		ev = a.EventDetail.Event
+		detFindings = a.EventDetail.Findings
+		found = true
+	} else if rpc != nil {
+		if det, err := rpc.EventDetail(eventID); err == nil && det != nil {
+			ev = det.Event
+			detFindings = det.Findings
+			found = true
+		}
+	}
+	if !found {
 		for _, item := range a.Events {
 			if item.ID == eventID {
-				existing = item.MitreOverride
+				ev = item
+				found = true
 				break
 			}
 		}
 	}
-	for _, tok := range strings.Split(existing, ",") {
-		if c := strings.ToUpper(strings.TrimSpace(tok)); c != "" {
-			checks[c] = true
+	if !found && a.Leadup != nil {
+		for _, st := range a.Leadup.Steps {
+			if st.EventID == eventID {
+				ev = EventListItem{
+					ID:              st.EventID,
+					MitreOverride:   st.MitreOverride,
+					MitreTechniques: st.MitreTechniques,
+					MitreAttack:     st.MitreAttack,
+				}
+				found = true
+				break
+			}
+		}
+	}
+	checks := make(map[string]bool)
+	origAuto := make(map[string]bool)
+	existing := strings.TrimSpace(ev.MitreOverride)
+	curLabel := "none"
+	dirty := false
+	if strings.EqualFold(existing, "NONE") {
+		curLabel = "NONE (cleared)"
+		dirty = true
+	} else if existing != "" {
+		var ids []string
+		for _, tok := range strings.Split(existing, ",") {
+			if c := strings.ToUpper(strings.TrimSpace(tok)); c != "" {
+				checks[c] = true
+				ids = append(ids, c)
+			}
+		}
+		if len(ids) > 0 {
+			curLabel = "manual: " + strings.Join(ids, ", ")
+		}
+	} else {
+		autoIDs := collectMitreIDs(ev, detFindings)
+		for _, id := range autoIDs {
+			checks[id] = true
+			origAuto[id] = true
+		}
+		if len(autoIDs) > 0 {
+			curLabel = "auto: " + strings.Join(autoIDs, ", ")
 		}
 	}
 	a.MitrePickerEventID = eventID
@@ -884,6 +1003,10 @@ func (a *AppState) openMitrePickerModal(rpc *RPCClient, eventID int, returnDetai
 	a.MitrePickerIdx = 0
 	a.MitrePickerScroll = 0
 	a.MitrePickerChecks = checks
+	a.MitrePickerOrigAuto = origAuto
+	a.MitrePickerCurrentLabel = curLabel
+	a.MitrePickerHadInitial = len(checks) > 0
+	a.MitrePickerDirty = dirty
 	a.MitrePickerReturnDetail = returnDetail
 	a.MitrePickerReturnEdit = false
 	a.Modal = &ModalState{
@@ -904,13 +1027,82 @@ func (a *AppState) openBulkMitrePickerModal(rpc *RPCClient, eventIDs []int) {
 		}
 		a.MitreCatalog = cat
 	}
+	checks := make(map[string]bool)
+	origAuto := make(map[string]bool)
+	var appliedOrder []string
+	seenApplied := make(map[string]bool)
+	addApplied := func(id string, isAuto bool) {
+		up := strings.ToUpper(strings.TrimSpace(id))
+		if up == "" || up == "NONE" {
+			return
+		}
+		checks[up] = true
+		if isAuto {
+			origAuto[up] = true
+		}
+		if !seenApplied[up] {
+			seenApplied[up] = true
+			appliedOrder = append(appliedOrder, up)
+		}
+	}
+	evByID := make(map[int]EventListItem, len(a.Events))
+	for _, it := range a.Events {
+		evByID[it.ID] = it
+	}
+	if a.Leadup != nil {
+		for _, st := range a.Leadup.Steps {
+			if _, ok := evByID[st.EventID]; !ok {
+				evByID[st.EventID] = EventListItem{
+					ID:              st.EventID,
+					MitreOverride:   st.MitreOverride,
+					MitreTechniques: st.MitreTechniques,
+					MitreAttack:     st.MitreAttack,
+				}
+			}
+		}
+	}
+	fetched := 0
+	for _, eid := range eventIDs {
+		ev, ok := evByID[eid]
+		if !ok && rpc != nil && fetched < 25 {
+			fetched++
+			if det, err := rpc.EventDetail(eid); err == nil && det != nil {
+				ev = det.Event
+				ok = true
+			}
+		}
+		if !ok {
+			continue
+		}
+		ov := strings.TrimSpace(ev.MitreOverride)
+		if strings.EqualFold(ov, "NONE") {
+			continue
+		}
+		if ov != "" {
+			for _, tok := range strings.Split(ov, ",") {
+				addApplied(tok, false)
+			}
+		} else {
+			for _, id := range collectMitreIDs(ev, nil) {
+				addApplied(id, true)
+			}
+		}
+	}
+	curLabel := "none"
+	if len(appliedOrder) > 0 {
+		curLabel = "applied: " + strings.Join(appliedOrder, ", ")
+	}
 	a.VisualSelectActive = false
 	a.MitrePickerEventID = 0
 	a.MitrePickerEventIDs = append([]int(nil), eventIDs...)
 	a.MitrePickerQuery = ""
 	a.MitrePickerIdx = 0
 	a.MitrePickerScroll = 0
-	a.MitrePickerChecks = make(map[string]bool)
+	a.MitrePickerChecks = checks
+	a.MitrePickerOrigAuto = origAuto
+	a.MitrePickerCurrentLabel = curLabel
+	a.MitrePickerHadInitial = len(checks) > 0
+	a.MitrePickerDirty = false
 	a.MitrePickerReturnDetail = false
 	a.MitrePickerReturnEdit = false
 	a.Modal = &ModalState{
@@ -940,6 +1132,7 @@ func (a *AppState) toggleNoiseForSelection(rpc *RPCClient, q *rpcQueues) {
 		a.requestRefresh(q, 0)
 		a.requestMitreRefresh(q)
 		a.requestNetEnumRefresh(q)
+		a.requestDBQueriesRefresh(q)
 		return
 	}
 	evID := ids[0]
@@ -971,6 +1164,7 @@ func (a *AppState) toggleNoiseForSelection(rpc *RPCClient, q *rpcQueues) {
 	a.requestRefresh(q, 0)
 	a.requestMitreRefresh(q)
 	a.requestNetEnumRefresh(q)
+	a.requestDBQueriesRefresh(q)
 }
 
 func (a *AppState) toggleVerifiedForSelection(rpc *RPCClient, q *rpcQueues) {
@@ -994,6 +1188,7 @@ func (a *AppState) toggleVerifiedForSelection(rpc *RPCClient, q *rpcQueues) {
 		a.requestRefresh(q, 0)
 		a.requestMitreRefresh(q)
 		a.requestNetEnumRefresh(q)
+		a.requestDBQueriesRefresh(q)
 		return
 	}
 	evID := ids[0]
@@ -1004,6 +1199,11 @@ func (a *AppState) toggleVerifiedForSelection(rpc *RPCClient, q *rpcQueues) {
 		items := a.filteredNetEnumItems()
 		if a.NetItemIdx >= 0 && a.NetItemIdx < len(items) {
 			curVer = items[a.NetItemIdx].Verified
+		}
+	} else if a.ActiveView == ViewDBQueries && a.FocusPane == PaneDBItems && !a.DBTargetMode {
+		items := a.filteredDBQueryItems()
+		if a.DBItemIdx >= 0 && a.DBItemIdx < len(items) {
+			curVer = items[a.DBItemIdx].Verified
 		}
 	} else if len(a.Events) > 0 && a.SelectedEventIdx >= 0 && a.SelectedEventIdx < len(a.Events) {
 		curVer = a.Events[a.SelectedEventIdx].Verified
@@ -1023,6 +1223,7 @@ func (a *AppState) toggleVerifiedForSelection(rpc *RPCClient, q *rpcQueues) {
 	a.requestRefresh(q, 0)
 	a.requestMitreRefresh(q)
 	a.requestNetEnumRefresh(q)
+	a.requestDBQueriesRefresh(q)
 }
 
 func (a *AppState) openRebuildModal(rpc *RPCClient) {
@@ -1051,6 +1252,22 @@ func (a *AppState) openRebuildModal(rpc *RPCClient) {
 	a.Modal = &ModalState{
 		Kind:  ModalRebuildFiles,
 		Title: "Rebuild & Export Files",
+	}
+}
+
+func nextHostOSCycle(curOS, curSource string) string {
+	if !strings.EqualFold(curSource, "manual") {
+		return "linux"
+	}
+	switch strings.ToLower(strings.TrimSpace(curOS)) {
+	case "linux":
+		return "windows"
+	case "windows":
+		return "macos"
+	case "macos":
+		return "other"
+	default:
+		return ""
 	}
 }
 
@@ -1254,13 +1471,35 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				a.openMitrePickerModal(rpc, a.EditEventID, a.EditEventReturnDetail)
 			}
 			a.MitrePickerReturnEdit = true
-			checks := make(map[string]bool)
-			for _, tok := range strings.Split(a.EditEventMitre, ",") {
-				if c := strings.ToUpper(strings.TrimSpace(tok)); c != "" {
-					checks[c] = true
+			ov := strings.TrimSpace(a.EditEventMitre)
+			if strings.EqualFold(ov, "NONE") {
+				a.MitrePickerChecks = make(map[string]bool)
+				a.MitrePickerCurrentLabel = "NONE (cleared)"
+				a.MitrePickerDirty = true
+			} else if ov != "" {
+				checks := make(map[string]bool)
+				for _, tok := range strings.Split(ov, ",") {
+					if c := strings.ToUpper(strings.TrimSpace(tok)); c != "" {
+						checks[c] = true
+					}
 				}
+				a.MitrePickerChecks = checks
+				a.MitrePickerHadInitial = len(checks) > 0
+			} else if !isBulk && strings.TrimSpace(a.EditEventDefaultMitre) != "" {
+				checks := make(map[string]bool)
+				origAuto := make(map[string]bool)
+				for _, tok := range strings.Split(a.EditEventDefaultMitre, ",") {
+					if c := strings.ToUpper(strings.TrimSpace(tok)); c != "" {
+						checks[c] = true
+						origAuto[c] = true
+					}
+				}
+				a.MitrePickerChecks = checks
+				a.MitrePickerOrigAuto = origAuto
+				a.MitrePickerCurrentLabel = "auto: " + a.EditEventDefaultMitre
+				a.MitrePickerHadInitial = len(checks) > 0
+				a.MitrePickerDirty = false
 			}
-			a.MitrePickerChecks = checks
 		}
 		if ke.Kind == KeyEsc {
 			closeEdit()
@@ -1440,7 +1679,12 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				} else {
 					a.MitrePickerChecks[id] = true
 				}
+				a.MitrePickerDirty = true
 			}
+		case KeyCtrlK:
+			a.MitrePickerChecks = make(map[string]bool)
+			a.MitrePickerDirty = true
+			a.StatusMsg = "Cleared all selected markings — Enter removes all, or pick replacements"
 		case KeyCtrlX:
 			if a.MitrePickerReturnEdit {
 				a.EditEventMitre = ""
@@ -1468,6 +1712,7 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				a.requestRefresh(q, 0)
 				a.requestMitreRefresh(q)
 				a.requestNetEnumRefresh(q)
+				a.requestDBQueriesRefresh(q)
 				return
 			}
 			det, err := rpc.UpdateEventMitre(a.MitrePickerEventID, "")
@@ -1483,6 +1728,7 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			a.requestRefresh(q, 0)
 			a.requestMitreRefresh(q)
 			a.requestNetEnumRefresh(q)
+			a.requestDBQueriesRefresh(q)
 			if a.MitrePickerReturnDetail && a.EventDetail != nil {
 				a.Modal = &ModalState{Kind: ModalEventDetail, Title: fmt.Sprintf("Event #%d Detail", a.EventDetail.Event.ID)}
 			} else {
@@ -1495,14 +1741,20 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 					picked = append(picked, it.ID)
 				}
 			}
-			if len(picked) == 0 && len(items) > 0 && a.MitrePickerIdx >= 0 && a.MitrePickerIdx < len(items) {
-				picked = []string{items[a.MitrePickerIdx].ID}
-			}
+			ovStr := ""
 			if len(picked) == 0 {
+				if a.MitrePickerDirty && (a.MitrePickerHadInitial || len(a.MitrePickerEventIDs) > 0 || a.MitrePickerReturnEdit) {
+					ovStr = "NONE"
+				} else if len(items) > 0 && a.MitrePickerIdx >= 0 && a.MitrePickerIdx < len(items) {
+					ovStr = items[a.MitrePickerIdx].ID
+				}
+			} else {
+				ovStr = strings.Join(picked, ",")
+			}
+			if ovStr == "" {
 				a.StatusMsg = "No matching MITRE ATT&CK technique selected"
 				return
 			}
-			ovStr := strings.Join(picked, ",")
 			if a.MitrePickerReturnEdit {
 				a.EditEventMitre = ovStr
 				a.EditEventMitreAction = 1
@@ -1512,7 +1764,11 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 					a.EditEventVerified = true
 				}
 				a.MitrePickerReturnEdit = false
-				a.StatusMsg = fmt.Sprintf("Staged marker -> %s (press Enter to save)", ovStr)
+				if ovStr == "NONE" {
+					a.StatusMsg = "Staged clearing all markings (press Enter to save)"
+				} else {
+					a.StatusMsg = fmt.Sprintf("Staged marker -> %s (press Enter to save)", ovStr)
+				}
 				a.reopenEditEventModal()
 				return
 			}
@@ -1526,7 +1782,11 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 					a.StatusMsg = "Bulk marker error: " + err.Error()
 					return
 				}
-				a.StatusMsg = fmt.Sprintf("Updated %d event(s) marker -> %s", len(a.MitrePickerEventIDs), ovStr)
+				if ovStr == "NONE" {
+					a.StatusMsg = fmt.Sprintf("Cleared all markings on %d event(s)", len(a.MitrePickerEventIDs))
+				} else {
+					a.StatusMsg = fmt.Sprintf("Updated %d event(s) marker -> %s", len(a.MitrePickerEventIDs), ovStr)
+				}
 				a.PinnedEvents = make(map[int]bool)
 				a.MitrePickerEventIDs = nil
 				a.Modal = nil
@@ -1534,6 +1794,7 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				a.requestRefresh(q, 0)
 				a.requestMitreRefresh(q)
 				a.requestNetEnumRefresh(q)
+				a.requestDBQueriesRefresh(q)
 				return
 			}
 			det, err := rpc.UpdateEventMitre(a.MitrePickerEventID, ovStr)
@@ -1544,10 +1805,16 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			if det != nil {
 				a.EventDetail = det
 			}
-			a.StatusMsg = fmt.Sprintf("Updated Event #%d marker -> %s", a.MitrePickerEventID, ovStr)
+			if ovStr == "NONE" {
+				a.StatusMsg = fmt.Sprintf("Cleared all markings on Event #%d (verified)", a.MitrePickerEventID)
+			} else {
+				a.StatusMsg = fmt.Sprintf("Updated Event #%d marker -> %s", a.MitrePickerEventID, ovStr)
+			}
 			a.requestEventsRefresh(q, a.MitrePickerEventID)
 			a.requestRefresh(q, 0)
 			a.requestMitreRefresh(q)
+			a.requestNetEnumRefresh(q)
+			a.requestDBQueriesRefresh(q)
 			if a.MitrePickerReturnDetail && a.EventDetail != nil {
 				a.Modal = &ModalState{Kind: ModalEventDetail, Title: fmt.Sprintf("Event #%d Detail", a.EventDetail.Event.ID)}
 			} else {
@@ -2014,6 +2281,38 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 						a.HostPickerDraft[key] = true
 					}
 				}
+			case 'o':
+				if a.HostPickerIdx >= 0 && a.HostPickerIdx < len(a.AvailableHosts) {
+					hs := &a.AvailableHosts[a.HostPickerIdx]
+					nextOS := nextHostOSCycle(hs.OSType, hs.OSSource)
+					if rpc != nil {
+						hosts, err := rpc.SetHostOS(hs.Host, nextOS, a.ShowNoise)
+						if err != nil {
+							a.StatusMsg = "Set host OS error: " + err.Error()
+						} else {
+							hostName := hs.Host
+							a.AvailableHosts = hosts
+							if a.HostPickerIdx >= len(a.AvailableHosts) && len(a.AvailableHosts) > 0 {
+								a.HostPickerIdx = len(a.AvailableHosts) - 1
+							}
+							if nextOS == "" {
+								a.StatusMsg = fmt.Sprintf("Host %s OS -> auto-detect", hostName)
+							} else {
+								a.StatusMsg = fmt.Sprintf("Host %s OS -> %s (manual)", hostName, strings.ToUpper(nextOS))
+							}
+							a.requestNetEnumRefresh(q)
+						}
+					} else {
+						hs.OSType = nextOS
+						if nextOS == "" {
+							hs.OSSource = ""
+							a.StatusMsg = fmt.Sprintf("Host %s OS -> auto-detect", hs.Host)
+						} else {
+							hs.OSSource = "manual"
+							a.StatusMsg = fmt.Sprintf("Host %s OS -> %s (manual)", hs.Host, strings.ToUpper(nextOS))
+						}
+					}
+				}
 			case 'a':
 				a.HostPickerDraft = make(map[string]bool)
 			}
@@ -2038,6 +2337,7 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			a.requestRefresh(q, 0)
 			a.requestMitreRefresh(q)
 			a.requestNetEnumRefresh(q)
+			a.requestDBQueriesRefresh(q)
 		}
 		return
 	}
@@ -2062,6 +2362,7 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 					a.requestRefresh(q, 0)
 					a.requestMitreRefresh(q)
 					a.requestNetEnumRefresh(q)
+					a.requestDBQueriesRefresh(q)
 				}
 				return
 			}
@@ -2379,6 +2680,7 @@ func (a *AppState) submitModal(rpc *RPCClient, q *rpcQueues) {
 			a.requestRefresh(q, 0)
 			a.requestMitreRefresh(q)
 			a.requestNetEnumRefresh(q)
+			a.requestDBQueriesRefresh(q)
 			return
 		}
 		statusVal := editStatusOptions[minInt(maxInt(0, a.EditEventStatusIdx), len(editStatusOptions)-1)].key
@@ -2403,6 +2705,7 @@ func (a *AppState) submitModal(rpc *RPCClient, q *rpcQueues) {
 		a.requestRefresh(q, 0)
 		a.requestMitreRefresh(q)
 		a.requestNetEnumRefresh(q)
+		a.requestDBQueriesRefresh(q)
 	case ModalExport:
 		format, outPath := strings.ToLower(field(0)), field(1)
 		if format == "" {
@@ -2443,6 +2746,14 @@ func (a *AppState) cyclePane(dir int) {
 			a.FocusPane = PaneNetItems
 		} else {
 			a.FocusPane = PaneNetCats
+		}
+		return
+	}
+	if a.ActiveView == ViewDBQueries {
+		if a.FocusPane == PaneDBCats {
+			a.FocusPane = PaneDBItems
+		} else {
+			a.FocusPane = PaneDBCats
 		}
 		return
 	}
@@ -2514,6 +2825,28 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			items := a.filteredNetEnumItems()
 			if len(items) > 0 && a.NetItemIdx >= 0 && a.NetItemIdx < len(items) {
 				a.openEventDetailModal(rpc, items[a.NetItemIdx].EventID)
+			}
+			return
+		}
+		if a.ActiveView == ViewDBQueries {
+			if a.FocusPane == PaneDBCats {
+				a.FocusPane = PaneDBItems
+				return
+			}
+			if a.DBTargetMode {
+				if len(a.DBQueries.Targets) > 0 && a.DBTargetIdx >= 0 && a.DBTargetIdx < len(a.DBQueries.Targets) {
+					tg := a.DBQueries.Targets[a.DBTargetIdx]
+					a.EventQuery = tg.Target
+					a.ActiveView = ViewEvents
+					a.FocusPane = PaneEventList
+					a.StatusMsg = "Filtered Events by DB target: " + tg.Target
+					a.requestEventsRefresh(q, 0)
+				}
+				return
+			}
+			items := a.filteredDBQueryItems()
+			if len(items) > 0 && a.DBItemIdx >= 0 && a.DBItemIdx < len(items) {
+				a.openEventDetailModal(rpc, items[a.DBItemIdx].EventID)
 			}
 			return
 		}
@@ -2602,6 +2935,44 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 					a.requestNetEnumRefresh(q)
 				}
 			}
+		case '5':
+			if a.ActiveView == ViewDBQueries {
+				a.cyclePane(1)
+			} else {
+				a.ActiveView = ViewDBQueries
+				a.FocusPane = PaneDBCats
+				if len(a.DBQueries.Items) == 0 && !a.LoadingDBQueries {
+					a.requestDBQueriesRefresh(q)
+				}
+			}
+		case 'K':
+			if a.ActiveView == ViewDBQueries {
+				a.DBConcatOnly = !a.DBConcatOnly
+				a.DBItemIdx = 0
+				a.DBItemScroll = 0
+				if a.DBConcatOnly {
+					a.StatusMsg = "DB Queries: showing concatenated/reconstructed queries only"
+				} else {
+					a.StatusMsg = "DB Queries: showing all SQL & DB client activity"
+				}
+			} else if a.ActiveView == ViewNetEnum {
+				a.NetLinuxADOnly = !a.NetLinuxADOnly
+				a.NetItemIdx = 0
+				a.NetItemScroll = 0
+				if a.NetLinuxADOnly {
+					a.StatusMsg = "Conn & Enum: showing Linux→AD/Kerberos alerts only"
+				} else {
+					a.StatusMsg = "Conn & Enum: showing all activity"
+				}
+			}
+		case 'y':
+			if a.ActiveView == ViewDBQueries && !a.DBTargetMode {
+				items := a.filteredDBQueryItems()
+				if len(items) > 0 && a.DBItemIdx >= 0 && a.DBItemIdx < len(items) {
+					sel := items[a.DBItemIdx]
+					a.yankTextToClipboard("Reconstructed SQL", sel.ReconstructedQuery)
+				}
+			}
 		case 'L':
 			if a.ActiveView == ViewNetEnum {
 				a.NetLoopsOnly = !a.NetLoopsOnly
@@ -2681,6 +3052,23 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 						}
 					}
 				}
+			} else if a.ActiveView == ViewDBQueries && a.FocusPane == PaneDBItems && !a.DBTargetMode {
+				items := a.filteredDBQueryItems()
+				if len(items) > 0 && a.DBItemIdx >= 0 && a.DBItemIdx < len(items) {
+					evID := items[a.DBItemIdx].EventID
+					if evID > 0 {
+						if a.PinnedEvents == nil {
+							a.PinnedEvents = make(map[int]bool)
+						}
+						if a.PinnedEvents[evID] {
+							delete(a.PinnedEvents, evID)
+							a.StatusMsg = fmt.Sprintf("Unpinned event #%d (%d pinned)", evID, len(a.PinnedEvents))
+						} else {
+							a.PinnedEvents[evID] = true
+							a.StatusMsg = fmt.Sprintf("Pinned event #%d (%d pinned) — press x to extract", evID, len(a.PinnedEvents))
+						}
+					}
+				}
 			} else if a.ActiveView == ViewEvents {
 				evID := 0
 				if a.FocusPane == PaneLeadup && a.Leadup != nil && a.LeadupSelIdx >= 0 && a.LeadupSelIdx < len(a.Leadup.Steps) {
@@ -2703,13 +3091,16 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			}
 		case 's':
 			if (a.ActiveView == ViewEvents && (a.FocusPane == PaneEventList || a.FocusPane == PaneLeadup)) ||
-				(a.ActiveView == ViewNetEnum && a.FocusPane == PaneNetItems && !a.NetTargetMode) {
+				(a.ActiveView == ViewNetEnum && a.FocusPane == PaneNetItems && !a.NetTargetMode) ||
+				(a.ActiveView == ViewDBQueries && a.FocusPane == PaneDBItems && !a.DBTargetMode) {
 				if !a.VisualSelectActive {
 					anchor := a.SelectedEventIdx
 					if a.FocusPane == PaneLeadup {
 						anchor = a.LeadupSelIdx
 					} else if a.FocusPane == PaneNetItems {
 						anchor = a.NetItemIdx
+					} else if a.FocusPane == PaneDBItems {
+						anchor = a.DBItemIdx
 					}
 					a.VisualSelectActive = true
 					a.VisualAnchorIdx = anchor
@@ -2721,11 +3112,17 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				}
 			}
 		case 'A':
-			if a.ActiveView == ViewEvents || (a.ActiveView == ViewNetEnum && !a.NetTargetMode) {
+			if a.ActiveView == ViewEvents || (a.ActiveView == ViewNetEnum && !a.NetTargetMode) || (a.ActiveView == ViewDBQueries && !a.DBTargetMode) {
 				a.VisualSelectActive = false
 				var rowIDs []int
 				if a.ActiveView == ViewNetEnum {
 					for _, it := range a.filteredNetEnumItems() {
+						if it.EventID > 0 {
+							rowIDs = append(rowIDs, it.EventID)
+						}
+					}
+				} else if a.ActiveView == ViewDBQueries {
+					for _, it := range a.filteredDBQueryItems() {
 						if it.EventID > 0 {
 							rowIDs = append(rowIDs, it.EventID)
 						}
@@ -2762,7 +3159,7 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				}
 			}
 		case 'c':
-			if a.ActiveView == ViewEvents || a.ActiveView == ViewNetEnum {
+			if a.ActiveView == ViewEvents || a.ActiveView == ViewNetEnum || a.ActiveView == ViewDBQueries {
 				a.PinnedEvents = make(map[int]bool)
 				a.VisualSelectActive = false
 				a.StatusMsg = "Cleared pinned events & selection"
@@ -2818,6 +3215,7 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			a.requestRefresh(q, keepNode)
 			a.requestMitreRefresh(q)
 			a.requestNetEnumRefresh(q)
+			a.requestDBQueriesRefresh(q)
 		case 'x':
 			if a.VisualSelectActive {
 				a.commitVisualRangeToPins()
@@ -2830,11 +3228,11 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 		case 'R':
 			a.openRebuildModal(rpc)
 		case 'N':
-			if a.ActiveView == ViewEvents || a.ActiveView == ViewNetEnum {
+			if a.ActiveView == ViewEvents || a.ActiveView == ViewNetEnum || a.ActiveView == ViewDBQueries {
 				a.toggleNoiseForSelection(rpc, q)
 			}
 		case 'V':
-			if a.ActiveView == ViewEvents || a.ActiveView == ViewNetEnum {
+			if a.ActiveView == ViewEvents || a.ActiveView == ViewNetEnum || a.ActiveView == ViewDBQueries {
 				a.ShowNoise = !a.ShowNoise
 				if a.ShowNoise {
 					a.StatusMsg = "Showing noise events"
@@ -2844,9 +3242,10 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				a.requestEventsRefresh(q, 0)
 				a.requestSelectedLeadup(q)
 				a.requestNetEnumRefresh(q)
+				a.requestDBQueriesRefresh(q)
 			}
 		case 'U':
-			if a.ActiveView == ViewEvents || a.ActiveView == ViewNetEnum {
+			if a.ActiveView == ViewEvents || a.ActiveView == ViewNetEnum || a.ActiveView == ViewDBQueries {
 				a.VerifiedOnly = !a.VerifiedOnly
 				if a.VerifiedOnly {
 					a.StatusMsg = "Showing verified events only"
@@ -2855,9 +3254,24 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				}
 				a.requestEventsRefresh(q, 0)
 				a.requestNetEnumRefresh(q)
+				a.requestDBQueriesRefresh(q)
 			}
 		case 'o':
-			if a.ActiveView == ViewNetEnum {
+			if a.ActiveView == ViewDBQueries {
+				if a.DBTargetMode {
+					if len(a.DBQueries.Targets) > 0 && a.DBTargetIdx >= 0 && a.DBTargetIdx < len(a.DBQueries.Targets) {
+						eids := a.DBQueries.Targets[a.DBTargetIdx].EventIDs
+						if len(eids) > 0 {
+							a.openEventDetailModal(rpc, eids[0])
+						}
+					}
+				} else {
+					items := a.filteredDBQueryItems()
+					if len(items) > 0 && a.DBItemIdx >= 0 && a.DBItemIdx < len(items) {
+						a.openEventDetailModal(rpc, items[a.DBItemIdx].EventID)
+					}
+				}
+			} else if a.ActiveView == ViewNetEnum {
 				if a.NetTargetMode {
 					if len(a.NetEnum.Targets) > 0 && a.NetTargetIdx >= 0 && a.NetTargetIdx < len(a.NetEnum.Targets) {
 						eids := a.NetEnum.Targets[a.NetTargetIdx].EventIDs
@@ -2883,7 +3297,7 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				}
 			}
 		case 'm':
-			if a.ActiveView == ViewEvents || (a.ActiveView == ViewNetEnum && !a.NetTargetMode) {
+			if a.ActiveView == ViewEvents || (a.ActiveView == ViewNetEnum && !a.NetTargetMode) || (a.ActiveView == ViewDBQueries && !a.DBTargetMode) {
 				ids := a.selectedEventIDsForAction()
 				if len(ids) > 1 {
 					a.openBulkMitrePickerModal(rpc, ids)
@@ -2959,7 +3373,7 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				}
 			}
 		case 'e':
-			if a.ActiveView == ViewEvents || (a.ActiveView == ViewNetEnum && !a.NetTargetMode) {
+			if a.ActiveView == ViewEvents || (a.ActiveView == ViewNetEnum && !a.NetTargetMode) || (a.ActiveView == ViewDBQueries && !a.DBTargetMode) {
 				ids := a.selectedEventIDsForAction()
 				if len(ids) > 1 {
 					a.openBulkEditEventModal(ids)
@@ -2982,7 +3396,7 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				}
 			}
 		case 'v':
-			if a.ActiveView == ViewEvents || (a.ActiveView == ViewNetEnum && !a.NetTargetMode) {
+			if a.ActiveView == ViewEvents || (a.ActiveView == ViewNetEnum && !a.NetTargetMode) || (a.ActiveView == ViewDBQueries && !a.DBTargetMode) {
 				a.toggleVerifiedForSelection(rpc, q)
 			} else if a.ActiveView == ViewGraph && a.Detail != nil {
 				a.Modal = &ModalState{
@@ -3006,6 +3420,14 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 					a.StatusMsg = "Conn & Enum: Unique Targets Rollup"
 				} else {
 					a.StatusMsg = "Conn & Enum: Activity & Programmatic Loops"
+				}
+			} else if a.ActiveView == ViewDBQueries {
+				a.DBTargetMode = !a.DBTargetMode
+				if a.DBTargetMode {
+					a.FocusPane = PaneDBItems
+					a.StatusMsg = "DB Queries: Tables & DB Targets Rollup"
+				} else {
+					a.StatusMsg = "DB Queries: Extracted & Concatenated Queries"
 				}
 			} else if a.ActiveView == ViewGraph && a.Detail != nil {
 				a.Modal = &ModalState{
@@ -3043,7 +3465,7 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				}
 			}
 		case 'd':
-			if a.ActiveView == ViewEvents || (a.ActiveView == ViewNetEnum && !a.NetTargetMode) {
+			if a.ActiveView == ViewEvents || (a.ActiveView == ViewNetEnum && !a.NetTargetMode) || (a.ActiveView == ViewDBQueries && !a.DBTargetMode) {
 				ids := a.selectedEventIDsForAction()
 				if len(ids) > 0 {
 					msg := fmt.Sprintf("Delete event #%d permanently from DB?", ids[0])
@@ -3152,6 +3574,27 @@ func (a *AppState) moveSelection(q *rpcQueues, delta int) {
 			}
 			a.NetItemIdx = maxInt(0, minInt(len(items)-1, a.NetItemIdx+delta))
 		}
+	case PaneDBCats:
+		maxIdx := len(a.DBQueries.Categories)
+		next := maxInt(0, minInt(maxIdx, a.DBCatIdx+delta))
+		if next != a.DBCatIdx {
+			a.DBCatIdx = next
+			a.DBItemIdx = 0
+			a.DBItemScroll = 0
+		}
+	case PaneDBItems:
+		if a.DBTargetMode {
+			if len(a.DBQueries.Targets) == 0 {
+				return
+			}
+			a.DBTargetIdx = maxInt(0, minInt(len(a.DBQueries.Targets)-1, a.DBTargetIdx+delta))
+		} else {
+			items := a.filteredDBQueryItems()
+			if len(items) == 0 {
+				return
+			}
+			a.DBItemIdx = maxInt(0, minInt(len(items)-1, a.DBItemIdx+delta))
+		}
 	}
 }
 
@@ -3256,6 +3699,37 @@ func (a *AppState) jumpToEdge(q *rpcQueues, toEnd bool) {
 				a.NetItemIdx = 0
 			}
 		}
+	case PaneDBCats:
+		next := 0
+		if toEnd {
+			next = len(a.DBQueries.Categories)
+		}
+		if next != a.DBCatIdx {
+			a.DBCatIdx = next
+			a.DBItemIdx = 0
+			a.DBItemScroll = 0
+		}
+	case PaneDBItems:
+		if a.DBTargetMode {
+			if len(a.DBQueries.Targets) == 0 {
+				return
+			}
+			if toEnd {
+				a.DBTargetIdx = len(a.DBQueries.Targets) - 1
+			} else {
+				a.DBTargetIdx = 0
+			}
+		} else {
+			items := a.filteredDBQueryItems()
+			if len(items) == 0 {
+				return
+			}
+			if toEnd {
+				a.DBItemIdx = len(items) - 1
+			} else {
+				a.DBItemIdx = 0
+			}
+		}
 	}
 }
 
@@ -3318,6 +3792,9 @@ func main() {
 		case cmdNetEnum:
 			ne, err := rpc.ConnectionsEnum(cmd.hosts, cmd.includeNoise, cmd.verifiedOnly)
 			return rpcResult{kind: resNetEnum, seq: cmd.seq, netEnum: ne, err: err}
+		case cmdDBQueries:
+			dq, err := rpc.DBQueries(cmd.hosts, cmd.includeNoise, cmd.verifiedOnly)
+			return rpcResult{kind: resDBQueries, seq: cmd.seq, dbQueries: dq, err: err}
 		case cmdFindPaths:
 			paths, err := rpc.FindPaths(cmd.src, cmd.dst, cmd.maxDepth, cmd.chrono)
 			return rpcResult{kind: resPaths, src: cmd.src, dst: cmd.dst, paths: paths, err: err}
@@ -3396,6 +3873,7 @@ func main() {
 	app.requestRefresh(q, 0)
 	app.requestMitreRefresh(q)
 	app.requestNetEnumRefresh(q)
+	app.requestDBQueriesRefresh(q)
 	w, h := term.Size()
 	_, _ = os.Stdout.WriteString(RenderScreen(app, w, h))
 
@@ -3631,6 +4109,33 @@ func main() {
 					app.NetTargetIdx = 0
 				} else if app.NetTargetIdx >= len(app.NetEnum.Targets) {
 					app.NetTargetIdx = len(app.NetEnum.Targets) - 1
+				}
+				dirty = true
+
+			case resDBQueries:
+				if res.seq != app.dbQueriesSeq {
+					break
+				}
+				app.LoadingDBQueries = false
+				if res.err != nil {
+					app.StatusMsg = "Error loading DB queries: " + res.err.Error()
+					dirty = true
+					break
+				}
+				app.DBQueries = res.dbQueries
+				if app.DBCatIdx > len(app.DBQueries.Categories) {
+					app.DBCatIdx = 0
+				}
+				items := app.filteredDBQueryItems()
+				if len(items) == 0 {
+					app.DBItemIdx = 0
+				} else if app.DBItemIdx >= len(items) {
+					app.DBItemIdx = len(items) - 1
+				}
+				if len(app.DBQueries.Targets) == 0 {
+					app.DBTargetIdx = 0
+				} else if app.DBTargetIdx >= len(app.DBQueries.Targets) {
+					app.DBTargetIdx = len(app.DBQueries.Targets) - 1
 				}
 				dirty = true
 			}
