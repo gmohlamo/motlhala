@@ -556,6 +556,7 @@ func (a *AppState) openEventDetailModal(rpc *RPCClient, eventID int) {
 							ID:              st.EventID,
 							TS:              st.TS,
 							Host:            st.Host,
+							User:            st.User,
 							Source:          st.Source,
 							File:            st.File,
 							LineNo:          st.LineNo,
@@ -624,7 +625,7 @@ func formatEventDetailClipboardSummary(det *EventDetail) string {
 	ev := det.Event
 	var b strings.Builder
 	fmt.Fprintf(&b, "Event #%d\n", ev.ID)
-	fmt.Fprintf(&b, "Host: %s | Time: %s | Source: %s\n", emptyDash(ev.Host), emptyDash(ev.TS), emptyDash(ev.Source))
+	fmt.Fprintf(&b, "Host: %s | User: %s | Time: %s | Source: %s\n", emptyDash(ev.Host), emptyDash(ev.User), emptyDash(ev.TS), emptyDash(ev.Source))
 	st := ev.TriageStatus
 	if st == "" {
 		st = "active"

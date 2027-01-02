@@ -1631,6 +1631,225 @@ class TestTraceGraphDB(unittest.TestCase):
             self.assertEqual(resps[2]["result"]["total"], 1)
             self.assertEqual(resps[2]["result"]["events"][0]["id"], e3)
 
+    def test_user_extraction_migration_and_extract_outputs(self) -> None:
+        from motlhala import trace_hunt
+
+        # Positive extraction cases
+        self.assertEqual(
+            trace_hunt.extract_user_from_text("2026-12-16 09:00:00 sudo: alice : TTY=pts/0 ; USER=root ; COMMAND=/usr/bin/id"),
+            "alice",
+        )
+        self.assertEqual(
+            trace_hunt.extract_user_from_text("Dec 16 09:01:00 web01 sshd[123]: Accepted publickey for bob from 10.0.0.2 port 55222"),
+            "bob",
+        )
+        self.assertEqual(
+            trace_hunt.extract_user_from_text("EventID=4624 | AccountName=CORP\\jdoe | IpAddress=10.0.0.5"),
+            "CORP\\jdoe",
+        )
+        self.assertEqual(
+            trace_hunt.extract_user_from_text("InitiatingProcessAccountName=svc_backup | ProcessCommandLine=whoami"),
+            "svc_backup",
+        )
+        self.assertEqual(
+            trace_hunt.extract_user_from_text("uid=0(root) gid=0(root) groups=0(root)"),
+            "root",
+        )
+        self.assertEqual(
+            trace_hunt.extract_user_from_text("ssh admin@10.0.0.5 id"),
+            "admin",
+        )
+        self.assertEqual(
+            trace_hunt.extract_user_from_text('AccountName=NT AUTHORITY\\SYSTEM | Process=cmd.exe'),
+            "NT AUTHORITY\\SYSTEM",
+        )
+
+        # Negative cases (must not false-positive)
+        self.assertEqual(trace_hunt.extract_user_from_text("User-Agent: curl/7.81.0"), "")
+        self.assertEqual(trace_hunt.extract_user_from_text("C:\\Windows\\System32\\cmd.exe"), "")
+        self.assertEqual(trace_hunt.extract_user_from_text("password=secret"), "")
+        self.assertEqual(trace_hunt.extract_user_from_text("user=unknown"), "")
+
+        with tempfile.TemporaryDirectory(prefix="mh_user_") as tmp:
+            # 1. Explicit --user-col CSV ingestion
+            csv_custom = os.path.join(tmp, "custom.csv")
+            with open(csv_custom, "w", encoding="utf-8", newline="") as fh:
+                w = csv.writer(fh)
+                w.writerow(["EventTime", "DeviceName", "OperatorAcct", "Command"])
+                w.writerow(["2026-12-16 10:00:00", "web01", "CORP\\alice", "curl https://evil.example/a"])
+                w.writerow(["2026-12-16 10:01:00", "web01", "bob", "ssh db01.corp.local"])
+
+            db_p = os.path.join(tmp, "user_case.db")
+            env = dict(os.environ)
+            env["PYTHONPATH"] = _SRC_DIR
+            p_ing = subprocess.run(
+                [
+                    sys.executable, "-B", "-m", "motlhala", "trace", csv_custom,
+                    "--db", db_p,
+                    "--ts-col", "EventTime",
+                    "--host-col", "DeviceName",
+                    "--user-col", "OperatorAcct",
+                    "--event-col", "Command",
+                    "--no-progress",
+                ],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p_ing.returncode, 0, p_ing.stderr)
+
+            # 2. Auto-detected CSV AccountName column ingestion
+            csv_auto = os.path.join(tmp, "auto.csv")
+            with open(csv_auto, "w", encoding="utf-8", newline="") as fh:
+                w = csv.writer(fh)
+                w.writerow(["Timestamp", "Host", "AccountName", "Command"])
+                w.writerow(["2026-12-16 10:02:00", "db01", "svc_sql", "curl https://evil.example/b"])
+            p_auto = subprocess.run(
+                [
+                    sys.executable, "-B", "-m", "motlhala", "trace", csv_auto,
+                    "--db", db_p, "--event-col", "Command", "--no-progress",
+                ],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p_auto.returncode, 0, p_auto.stderr)
+
+            with trace_db.TraceGraphDB(db_p) as db:
+                evs = db.list_events()["events"]
+                self.assertEqual(len(evs), 3)
+                by_text = {e["text"]: e for e in evs}
+                self.assertEqual(by_text["curl https://evil.example/a"]["user"], "CORP\\alice")
+                self.assertEqual(by_text["ssh db01.corp.local"]["user"], "bob")
+                self.assertEqual(by_text["curl https://evil.example/b"]["user"], "svc_sql")
+
+                # Search matches user column too
+                srch = db.list_events(query="svc_sql")["events"]
+                self.assertEqual(len(srch), 1)
+                self.assertEqual(srch[0]["user"], "svc_sql")
+
+                e1, e2 = evs[0]["id"], evs[1]["id"]
+                self.assertEqual(db.get_event_detail(e1)["event"]["user"], "CORP\\alice")
+                db.add_trace_step("TRACE-001", stage="execute", summary="alice curl", event_id=e1, title="Alice Trace")
+
+                # Leadup & pinned & case exports across CSV, Typst, MD, JSON (+ PDF if typst exists)
+                for scope, kw in (
+                    ("leadup", {"event_id": e2}),
+                    ("pinned", {"event_ids": [e1, e2]}),
+                    ("case", {}),
+                ):
+                    out_csv = os.path.join(tmp, f"{scope}.csv")
+                    db.export_extract(scope=scope, fmt="csv", out_path=out_csv, **kw)
+                    with open(out_csv, "r", encoding="utf-8") as fh:
+                        rows = list(csv.DictReader(fh))
+                    self.assertIn("user", rows[0], f"missing user col in {scope}.csv")
+                    self.assertTrue(any(r["user"] == "CORP\\alice" for r in rows), f"{scope}.csv: {rows}")
+
+                    out_typ = os.path.join(tmp, f"{scope}.typ")
+                    db.export_extract(scope=scope, fmt="typst", out_path=out_typ, **kw)
+                    with open(out_typ, "r", encoding="utf-8") as fh:
+                        typ_txt = fh.read()
+                    if scope != "case":
+                        self.assertIn('strong("User")', typ_txt)
+                        self.assertIn('"Users"', typ_txt)
+                    self.assertIn("alice", typ_txt)
+
+                    out_md = os.path.join(tmp, f"{scope}.md")
+                    db.export_extract(scope=scope, fmt="md", out_path=out_md, **kw)
+                    with open(out_md, "r", encoding="utf-8") as fh:
+                        md_txt = fh.read()
+                    self.assertIn("| User |", md_txt)
+                    self.assertIn("alice", md_txt)
+
+                    out_json = os.path.join(tmp, f"{scope}.json")
+                    db.export_extract(scope=scope, fmt="json", out_path=out_json, **kw)
+                    with open(out_json, "r", encoding="utf-8") as fh:
+                        jd = json.load(fh)
+                    items = jd["findings"] if scope == "case" else jd["steps"]
+                    self.assertTrue(any(it.get("user") == "CORP\\alice" for it in items), items)
+
+                # Markdown card-only mode
+                out_md_cards = os.path.join(tmp, "pinned_cards.md")
+                db.export_extract(
+                    scope="pinned", fmt="md", out_path=out_md_cards,
+                    event_ids=[e1], include_cards=True, include_table=False,
+                )
+                with open(out_md_cards, "r", encoding="utf-8") as fh:
+                    self.assertIn("**User**: `CORP\\alice`", fh.read())
+
+                # Custom CSV column order with user
+                out_custom_csv = os.path.join(tmp, "custom_cols.csv")
+                db.export_extract(
+                    scope="pinned", fmt="csv", out_path=out_custom_csv,
+                    event_ids=[e1], csv_columns="ts,host,user,event_text",
+                )
+                with open(out_custom_csv, "r", encoding="utf-8") as fh:
+                    hdr = next(csv.reader(fh))
+                self.assertEqual(hdr, ["ts", "host", "user", "event_text"])
+
+                # IOC CSV (occurrences & unique rollup)
+                out_ioc = os.path.join(tmp, "iocs.csv")
+                db.export_iocs_csv(["fqdn"], out_path=out_ioc, unique=False)
+                with open(out_ioc, "r", encoding="utf-8") as fh:
+                    ioc_rows = list(csv.DictReader(fh))
+                self.assertIn("user", ioc_rows[0])
+                self.assertTrue(any(r["user"] == "CORP\\alice" for r in ioc_rows))
+
+                out_ioc_u = os.path.join(tmp, "iocs_unique.csv")
+                db.export_iocs_csv(["fqdn"], out_path=out_ioc_u, unique=True)
+                with open(out_ioc_u, "r", encoding="utf-8") as fh:
+                    ioc_u_rows = list(csv.DictReader(fh))
+                self.assertIn("users", ioc_u_rows[0])
+                self.assertTrue(any("CORP\\alice" in r["users"] for r in ioc_u_rows))
+
+                # Direct PDF compile when typst is installed
+                import shutil
+
+                if shutil.which("typst"):
+                    out_pdf = os.path.join(tmp, "pinned.pdf")
+                    db.export_extract(scope="pinned", fmt="pdf", out_path=out_pdf, event_ids=[e1, e2])
+                    self.assertTrue(os.path.isfile(out_pdf))
+                    with open(out_pdf, "rb") as fh:
+                        self.assertTrue(fh.read(5) == b"%PDF-")
+
+            # 3. Backwards-compatible migration for legacy DB missing events.user + on-the-fly inference
+            import sqlite3
+
+            old_db = os.path.join(tmp, "legacy.db")
+            conn = sqlite3.connect(old_db)
+            conn.execute(
+                """
+                CREATE TABLE events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fingerprint TEXT NOT NULL UNIQUE,
+                    ts TEXT NOT NULL DEFAULT '',
+                    ts_epoch REAL,
+                    host TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT '',
+                    file TEXT NOT NULL DEFAULT '',
+                    line_no INTEGER NOT NULL DEFAULT 0,
+                    text TEXT NOT NULL,
+                    decoded_text TEXT NOT NULL DEFAULT '',
+                    manual INTEGER NOT NULL DEFAULT 0,
+                    notes TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO events (fingerprint, ts, ts_epoch, host, source, file, line_no, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ("fp1", "2026-12-16 11:00:00", 1765882800.0, "app01", "syslog", "auth.log", 1, "sudo: charlie : TTY=pts/0 ; USER=root ; COMMAND=/bin/sh"),
+            )
+            conn.commit()
+            conn.close()
+
+            with trace_db.TraceGraphDB(old_db) as db_old:
+                cols = {r[1] for r in db_old.conn.execute("PRAGMA table_info(events)").fetchall()}
+                self.assertIn("user", cols)
+                evs_old = db_old.list_events()["events"]
+                self.assertEqual(len(evs_old), 1)
+                self.assertEqual(evs_old[0]["user"], "charlie")
+                out_old_csv = os.path.join(tmp, "legacy_extract.csv")
+                db_old.export_extract(scope="pinned", fmt="csv", out_path=out_old_csv, event_ids=[evs_old[0]["id"]])
+                with open(out_old_csv, "r", encoding="utf-8") as fh:
+                    old_rows = list(csv.DictReader(fh))
+                self.assertEqual(old_rows[0]["user"], "charlie")
+
 
 if __name__ == "__main__":
     unittest.main()

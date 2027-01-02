@@ -142,6 +142,7 @@ type EventListItem struct {
 	ID              int        `json:"id"`
 	TS              string     `json:"ts"`
 	Host            string     `json:"host"`
+	User            string     `json:"user"`
 	Source          string     `json:"source"`
 	File            string     `json:"file"`
 	LineNo          int        `json:"line_no"`
@@ -178,6 +179,7 @@ type LeadupStep struct {
 	IsTarget        bool       `json:"is_target"`
 	TS              string     `json:"ts"`
 	Host            string     `json:"host"`
+	User            string     `json:"user"`
 	Source          string     `json:"source"`
 	File            string     `json:"file"`
 	LineNo          int        `json:"line_no"`
@@ -317,6 +319,7 @@ type EventItem struct {
 	ID          int    `json:"id"`
 	TS          string `json:"ts"`
 	Host        string `json:"host"`
+	User        string `json:"user"`
 	Source      string `json:"source"`
 	File        string `json:"file"`
 	LineNo      int    `json:"line_no"`
@@ -337,6 +340,7 @@ type TraceStep struct {
 	EventText       string     `json:"event_text"`
 	EventDecoded    string     `json:"event_decoded"`
 	EventHost       string     `json:"event_host"`
+	EventUser       string     `json:"event_user"`
 	MitreTechniques string     `json:"mitre_techniques"`
 	MitreTactics    string     `json:"mitre_tactics"`
 	MitreURLs       string     `json:"mitre_urls"`

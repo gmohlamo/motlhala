@@ -2498,20 +2498,20 @@ type csvColItem struct {
 }
 
 var defaultCaseCSVCols = []string{
-	"finding_id", "ts", "hostname", "source", "category", "rule_id", "rule_name",
+	"finding_id", "ts", "hostname", "user", "source", "category", "rule_id", "rule_name",
 	"severity", "attribution", "mitre_tactics", "mitre_techniques", "mitre_urls",
 	"chain_ids", "chain_roles", "hosts_extracted", "creds_extracted", "artifacts_extracted",
 	"match", "line", "file", "line_no",
 }
 
 var defaultExtractCSVCols = []string{
-	"step", "relation", "ts", "host", "source", "severity", "attribution", "rule",
+	"step", "relation", "ts", "host", "user", "source", "severity", "attribution", "rule",
 	"mitre_tactics", "mitre_techniques", "mitre_urls", "entities", "event_text",
 	"decoded_text", "file", "line_no", "notes",
 }
 
 var defaultIOCCSVCols = []string{
-	"ts", "ioc_type", "ioc_value", "ip_scope", "source_host", "source", "severity",
+	"ts", "ioc_type", "ioc_value", "ip_scope", "source_host", "user", "source", "severity",
 	"attribution", "rule_id", "rule_name", "mitre_tactics", "mitre_techniques",
 	"mitre_urls", "chain_ids", "first_seen", "last_seen", "hit_count", "event_text",
 	"decoded_text", "file", "line_no",
@@ -2519,7 +2519,7 @@ var defaultIOCCSVCols = []string{
 
 var defaultIOCUniqueCSVCols = []string{
 	"ioc_type", "ioc_value", "ip_scope", "first_seen", "last_seen", "hit_count",
-	"max_severity", "attribution", "source_hosts", "rules", "mitre_tactics",
+	"max_severity", "attribution", "source_hosts", "users", "rules", "mitre_tactics",
 	"mitre_techniques", "mitre_urls", "chain_ids", "sample_event", "sample_decoded",
 	"sample_file", "sample_line_no",
 }
@@ -3210,7 +3210,7 @@ func renderEventDetailModal(sb *strings.Builder, a *AppState, w, h int) {
 	innerW := boxW - 4
 
 	var lines []string
-	meta1 := fmt.Sprintf("Host: %s  │  Time: %s  │  Source: %s", emptyDash(ev.Host), emptyDash(ev.TS), emptyDash(ev.Source))
+	meta1 := fmt.Sprintf("Host: %s  │  User: %s  │  Time: %s  │  Source: %s", emptyDash(ev.Host), emptyDash(ev.User), emptyDash(ev.TS), emptyDash(ev.Source))
 	lines = append(lines, ansiCyan+clipRunes(meta1, innerW)+ansiReset)
 	statusTxt := ev.TriageStatus
 	if statusTxt == "" {

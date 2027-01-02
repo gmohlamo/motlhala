@@ -18,6 +18,7 @@ CSV_COLUMNS: Tuple[str, ...] = (
     "finding_id",
     "ts",
     "hostname",
+    "user",
     "source",
     "category",
     "rule_id",
@@ -128,6 +129,7 @@ def write_trace_csv(
                 "finding_id": f.finding_id,
                 "ts": f.event.ts,
                 "hostname": f.event.host,
+                "user": f.event.user,
                 "source": f.event.source,
                 "category": f.category,
                 "rule_id": f.rule_id,
@@ -220,6 +222,7 @@ def _chain_to_typst_call(
             f"      stage: {_typst_str(n.stage)},\n"
             f"      ts: {_typst_str(n.event.ts or 'undated')},\n"
             f"      host: {_typst_str(n.event.host or '-')},\n"
+            f"      user: {_typst_str(n.event.user or '')},\n"
             f"      rule: {_typst_str(n.rule_id)},\n"
             f"      category: {_typst_str(n.category)},\n"
             f"      severity: {_typst_str(n.severity)},\n"
@@ -364,7 +367,7 @@ def render_typst_diagram(
             "      pill(upper(node.severity), sev-color(node.severity)),",
             "    ),",
             "    text(size: 7.5pt, fill: trace-theme.muted_color,",
-            "      wrap-long(node.ts + \"  |  host: \" + node.host + \"  |  rule: \" + node.rule + \" (\" + node.category + \")\"),",
+            "      wrap-long(node.ts + \"  |  host: \" + node.host + if node.user != \"\" { \"  |  user: \" + node.user } else { \"\" } + \"  |  rule: \" + node.rule + \" (\" + node.category + \")\"),",
             "    ),",
             "  )",
             "  if node.mitre.len() > 0 or node.verified {",
@@ -725,8 +728,8 @@ def render_markdown_report(
             if ch.description:
                 lines.append(f"- **Summary**: {ch.description}")
             if include_table:
-                hdr_c = ["Step", "Stage", "Timestamp", "Host", "Rule"]
-                sep_c = ["---:", "---", "---", "---", "---"]
+                hdr_c = ["Step", "Stage", "Timestamp", "Host", "User", "Rule"]
+                sep_c = ["---:", "---", "---", "---", "---", "---"]
                 if include_mitre:
                     hdr_c.append("MITRE ATT&CK")
                     sep_c.append("---")
@@ -750,6 +753,7 @@ def render_markdown_report(
                         f"`{_md_cell(n.stage)}`{ver_md}",
                         _md_cell(n.event.ts or "undated"),
                         _md_cell(n.event.host or "-"),
+                        _md_cell(n.event.user or "-", 40),
                         f"`{_md_cell(n.rule_id)}`",
                     ]
                     if include_mitre:
@@ -780,8 +784,8 @@ def render_markdown_report(
         if not report.findings:
             lines.extend(["_No findings matched._", ""])
         else:
-            f_hdr = ["ID", "Timestamp", "Host", "Category", "Severity", "Rule"]
-            f_sep = ["---", "---", "---", "---", "---", "---"]
+            f_hdr = ["ID", "Timestamp", "Host", "User", "Category", "Severity", "Rule"]
+            f_sep = ["---", "---", "---", "---", "---", "---", "---"]
             if include_mitre:
                 f_hdr.append("MITRE ATT&CK")
                 f_sep.append("---")
@@ -803,6 +807,7 @@ def render_markdown_report(
                     f"`{f.finding_id}`{ver_md}",
                     _md_cell(f.event.ts or "undated"),
                     _md_cell(f.event.host or "-"),
+                    _md_cell(f.event.user or "-", 40),
                     f"`{f.category}`",
                     f"`{f.severity}`",
                     f"`{f.rule_id}`",
@@ -879,6 +884,7 @@ def write_trace_json(
                 "event_id": n.event.event_id,
                 "ts": n.event.ts,
                 "host": n.event.host,
+                "user": n.event.user,
                 "category": n.category,
                 "rule_id": n.rule_id,
                 "severity": n.severity,
@@ -912,6 +918,7 @@ def write_trace_json(
             "event_id": f.event.event_id,
             "ts": f.event.ts,
             "host": f.event.host,
+            "user": f.event.user,
             "source": f.event.source,
             "category": f.category,
             "rule_id": f.rule_id,
@@ -973,6 +980,7 @@ EXTRACT_CSV_COLUMNS: Tuple[str, ...] = (
     "relation",
     "ts",
     "host",
+    "user",
     "source",
     "severity",
     "attribution",
@@ -1013,6 +1021,7 @@ def write_extract_csv(
                 "relation": str(s.get("reason") or s.get("stage") or ""),
                 "ts": str(s.get("ts") or ""),
                 "host": str(s.get("host") or ""),
+                "user": str(s.get("user") or ""),
                 "source": str(s.get("source") or ""),
                 "severity": str(s.get("severity") or "info"),
                 "attribution": "analyst_verified" if s.get("verified") else "automated",
@@ -1055,9 +1064,11 @@ def write_extract_typst(
     )
     has_notes = include_notes and any(str(s.get("notes") or "").strip() for s in steps)
     hosts = sorted({str(s.get("host") or "") for s in steps if str(s.get("host") or "").strip()})
+    users = sorted({str(s.get("user") or "") for s in steps if str(s.get("user") or "").strip()})
     dated = [str(s.get("ts") or "") for s in steps if str(s.get("ts") or "").strip()]
     span = f"{dated[0]} .. {dated[-1]}" if dated else "undated"
     hosts_lbl = ", ".join(hosts[:6]) + (f" (+{len(hosts) - 6})" if len(hosts) > 6 else "") if hosts else "-"
+    users_lbl = ", ".join(users[:6]) + (f" (+{len(users) - 6})" if len(users) > 6 else "") if users else "-"
 
     lines: List[str] = [
         "// Generated by motlhala TUI (pure native Typst — zero external packages)",
@@ -1103,7 +1114,7 @@ def write_extract_typst(
         '  place(top + left, polygon(fill: rgb("#64748b"), (6.5pt, 8pt), (13.5pt, 8pt), (10pt, 14pt)))',
         "}))",
         "",
-        "#let step-card(step: 1, stage: \"\", reason: \"\", ts: \"\", host: \"\", severity: \"info\", rule: \"\", entities: \"\", detail: \"\", decoded: \"\", notes: \"\", mitre: (), verified: false, is-target: false) = {",
+        "#let step-card(step: 1, stage: \"\", reason: \"\", ts: \"\", host: \"\", user: \"\", severity: \"info\", rule: \"\", entities: \"\", detail: \"\", decoded: \"\", notes: \"\", mitre: (), verified: false, is-target: false) = {",
         '  let accent = if is-target { rgb("#dc2626") } else { stage-color(stage) }',
         '  let bg = if is-target { rgb("#fef2f2") } else { rgb("#f8fafc") }',
         "  let body = (",
@@ -1112,7 +1123,7 @@ def write_extract_typst(
         '      text(weight: "bold", size: 8.2pt, wrap-long(if rule != "" { rule } else { "Event" })),',
         "      pill(upper(severity), sev-color(severity)),",
         "    ),",
-        '    text(size: 7.4pt, fill: rgb("#475569"), wrap-long(ts + "  |  host: " + host + if entities != "" { "  |  entities: " + entities } else { "" })),',
+        '    text(size: 7.4pt, fill: rgb("#475569"), wrap-long(ts + "  |  host: " + host + if user != "" { "  |  user: " + user } else { "" } + if entities != "" { "  |  entities: " + entities } else { "" })),',
         "  )",
         "  if mitre.len() > 0 or verified {",
         "    body.push(block(inset: 0pt, {",
@@ -1157,9 +1168,10 @@ def write_extract_typst(
     lines.extend(
         [
             "#v(6pt)",
-            "#grid(columns: (1fr, 1fr, 2fr), column-gutter: 6pt,",
+            "#grid(columns: (0.7fr, 1.2fr, 1fr, 1.6fr), column-gutter: 6pt,",
             f'  rect(width: 100%, radius: 4pt, fill: rgb("#f8fafc"), stroke: 0.6pt + rgb("#cbd5e1"), inset: 6pt, stack(dir: ttb, spacing: 2pt, text(size: 7pt, fill: rgb("#64748b"), "Steps"), strong({_typst_str(str(len(steps)))}))),',
             f'  rect(width: 100%, radius: 4pt, fill: rgb("#f8fafc"), stroke: 0.6pt + rgb("#cbd5e1"), inset: 6pt, stack(dir: ttb, spacing: 2pt, text(size: 7pt, fill: rgb("#64748b"), "Hosts"), strong({_typst_str(hosts_lbl)}))),',
+            f'  rect(width: 100%, radius: 4pt, fill: rgb("#f8fafc"), stroke: 0.6pt + rgb("#cbd5e1"), inset: 6pt, stack(dir: ttb, spacing: 2pt, text(size: 7pt, fill: rgb("#64748b"), "Users"), strong({_typst_str(users_lbl)}))),',
             f'  rect(width: 100%, radius: 4pt, fill: rgb("#f8fafc"), stroke: 0.6pt + rgb("#cbd5e1"), inset: 6pt, stack(dir: ttb, spacing: 2pt, text(size: 7pt, fill: rgb("#64748b"), "Time Span"), strong({_typst_str(span)}))),',
             ")",
             "",
@@ -1191,6 +1203,7 @@ def write_extract_typst(
                 f"reason: {_typst_str(str(s.get('reason') or s.get('stage') or ''))}, "
                 f"ts: {_typst_str(str(s.get('ts') or 'undated'))}, "
                 f"host: {_typst_str(str(s.get('host') or '-'))}, "
+                f"user: {_typst_str(str(s.get('user') or ''))}, "
                 f"severity: {_typst_str(str(s.get('severity') or 'info'))}, "
                 f"rule: {_typst_str(str(s.get('rule_name') or ''), 120)}, "
                 f"entities: {_typst_str(str(s.get('entities') or ''), 140)}, "
@@ -1206,18 +1219,18 @@ def write_extract_typst(
                 lines.append("#flow-arrow()")
 
     if include_table:
-        tbl_cols = ["2.2em", "11%", "9%", "11%"]
-        tbl_hdrs = ['strong("#")', 'strong("Timestamp")', 'strong("Host")', 'strong("Relation")']
+        tbl_cols = ["2.2em", "10.5%", "8.5%", "8%", "10.5%"]
+        tbl_hdrs = ['strong("#")', 'strong("Timestamp")', 'strong("Host")', 'strong("User")', 'strong("Relation")']
         if has_mitre:
-            tbl_cols.append("9%")
+            tbl_cols.append("8.5%")
             tbl_hdrs.append('strong("ATT&CK")')
-        tbl_cols.append("1.35fr" if has_decoded else "1fr")
+        tbl_cols.append("1.3fr" if has_decoded else "1fr")
         tbl_hdrs.append('strong("Event / Command")')
         if has_decoded:
             tbl_cols.append("1fr")
             tbl_hdrs.append('strong("Decoded Base64")')
         if has_notes:
-            tbl_cols.append("12%")
+            tbl_cols.append("11%")
             tbl_hdrs.append('strong("Notes")')
         lines.extend(
             [
@@ -1238,6 +1251,7 @@ def write_extract_typst(
                 _typst_str(str(s.get("step_index", i))),
                 _typst_str(str(s.get("ts") or "undated")),
                 f"wrap-long({_typst_str(str(s.get('host') or '-'))})",
+                f"wrap-long({_typst_str(str(s.get('user') or '-'))})",
                 f"wrap-long({_typst_str(str(s.get('reason') or s.get('stage') or ''))})",
             ]
             if has_mitre:
@@ -1313,6 +1327,7 @@ def write_extract_markdown(
             meta = (
                 f"- **Time**: `{s.get('ts') or 'undated'}` | "
                 f"**Host**: `{s.get('host') or '-'}` | "
+                f"**User**: `{s.get('user') or '-'}` | "
                 f"**Severity**: `{s.get('severity') or 'info'}`"
             )
             if s.get("rule_name"):
@@ -1334,8 +1349,8 @@ def write_extract_markdown(
             if include_notes and str(s.get("notes") or "").strip():
                 lines.extend([f"> **Note:** {str(s.get('notes') or '')}", ""])
     elif include_table:
-        hdr_cols = ["#", "Timestamp", "Host", "Relation", "Severity"]
-        sep_cols = ["---:", "---", "---", "---", "---"]
+        hdr_cols = ["#", "Timestamp", "Host", "User", "Relation", "Severity"]
+        sep_cols = ["---:", "---", "---", "---", "---", "---"]
         if has_mitre:
             hdr_cols.append("ATT&CK")
             sep_cols.append("---")
@@ -1357,6 +1372,7 @@ def write_extract_markdown(
                 str(s.get("step_index", i)),
                 _md_cell(str(s.get("ts") or "undated"), 40),
                 _md_cell(str(s.get("host") or "-"), 40),
+                _md_cell(str(s.get("user") or "-"), 40),
                 rel_md,
                 _md_cell(str(s.get("severity") or "info"), 16),
             ]
@@ -1428,6 +1444,7 @@ IOC_CSV_COLUMNS: Tuple[str, ...] = (
     "ioc_value",
     "ip_scope",
     "source_host",
+    "user",
     "source",
     "severity",
     "attribution",
@@ -1456,6 +1473,7 @@ IOC_UNIQUE_CSV_COLUMNS: Tuple[str, ...] = (
     "max_severity",
     "attribution",
     "source_hosts",
+    "users",
     "rules",
     "mitre_tactics",
     "mitre_techniques",
@@ -1507,6 +1525,7 @@ def write_iocs_csv(
                     "max_severity": str(r.get("max_severity") or "info"),
                     "attribution": str(r.get("attribution") or "automated"),
                     "source_hosts": str(r.get("source_hosts") or ""),
+                    "users": str(r.get("users") or ""),
                     "rules": str(r.get("rules") or ""),
                     "mitre_tactics": str(r.get("mitre_tactics") or ""),
                     "mitre_techniques": str(r.get("mitre_techniques") or ""),
@@ -1524,6 +1543,7 @@ def write_iocs_csv(
                     "ioc_value": str(r.get("ioc_value") or ""),
                     "ip_scope": str(r.get("ip_scope") or ""),
                     "source_host": str(r.get("source_host") or ""),
+                    "user": str(r.get("user") or ""),
                     "source": str(r.get("source") or ""),
                     "severity": str(r.get("severity") or "info"),
                     "attribution": str(r.get("attribution") or "automated"),

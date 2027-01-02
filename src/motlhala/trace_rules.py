@@ -44,6 +44,7 @@ class TraceEvent:
     line_no: int
     text: str
     decoded_text: str = ""
+    user: str = ""
     raw_keyword: str = ""
     notes: str = ""
     verified: bool = False

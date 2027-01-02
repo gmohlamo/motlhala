@@ -1046,8 +1046,28 @@ func TestCSVColumnsPickerSelectReorderAndPersist(t *testing.T) {
 	app.Modal = nil
 	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'i'}, nil)
 	iocOut := RenderScreen(app, 80, 24)
-	if !strings.Contains(iocOut, "All 21 default cols") {
-		t.Fatalf("expected IOC picker to show 'All 21 default cols', got: %s", iocOut)
+	if !strings.Contains(iocOut, "All 22 default cols") {
+		t.Fatalf("expected IOC picker to show 'All 22 default cols', got: %s", iocOut)
+	}
+	for _, tc := range []struct {
+		schema string
+		want   string
+	}{
+		{"extract", "user"},
+		{"case", "user"},
+		{"ioc", "user"},
+		{"ioc_unique", "users"},
+	} {
+		found := false
+		for _, c := range defaultCSVColumnsForSchema(tc.schema) {
+			if c == tc.want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected schema %q to include %q", tc.schema, tc.want)
+		}
 	}
 	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'c'}, nil)
 	if app.Modal == nil || app.Modal.Kind != ModalCSVColumns || app.CSVColPickerSchema != "ioc" {
@@ -1109,7 +1129,7 @@ func TestEventDetailClipboardCopyPickerAndInstantYank(t *testing.T) {
 		FocusPane:  PaneEventList,
 		EventDetail: &EventDetail{
 			Event: EventListItem{
-				ID: 99, TS: "2026-12-15 12:00:00", Host: "srv01", Source: "edr",
+				ID: 99, TS: "2026-12-15 12:00:00", Host: "srv01", User: "alice", Source: "edr",
 				File: "edr.log", LineNo: 4, TriageStatus: "active",
 				Text:        "echo Y3VybCBodHRwOi8vZXZpbA== | base64 -d",
 				DecodedText: "curl http://evil",
@@ -1120,7 +1140,14 @@ func TestEventDetailClipboardCopyPickerAndInstantYank(t *testing.T) {
 		Modal: &ModalState{Kind: ModalEventDetail, Title: "Event #99 Detail"},
 	}
 
-	// Instant yank ('Y') copies raw event text directly
+	// Instant yank ('Y') copies raw event text directly and detail modal shows User
+	detOut := RenderScreen(app, 90, 24)
+	if !strings.Contains(detOut, "User: alice") {
+		t.Fatalf("expected Event Detail modal to render 'User: alice', got: %s", detOut)
+	}
+	if sum := formatEventDetailClipboardSummary(app.EventDetail); !strings.Contains(sum, "User: alice") {
+		t.Fatalf("expected clipboard summary to include 'User: alice', got: %s", sum)
+	}
 	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'Y'}, nil)
 	if len(captured) != 1 || captured[0] != app.EventDetail.Event.Text {
 		t.Fatalf("expected instant yank to copy event text, got %q", captured)

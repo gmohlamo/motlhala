@@ -163,6 +163,140 @@ _RE_KV_SECRET = re.compile(
 )
 _RE_NTLM_HASH = re.compile(r"\s-H\s+((?:[0-9a-fA-F]{32}:)?[0-9a-fA-F]{32})\b")
 
+USER_CSV_CANDIDATES: Tuple[str, ...] = (
+    "user",
+    "username",
+    "user_name",
+    "accountname",
+    "account_name",
+    "initiatingprocessaccountname",
+    "targetusername",
+    "subjectusername",
+    "account",
+    "actor",
+    "logonaccount",
+    "logonuser",
+    "user.name",
+    "principal",
+    "uid_name",
+    "su_user",
+)
+
+_USER_STOP_WORDS: Set[str] = {
+    "-",
+    "null",
+    "none",
+    "n/a",
+    "unknown",
+    "true",
+    "false",
+    "agent",
+    "id",
+    "pass",
+    "password",
+    "name",
+    "bin",
+    "http",
+    "https",
+    "localhost",
+    "invalid",
+    "user",
+    "users",
+}
+
+_RE_USER_SUDO = re.compile(
+    r"sudo(?:\[\d+\])?:\s+([A-Za-z_][A-Za-z0-9_.-]{0,31})\s*:\s*(?:TTY=|PWD=|USER=|COMMAND=)",
+    re.IGNORECASE,
+)
+_RE_USER_SU = re.compile(
+    r"\bsu(?:\[\d+\])?:\s+\(to\s+[A-Za-z0-9_.-]{1,64}\)\s+([A-Za-z0-9_.-]{1,64})\b",
+    re.IGNORECASE,
+)
+_RE_USER_SSH_AUTH = re.compile(
+    r"(?:Accepted|Failed)\s+\S+\s+for\s+(?:invalid\s+user\s+)?([A-Za-z0-9_.-]{1,64})\s+from\b",
+    re.IGNORECASE,
+)
+_RE_USER_PAM_SESSION = re.compile(
+    r"session\s+(?:opened|closed)\s+for\s+user\s+([A-Za-z0-9_.-]{1,64})\b",
+    re.IGNORECASE,
+)
+_RE_USER_KV = re.compile(
+    r"(?<![A-Za-z0-9_-])"
+    r"(?:InitiatingProcessAccountName|AccountName|TargetUserName|SubjectUserName|"
+    r"UserName|user_name|account_name|logon_user|logon_account|SUDO_USER|RUSER|"
+    r"AUID|euid_name|actor|username|user)"
+    r"\s*[=:]\s*"
+    r"(?:\"([^\"\r\n]{1,64})\"|'([^'\r\n]{1,64})'|"
+    r"((?:NT\s+AUTHORITY|BUILTIN)\\(?:NETWORK\s+SERVICE|LOCAL\s+SERVICE|SYSTEM|[A-Za-z0-9_.\-]{1,32}))|"
+    r"([^\s,;|\"'<>]{1,64}))",
+    re.IGNORECASE,
+)
+_RE_USER_UID_NAME = re.compile(r"\buid=\d+\(([A-Za-z0-9_.-]{1,64})\)")
+_RE_USER_SUDO_FLAG = re.compile(r"\b(?:sudo|su)\s+-u\s+([A-Za-z_][A-Za-z0-9_.-]{0,31})\b")
+_RE_USER_SSH_CLI = re.compile(r"\b(?:ssh|scp|sftp|rsync)\b[^\n;|&]*?\b([A-Za-z_][A-Za-z0-9_.-]{0,31})@[A-Za-z0-9_.-]+", re.IGNORECASE)
+_RE_USER_DB_CLI = re.compile(
+    r"\b(?:mysql|psql|sqlcmd|impacket-\w+|psexec\.py|wmiexec\.py|smbexec\.py|secretsdump\.py)\b"
+    r"[^\n;|&]*?(?:-u|--user|-U)\s+['\"]?([A-Za-z0-9_.\-\\$]{1,64})['\"]?",
+    re.IGNORECASE,
+)
+_RE_WIN_DRIVE_PATH = re.compile(r"^[A-Za-z]:\\")
+_RE_BUILTIN_SPACE_USER = re.compile(r"^(?:NT\s+AUTHORITY|BUILTIN)\\", re.IGNORECASE)
+
+
+def _clean_extracted_user(val: str) -> str:
+    s = (val or "").strip().strip("\"'[](),;")
+    if not s:
+        return ""
+    if ":" in s or "/" in s or "@" in s:
+        return ""
+    if _RE_WIN_DRIVE_PATH.match(s):
+        return ""
+    if " " in s and not _RE_BUILTIN_SPACE_USER.match(s):
+        return ""
+    if s.isdigit():
+        return ""
+    if s.lower() in _USER_STOP_WORDS:
+        return ""
+    return s
+
+
+def _extract_user_single(text: str) -> str:
+    if not text:
+        return ""
+    for pat in (_RE_USER_SUDO, _RE_USER_SU, _RE_USER_SSH_AUTH, _RE_USER_PAM_SESSION):
+        m = pat.search(text)
+        if m:
+            u = _clean_extracted_user(m.group(1))
+            if u:
+                return u
+    for m in _RE_USER_KV.finditer(text):
+        raw_val = m.group(1) or m.group(2) or m.group(3) or m.group(4) or ""
+        u = _clean_extracted_user(raw_val)
+        if u:
+            return u
+    m = _RE_USER_UID_NAME.search(text)
+    if m:
+        u = _clean_extracted_user(m.group(1))
+        if u:
+            return u
+    for pat in (_RE_USER_SUDO_FLAG, _RE_USER_SSH_CLI, _RE_USER_DB_CLI):
+        m = pat.search(text)
+        if m:
+            u = _clean_extracted_user(m.group(1))
+            if u:
+                return u
+    return ""
+
+
+def extract_user_from_text(text: str, decoded_text: str = "") -> str:
+    """Best-effort extraction of username/account from raw or decoded log text."""
+    found = _extract_user_single(text)
+    if found:
+        return found
+    if decoded_text:
+        return _extract_user_single(decoded_text)
+    return ""
+
 _RE_ARTIFACT = re.compile(
     r"(?:(?:/[A-Za-z0-9._-]+)+(?:\.[A-Za-z0-9_-]{1,10})?|"
     r"\b[A-Za-z0-9._-]+\.(?:py|sh|ps1|bat|exe|elf|bin|pl|rb|php|jar|war|"
@@ -477,6 +611,7 @@ def extract_ioc_rows(
                     "max_rank": sev_rank,
                     "verified": bool(ev.verified),
                     "source_hosts": [],
+                    "users": [],
                     "rules": [],
                     "tags": [],
                     "primary_cat": cat,
@@ -502,6 +637,8 @@ def extract_ioc_rows(
                     st["primary_cat"] = cat
             if ev.host and ev.host not in st["source_hosts"]:  # type: ignore[operator]
                 st["source_hosts"].append(ev.host)  # type: ignore[union-attr]
+            if ev.user and ev.user not in st["users"]:  # type: ignore[operator]
+                st["users"].append(ev.user)  # type: ignore[union-attr]
             if rid and rid not in st["rules"]:  # type: ignore[operator]
                 st["rules"].append(rid)  # type: ignore[union-attr]
             for t in merged_tags:
@@ -519,6 +656,7 @@ def extract_ioc_rows(
                     "ip_scope": ip_scope_val,
                     "_key": s_key,
                     "source_host": ev.host,
+                    "user": ev.user,
                     "source": ev.source,
                     "severity": sev,
                     "attribution": "analyst_verified" if ev.verified else "automated",
@@ -551,6 +689,7 @@ def extract_ioc_rows(
                     "max_severity": str(st["max_severity"]),
                     "attribution": "analyst_verified" if st.get("verified") else "automated",
                     "source_hosts": "; ".join(st["source_hosts"]),  # type: ignore[arg-type]
+                    "users": "; ".join(st["users"]),  # type: ignore[arg-type]
                     "rules": "; ".join(st["rules"]),  # type: ignore[arg-type]
                     "mitre_tactics": mitre_attack.format_attack_tactics(tags_u, category=cat_u) if tags_u else "",
                     "mitre_techniques": mitre_attack.format_attack_labeled(tags_u, category=cat_u) if tags_u else "",
@@ -674,6 +813,7 @@ def _ingest_custom_csv(
     event_cols: Sequence[str],
     host_col: Optional[str],
     source_col: Optional[str],
+    user_col: Optional[str] = None,
     progress: Optional[ProgressReporter] = None,
 ) -> List[TraceEvent]:
     """Ingest a CSV/TSV using explicit column mappings (failing fast on missing columns)."""
@@ -684,12 +824,14 @@ def _ingest_custom_csv(
     ts_key = (ts_col or "").strip().lower()
     host_key = (host_col or "").strip().lower()
     src_key = (source_col or "").strip().lower()
+    user_key = (user_col or "").strip().lower()
     ev_keys = [c.strip().lower() for c in event_cols if c.strip()]
 
     for col_name, col_key in (
         (ts_col, ts_key),
         (host_col, host_key),
         (source_col, src_key),
+        (user_col, user_key),
     ):
         if col_key and col_key not in low_to_orig:
             raise ValueError(
@@ -783,6 +925,18 @@ def _ingest_custom_csv(
         if decode_b64:
             dec, _ = payloads.extract_searchable_payload_text(text, max_depth=b64_depth)
 
+        if user_key:
+            user_val = low_row.get(user_key, "").strip()
+        else:
+            user_val = ""
+            for u_cand in USER_CSV_CANDIDATES:
+                uv = low_row.get(u_cand, "").strip()
+                if uv:
+                    user_val = uv
+                    break
+        if not user_val:
+            user_val = extract_user_from_text(text, dec)
+
         events.append(
             TraceEvent(
                 event_id=0,
@@ -794,6 +948,7 @@ def _ingest_custom_csv(
                 line_no=idx,
                 text=text,
                 decoded_text=dec,
+                user=user_val,
             )
         )
     return events
@@ -816,6 +971,7 @@ def ingest_trace_events(
     event_cols: Sequence[str] = (),
     host_col: Optional[str] = None,
     source_col: Optional[str] = None,
+    user_col: Optional[str] = None,
     progress: Optional[ProgressReporter] = None,
 ) -> Tuple[List[TraceEvent], List[Tuple[str, str]]]:
     """Ingest raw logs, compressed archives, journals, and saved exports into sorted TraceEvents."""
@@ -843,7 +999,7 @@ def ingest_trace_events(
             if progress is not None:
                 progress.update(f"Reading {base_name} ({len(events):,} events)")
             eff_in_tz = log_hunt.resolve_timezone(src_tz) if src_tz else in_tz_obj
-            has_col_override = bool(ts_col or event_cols or host_col or source_col)
+            has_col_override = bool(ts_col or event_cols or host_col or source_col or user_col)
             if path.lower().endswith((".csv", ".tsv")) and has_col_override:
                 events.extend(
                     _ingest_custom_csv(
@@ -862,6 +1018,7 @@ def ingest_trace_events(
                         event_cols=event_cols,
                         host_col=host_col,
                         source_col=source_col,
+                        user_col=user_col,
                         progress=progress,
                     )
                 )
@@ -904,6 +1061,7 @@ def ingest_trace_events(
                             line_no=rec.line_no,
                             text=text,
                             decoded_text=dec,
+                            user=rec.user or extract_user_from_text(text, dec),
                             raw_keyword=rec.keyword,
                             notes=rec.notes,
                         )
@@ -1011,6 +1169,7 @@ def ingest_trace_events(
                                 line_no=line_no,
                                 text=line,
                                 decoded_text=dec,
+                                user=extract_user_from_text(line, dec),
                             )
                         )
             except OSError as exc:
@@ -1636,6 +1795,7 @@ def run_trace_with_events(
     event_cols: Sequence[str] = (),
     host_col: Optional[str] = None,
     source_col: Optional[str] = None,
+    user_col: Optional[str] = None,
     only_hosts: Sequence[str] = (),
     title: str = "Motlhala Trace Report",
     progress: Optional[ProgressReporter] = None,
@@ -1661,6 +1821,7 @@ def run_trace_with_events(
         event_cols=event_cols,
         host_col=host_col,
         source_col=source_col,
+        user_col=user_col,
         progress=progress,
     )
     all_targets = list(trace_targets)
@@ -1714,6 +1875,7 @@ def run_trace(
     event_cols: Sequence[str] = (),
     host_col: Optional[str] = None,
     source_col: Optional[str] = None,
+    user_col: Optional[str] = None,
     title: str = "Motlhala Trace Report",
     progress: Optional[ProgressReporter] = None,
 ) -> TraceReport:
@@ -1744,6 +1906,7 @@ def run_trace(
         event_cols=event_cols,
         host_col=host_col,
         source_col=source_col,
+        user_col=user_col,
         title=title,
         progress=progress,
     )
@@ -1832,6 +1995,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="COL",
         help="CSV column identifying the event source or table/channel name.",
+    )
+    parser.add_argument(
+        "--user-col",
+        dest="user_col",
+        default=None,
+        metavar="COL",
+        help="CSV column identifying the user/account for attribution in extracts and reports.",
     )
     parser.add_argument(
         "--clean-csv",
@@ -2217,6 +2387,7 @@ def _run_db_mode(args: argparse.Namespace, reg: RuleRegistry, all_keywords: List
                     event_cols=event_cols,
                     host_col=args.host_col,
                     source_col=args.source_col,
+                    user_col=args.user_col,
                     title=args.title,
                     progress=prog,
                 )
@@ -2561,6 +2732,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 event_cols=event_cols,
                 host_col=args.host_col,
                 source_col=args.source_col,
+                user_col=args.user_col,
                 only_hosts=only_hosts,
                 title=args.title,
                 progress=prog,

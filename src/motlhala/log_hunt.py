@@ -256,6 +256,7 @@ class LogMatch:
     focus_text: str = ""
     notes: str = ""
     decoded_text: str = ""
+    user: str = ""
 
     def to_dict(self, include_context: bool) -> Dict[str, object]:
         d: Dict[str, object] = {
@@ -3968,6 +3969,24 @@ _TS_CSV_CANDIDATES: Tuple[str, ...] = (
     "time",
     "date",
 )
+_USER_CSV_CANDIDATES: Tuple[str, ...] = (
+    "user",
+    "username",
+    "user_name",
+    "accountname",
+    "account_name",
+    "initiatingprocessaccountname",
+    "targetusername",
+    "subjectusername",
+    "account",
+    "actor",
+    "logonaccount",
+    "logonuser",
+    "user.name",
+    "principal",
+    "uid_name",
+    "su_user",
+)
 _RE_BARE_DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 
 
@@ -4193,11 +4212,23 @@ def iter_records_from_file(
             or obj.get("Computer")
             or ""
         )
+        low_obj_meta = {str(k).strip().lower(): v for k, v in obj.items()}
+        raw_user = ""
+        for u_cand in _USER_CSV_CANDIDATES:
+            u_val = low_obj_meta.get(u_cand)
+            if u_val is not None and str(u_val).strip():
+                raw_user = str(u_val).strip()
+                break
+        if not raw_user and _is_journal_dict(obj):
+            for jk in ("SUDO_USER", "USER"):
+                jv = obj.get(jk)
+                if jv is not None and str(jv).strip():
+                    raw_user = str(jv).strip()
+                    break
         focus_s = ""
         if focus_col_low:
-            low_obj_f = {str(k).strip().lower(): v for k, v in obj.items()}
-            if focus_col_low in low_obj_f and low_obj_f[focus_col_low] is not None:
-                focus_s = str(low_obj_f[focus_col_low])
+            if focus_col_low in low_obj_meta and low_obj_meta[focus_col_low] is not None:
+                focus_s = str(low_obj_meta[focus_col_low])
             elif line_s:
                 focus_s = _extract_field_from_line(line_s, focus_col_clean)
         return LogMatch(
@@ -4214,6 +4245,7 @@ def iter_records_from_file(
             hostname=_resolve_host(raw_host),
             focus_text=focus_s,
             notes=str(obj.get("notes") or obj.get("note") or ""),
+            user=raw_user,
         )
 
     if fmt == "journal":
@@ -4336,6 +4368,13 @@ def iter_records_from_file(
                     raw_host = str(val).strip()
                     break
 
+            raw_user = ""
+            for u_col in _USER_CSV_CANDIDATES:
+                val = low_row.get(u_col)
+                if val is not None and str(val).strip():
+                    raw_user = str(val).strip()
+                    break
+
             notes_s = ""
             for n_col in ("notes", "note", "analyst_notes", "comment", "comments"):
                 val = low_row.get(n_col)
@@ -4377,6 +4416,7 @@ def iter_records_from_file(
                 focus_text=focus_s,
                 notes=notes_s,
                 decoded_text=" | ".join(decoded_parts_csv),
+                user=raw_user,
             )
             if not has_meta_filter or _match_passes_filters(rec, inc_src, exc_src, inc_host, exc_host):
                 yield rec

@@ -269,6 +269,18 @@ def _safe_parse_ts_epoch(ts_str: str) -> Optional[float]:
     return dt.timestamp() if dt is not None else None
 
 
+def _resolve_event_user(raw_user: object, text: str = "", decoded_text: str = "") -> str:
+    """Return stored event user when present, else infer best-effort from raw/decoded text."""
+    s = str(raw_user or "").strip()
+    if s:
+        return s
+    if not text and not decoded_text:
+        return ""
+    from . import trace_hunt
+
+    return trace_hunt.extract_user_from_text(text, decoded_text)
+
+
 class TraceGraphDB:
     """Persistent SQLite graph store linking typed nodes, events, traces, and directed edges."""
 
@@ -323,6 +335,7 @@ class TraceGraphDB:
                 ts TEXT NOT NULL DEFAULT '',
                 ts_epoch REAL,
                 host TEXT NOT NULL DEFAULT '',
+                user TEXT NOT NULL DEFAULT '',
                 source TEXT NOT NULL DEFAULT '',
                 file TEXT NOT NULL DEFAULT '',
                 line_no INTEGER NOT NULL DEFAULT 0,
@@ -458,9 +471,12 @@ class TraceGraphDB:
             self.conn.execute("ALTER TABLE events ADD COLUMN verified INTEGER NOT NULL DEFAULT 0")
         if "verified_at" not in ev_cols:
             self.conn.execute("ALTER TABLE events ADD COLUMN verified_at TEXT NOT NULL DEFAULT ''")
+        if "user" not in ev_cols:
+            self.conn.execute("ALTER TABLE events ADD COLUMN user TEXT NOT NULL DEFAULT ''")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_events_triage ON events(triage_status)")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_events_mitre_ov ON events(mitre_override)")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_events_verified ON events(verified)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_events_user ON events(user)")
         try:
             self.conn.execute(
                 """
@@ -541,19 +557,24 @@ class TraceGraphDB:
         line_no: int,
         text: str,
         decoded_text: str = "",
+        user: str = "",
         manual: bool = False,
         notes: str = "",
     ) -> Tuple[int, bool]:
         fp = _event_fingerprint(ts, host, source, file_p, line_no, text)
-        row = self.conn.execute("SELECT id FROM events WHERE fingerprint = ?", (fp,)).fetchone()
+        u_clean = (user or "").strip()
+        row = self.conn.execute("SELECT id, user FROM events WHERE fingerprint = ?", (fp,)).fetchone()
         if row is not None:
-            return int(row["id"]), False
+            ev_id = int(row["id"])
+            if u_clean and not str(row["user"] or "").strip():
+                self.conn.execute("UPDATE events SET user = ? WHERE id = ? AND user = ''", (u_clean, ev_id))
+            return ev_id, False
         cur = self.conn.execute(
             """
-            INSERT INTO events (fingerprint, ts, ts_epoch, host, source, file, line_no, text, decoded_text, manual, notes)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO events (fingerprint, ts, ts_epoch, host, user, source, file, line_no, text, decoded_text, manual, notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (fp, ts, ts_epoch, host, source, file_p, line_no, text, decoded_text, 1 if manual else 0, notes),
+            (fp, ts, ts_epoch, host, u_clean, source, file_p, line_no, text, decoded_text, 1 if manual else 0, notes),
         )
         ev_id = int(cur.lastrowid)
         if self.fts5_enabled:
@@ -667,6 +688,7 @@ class TraceGraphDB:
                     line_no=ev.line_no,
                     text=ev.text,
                     decoded_text=ev.decoded_text,
+                    user=ev.user,
                     manual=False,
                     notes=ev.notes,
                 )
@@ -761,6 +783,7 @@ class TraceGraphDB:
                         line_no=f.event.line_no,
                         text=f.event.text,
                         decoded_text=f.event.decoded_text,
+                        user=f.event.user,
                         manual=False,
                         notes=f.event.notes,
                     )
@@ -954,6 +977,7 @@ class TraceGraphDB:
         text: str,
         *,
         host: str = "",
+        user: str = "",
         ts: str = "",
         source: str = "manual",
         node_specs: Sequence[str] = (),
@@ -965,6 +989,7 @@ class TraceGraphDB:
     ) -> Dict[str, object]:
         ts_str = (ts or "").strip()
         ts_ep = _safe_parse_ts_epoch(ts_str)
+        user_val = _resolve_event_user(user, text)
         with self.conn:
             ev_id, _ = self._upsert_event(
                 ts=ts_str,
@@ -974,6 +999,7 @@ class TraceGraphDB:
                 file_p="manual",
                 line_no=0,
                 text=text,
+                user=user_val,
                 manual=manual,
                 notes=notes,
             )
@@ -1128,6 +1154,7 @@ class TraceGraphDB:
                 line_no=int(r["line_no"]),
                 text=str(r["text"]),
                 decoded_text=str(r["decoded_text"]),
+                user=_resolve_event_user(r["user"] if "user" in r.keys() else "", str(r["text"]), str(r["decoded_text"])),
                 notes=str(r["notes"]),
             )
             for r in rows
@@ -1660,11 +1687,11 @@ class TraceGraphDB:
         if q_clean:
             like = f"%{q_clean}%"
             clauses.append(
-                "(LOWER(e.text) LIKE ? OR LOWER(e.decoded_text) LIKE ? OR LOWER(e.host) LIKE ? OR LOWER(e.source) LIKE ? "
+                "(LOWER(e.text) LIKE ? OR LOWER(e.decoded_text) LIKE ? OR LOWER(e.host) LIKE ? OR LOWER(e.user) LIKE ? OR LOWER(e.source) LIKE ? "
                 "OR LOWER(e.notes) LIKE ? OR EXISTS ("
                 "SELECT 1 FROM findings f WHERE f.event_id = e.id AND (LOWER(f.rule_name) LIKE ? OR LOWER(f.tags_json) LIKE ?)))"
             )
-            params.extend([like, like, like, like, like, like, like])
+            params.extend([like, like, like, like, like, like, like, like])
 
         if not clauses:
             total = int(self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
@@ -1716,7 +1743,7 @@ class TraceGraphDB:
             int(r["id"]): dict(r)
             for r in self.conn.execute(
                 f"""
-                SELECT id, ts, host, source, file, line_no,
+                SELECT id, ts, host, user, source, file, line_no,
                        SUBSTR(text, 1, 500) AS text,
                        SUBSTR(decoded_text, 1, 500) AS decoded_text,
                        notes, manual, triage_status, severity_override, mitre_override, verified, verified_at
@@ -1814,6 +1841,7 @@ class TraceGraphDB:
                     "id": eid,
                     "ts": str(ev.get("ts") or ""),
                     "host": host_val,
+                    "user": _resolve_event_user(ev.get("user"), str(ev.get("text") or ""), str(ev.get("decoded_text") or "")),
                     "source": str(ev.get("source") or ""),
                     "file": str(ev.get("file") or ""),
                     "line_no": int(ev.get("line_no") or 0),
@@ -2105,7 +2133,7 @@ class TraceGraphDB:
     ) -> Optional[Dict[str, object]]:
         """Build a chronological trace of events leading up to event_id (Trace > Entity > Host)."""
         tgt_row = self.conn.execute(
-            "SELECT id, ts, ts_epoch, host, source, file, line_no, SUBSTR(text, 1, 600) AS text, SUBSTR(decoded_text, 1, 600) AS decoded_text, notes, manual, triage_status, severity_override, mitre_override, verified, verified_at FROM events WHERE id = ?",
+            "SELECT id, ts, ts_epoch, host, user, source, file, line_no, SUBSTR(text, 1, 600) AS text, SUBSTR(decoded_text, 1, 600) AS decoded_text, notes, manual, triage_status, severity_override, mitre_override, verified, verified_at FROM events WHERE id = ?",
             (int(event_id),),
         ).fetchone()
         noise_ev_sql = "" if include_noise else "AND triage_status != 'noise'"
@@ -2260,7 +2288,7 @@ class TraceGraphDB:
             int(r["id"]): dict(r)
             for r in self.conn.execute(
                 f"""
-                SELECT id, ts, ts_epoch, host, source, file, line_no,
+                SELECT id, ts, ts_epoch, host, user, source, file, line_no,
                        SUBSTR(text, 1, 600) AS text,
                        SUBSTR(decoded_text, 1, 600) AS decoded_text,
                        notes, manual, triage_status, severity_override, mitre_override, verified, verified_at
@@ -2354,6 +2382,7 @@ class TraceGraphDB:
                     "is_target": eid == tid,
                     "ts": str(ev.get("ts") or ""),
                     "host": str(ev.get("host") or ""),
+                    "user": _resolve_event_user(ev.get("user"), str(ev.get("text") or ""), str(ev.get("decoded_text") or "")),
                     "source": str(ev.get("source") or ""),
                     "file": str(ev.get("file") or ""),
                     "line_no": int(ev.get("line_no") or 0),
@@ -2373,6 +2402,7 @@ class TraceGraphDB:
                 }
             )
         tgt_out = {k: v for k, v in tgt.items() if k != "ts_epoch"}
+        tgt_out["user"] = _resolve_event_user(tgt.get("user"), str(tgt.get("text") or ""), str(tgt.get("decoded_text") or ""))
         tgt_out["verified"] = bool(tgt.get("verified"))
         tgt_out["verified_at"] = str(tgt.get("verified_at") or "")
         tgt_ov = _override_marker_fields(str(tgt.get("mitre_override") or ""))
@@ -2394,12 +2424,13 @@ class TraceGraphDB:
     def get_event_detail(self, event_id: int) -> Optional[Dict[str, object]]:
         """Return full untruncated event details, all findings + ATT&CK, linked nodes, and traces."""
         row = self.conn.execute(
-            "SELECT id, ts, host, source, file, line_no, text, decoded_text, notes, manual, triage_status, severity_override, mitre_override, verified, verified_at FROM events WHERE id = ?",
+            "SELECT id, ts, host, user, source, file, line_no, text, decoded_text, notes, manual, triage_status, severity_override, mitre_override, verified, verified_at FROM events WHERE id = ?",
             (int(event_id),),
         ).fetchone()
         if row is None:
             return None
         ev = dict(row)
+        ev["user"] = _resolve_event_user(ev.get("user"), str(ev.get("text") or ""), str(ev.get("decoded_text") or ""))
         ev["verified"] = bool(ev.get("verified"))
         ev["verified_at"] = str(ev.get("verified_at") or "")
         eid = int(ev["id"])
@@ -2509,7 +2540,7 @@ class TraceGraphDB:
             hph = ",".join("?" for _ in host_filter)
             ev_rows = self.conn.execute(
                 f"""
-                SELECT id, ts, ts_epoch, host, source, file, line_no, text, decoded_text, notes, mitre_override, severity_override, verified, verified_at
+                SELECT id, ts, ts_epoch, host, user, source, file, line_no, text, decoded_text, notes, mitre_override, severity_override, verified, verified_at
                 FROM events
                 WHERE LOWER(host) IN ({hph}) {noise_sql} {ver_sql}
                 ORDER BY (ts_epoch IS NULL) ASC, ts_epoch ASC, id ASC
@@ -2519,7 +2550,7 @@ class TraceGraphDB:
         else:
             ev_rows = self.conn.execute(
                 f"""
-                SELECT id, ts, ts_epoch, host, source, file, line_no, text, decoded_text, notes, mitre_override, severity_override, verified, verified_at
+                SELECT id, ts, ts_epoch, host, user, source, file, line_no, text, decoded_text, notes, mitre_override, severity_override, verified, verified_at
                 FROM events
                 WHERE 1=1 {noise_sql} {ver_sql}
                 ORDER BY (ts_epoch IS NULL) ASC, ts_epoch ASC, id ASC
@@ -2539,6 +2570,7 @@ class TraceGraphDB:
                 line_no=int(r["line_no"] or 0),
                 text=str(r["text"] or ""),
                 decoded_text=str(r["decoded_text"] or ""),
+                user=_resolve_event_user(r["user"], str(r["text"] or ""), str(r["decoded_text"] or "")),
                 notes=str(r["notes"] or ""),
                 verified=bool(r["verified"]),
                 verified_at=str(r["verified_at"] or ""),
@@ -2739,15 +2771,22 @@ class TraceGraphDB:
             if eids:
                 ph = ",".join("?" for _ in eids)
                 full_rows = {
-                    int(r["id"]): (str(r["text"] or ""), str(r["decoded_text"] or ""), str(r["notes"] or ""))
+                    int(r["id"]): (
+                        str(r["user"] or ""),
+                        str(r["text"] or ""),
+                        str(r["decoded_text"] or ""),
+                        str(r["notes"] or ""),
+                    )
                     for r in self.conn.execute(
-                        f"SELECT id, text, decoded_text, notes FROM events WHERE id IN ({ph})", eids
+                        f"SELECT id, user, text, decoded_text, notes FROM events WHERE id IN ({ph})", eids
                     ).fetchall()
                 }
                 for s in steps:
                     eid_s = int(s["event_id"])
                     if eid_s in full_rows:
-                        s["text"], s["decoded_text"], s["notes"] = full_rows[eid_s]
+                        raw_u, full_t, full_d, full_n = full_rows[eid_s]
+                        s["text"], s["decoded_text"], s["notes"] = full_t, full_d, full_n
+                        s["user"] = _resolve_event_user(raw_u, full_t, full_d)
             if verified_only:
                 steps = [s for s in steps if s.get("verified")]
                 for idx_v, s_v in enumerate(steps, 1):
@@ -2787,7 +2826,7 @@ class TraceGraphDB:
             step_rows = self.conn.execute(
                 f"""
                 SELECT ts.trace_db_id, ts.step_index, ts.stage, ts.rule_id, ts.severity, ts.summary,
-                       ts.event_id, ev.ts AS event_ts, ev.host AS event_host, ev.source AS event_source,
+                       ts.event_id, ev.ts AS event_ts, ev.host AS event_host, COALESCE(ev.user, '') AS event_user, ev.source AS event_source,
                        ev.file AS event_file, ev.line_no AS event_line_no,
                        ev.text AS event_text, ev.decoded_text AS event_decoded, ev.notes AS event_notes,
                        ev.mitre_override AS event_mitre_override,
@@ -2842,6 +2881,7 @@ class TraceGraphDB:
                         "is_target": False,
                         "ts": str(r["event_ts"] or ""),
                         "host": str(r["event_host"] or tr.get("host") or ""),
+                        "user": _resolve_event_user(r["event_user"], str(r["event_text"] or r["summary"] or ""), str(r["event_decoded"] or "")),
                         "source": str(r["event_source"] or "trace"),
                         "file": str(r["event_file"] or ""),
                         "line_no": int(r["event_line_no"] or 0),
@@ -2865,7 +2905,7 @@ class TraceGraphDB:
             ph = ",".join("?" for _ in clean_ids)
             rows = self.conn.execute(
                 f"""
-                SELECT id, ts, ts_epoch, host, source, file, line_no, text, decoded_text, notes, mitre_override, severity_override, verified, verified_at
+                SELECT id, ts, ts_epoch, host, user, source, file, line_no, text, decoded_text, notes, mitre_override, severity_override, verified, verified_at
                 FROM events
                 WHERE id IN ({ph}) {"" if include_noise else "AND triage_status != 'noise'"} {"AND verified = 1" if verified_only else ""}
                 ORDER BY (ts_epoch IS NULL) ASC, ts_epoch ASC, id ASC
@@ -2924,6 +2964,7 @@ class TraceGraphDB:
                         "is_target": False,
                         "ts": str(r["ts"] or ""),
                         "host": str(r["host"] or ""),
+                        "user": _resolve_event_user(r["user"], str(r["text"] or ""), str(r["decoded_text"] or "")),
                         "source": str(r["source"] or ""),
                         "file": str(r["file"] or ""),
                         "line_no": int(r["line_no"] or 0),
@@ -3085,16 +3126,16 @@ class TraceGraphDB:
         if q_clean:
             like = f"%{q_clean}%"
             clauses.append(
-                "(LOWER(e.text) LIKE ? OR LOWER(e.decoded_text) LIKE ? OR LOWER(e.host) LIKE ? OR LOWER(e.source) LIKE ? "
+                "(LOWER(e.text) LIKE ? OR LOWER(e.decoded_text) LIKE ? OR LOWER(e.host) LIKE ? OR LOWER(e.user) LIKE ? OR LOWER(e.source) LIKE ? "
                 "OR LOWER(e.notes) LIKE ? OR EXISTS ("
                 "SELECT 1 FROM findings f WHERE f.event_id = e.id AND (LOWER(f.rule_name) LIKE ? OR LOWER(f.tags_json) LIKE ?)))"
             )
-            params.extend([like, like, like, like, like, like, like])
+            params.extend([like, like, like, like, like, like, like, like])
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         ev_rows = self.conn.execute(
             f"""
-            SELECT e.id, e.ts, e.ts_epoch, e.host, e.source, e.file, e.line_no,
+            SELECT e.id, e.ts, e.ts_epoch, e.host, e.user, e.source, e.file, e.line_no,
                    e.text, e.decoded_text, e.notes, e.mitre_override, e.severity_override, e.verified, e.verified_at
             FROM events e
             {where_sql}
@@ -3117,6 +3158,7 @@ class TraceGraphDB:
                 line_no=int(r["line_no"] or 0),
                 text=str(r["text"] or ""),
                 decoded_text=str(r["decoded_text"] or ""),
+                user=_resolve_event_user(r["user"], str(r["text"] or ""), str(r["decoded_text"] or "")),
                 notes=str(r["notes"] or ""),
                 verified=bool(r["verified"]),
                 verified_at=str(r["verified_at"] or ""),
@@ -3413,7 +3455,7 @@ class TraceGraphDB:
                 ev_ph = ",".join("?" for _ in ev_ids)
                 raw_ev = self.conn.execute(
                     f"""
-                    SELECT id, ts, ts_epoch, host, source, file, line_no,
+                    SELECT id, ts, ts_epoch, host, user, source, file, line_no,
                            SUBSTR(text, 1, 1000) AS text,
                            SUBSTR(decoded_text, 1, 1000) AS decoded_text,
                            manual, notes
@@ -3425,6 +3467,7 @@ class TraceGraphDB:
                 ev_rows = []
                 for r in raw_ev:
                     d = dict(r)
+                    d["user"] = _resolve_event_user(d.get("user"), str(d.get("text") or ""), str(d.get("decoded_text") or ""))
                     d["role"] = ev_roles.get(int(d["id"]), "")
                     ev_rows.append(d)
                 ev_rows.sort(
@@ -3470,7 +3513,8 @@ class TraceGraphDB:
                        ts.event_id,
                        ev.ts AS event_ts, SUBSTR(ev.text, 1, 500) AS event_text,
                        SUBSTR(ev.decoded_text, 1, 1000) AS event_decoded,
-                       ev.host AS event_host
+                       ev.host AS event_host,
+                       COALESCE(ev.user, '') AS event_user
                 FROM trace_steps ts
                 LEFT JOIN events ev ON ev.id = ts.event_id
                 WHERE ts.trace_db_id IN ({placeholders})
@@ -3496,6 +3540,11 @@ class TraceGraphDB:
                 sd = dict(s)
                 tid_k = int(sd.pop("trace_db_id"))
                 ev_id_s = sd.pop("event_id", None)
+                sd["event_user"] = _resolve_event_user(
+                    sd.get("event_user"),
+                    str(sd.get("event_text") or ""),
+                    str(sd.get("event_decoded") or ""),
+                )
                 rid_s = str(sd.get("rule_id") or "")
                 if ev_id_s is not None and (int(ev_id_s), rid_s) in nd_by_ev_rule:
                     sd.update(_attack_fields_from_rows([nd_by_ev_rule[(int(ev_id_s), rid_s)]]))
@@ -3714,6 +3763,7 @@ class TraceGraphDB:
                 line_no=int(r["line_no"]),
                 text=str(r["text"]),
                 decoded_text=str(r["decoded_text"]),
+                user=_resolve_event_user(r["user"] if "user" in r.keys() else "", str(r["text"]), str(r["decoded_text"])),
                 notes=str(r["notes"]),
                 verified=bool(r["verified"]) if "verified" in r.keys() else False,
                 verified_at=str(r["verified_at"] or "") if "verified_at" in r.keys() else "",
@@ -3795,11 +3845,11 @@ class TraceGraphDB:
             for st in steps:
                 ev_id = st["event_id"]
                 ev = ev_map.get(int(ev_id)) if ev_id is not None else TraceEvent(
-                    event_id=0, ts="", ts_epoch=None, host=str(tr["host"]), source="manual", file="manual", line_no=0, text=str(st["summary"])
+                    event_id=0, ts="", ts_epoch=None, host=str(tr["host"]), source="manual", file="manual", line_no=0, text=str(st["summary"]), user=_resolve_event_user("", str(st["summary"]))
                 )
                 if ev is None:
                     ev = TraceEvent(
-                        event_id=0, ts="", ts_epoch=None, host=str(tr["host"]), source="manual", file="manual", line_no=0, text=str(st["summary"])
+                        event_id=0, ts="", ts_epoch=None, host=str(tr["host"]), source="manual", file="manual", line_no=0, text=str(st["summary"]), user=_resolve_event_user("", str(st["summary"]))
                     )
                 st_rid = str(st["rule_id"])
                 st_tags: Tuple[str, ...] = ()
