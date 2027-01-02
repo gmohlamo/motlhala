@@ -1160,3 +1160,158 @@ func TestEventDetailClipboardCopyPickerAndInstantYank(t *testing.T) {
 		t.Fatalf("expected Full Event Summary copied, got %q", captured)
 	}
 }
+
+func TestNetEnumViewCategoriesLoopsAndTargetsRollup(t *testing.T) {
+	app := &AppState{
+		DBPath:     "case.db",
+		ActiveView: ViewEvents,
+		FocusPane:  PaneEventList,
+		NetEnum: NetEnumBreakdown{
+			Summary: NetEnumSummary{
+				TotalItems:       3,
+				TotalLoops:       1,
+				TotalConnections: 1,
+				TotalEnum:        1,
+				UniqueTargets:    2,
+				InternalTargets:  1,
+				InternetTargets:  1,
+			},
+			Categories: []NetEnumCategory{
+				{Key: "loop", Label: "Programmatic Loops", Count: 1, LoopCount: 1, MaxSeverity: "high"},
+				{Key: "connection", Label: "Remote Connections", Count: 1, LoopCount: 0, MaxSeverity: "medium"},
+				{Key: "ad_domain_enum", Label: "AD / Domain Enum", Count: 1, LoopCount: 0, MaxSeverity: "high"},
+			},
+			Targets: []NetEnumTarget{
+				{Target: "10.0.1.1-254", IPScope: "internal", Protocols: []string{"ping"}, Ports: []string{}, SourceHosts: []string{"web01"}, HitCount: 1, ViaLoop: true, MaxSeverity: "high", EventIDs: []int{1}},
+				{Target: "c2.invalid", IPScope: "internet", Protocols: []string{"http"}, Ports: []string{"443"}, SourceHosts: []string{"web01"}, HitCount: 1, ViaLoop: false, MaxSeverity: "medium", EventIDs: []int{2}},
+			},
+			Items: []NetEnumItem{
+				{EventID: 1, TS: "2026-12-16 09:00:00", SourceHost: "web01", Kind: "loop", Category: "loop", Protocol: "ping", IsLoop: true, LoopKind: "BASH FOR", TargetSummary: "10.0.1.1-254", IPScope: "internal", EstimatedTargets: 254, Severity: "high", FromDecoded: true, Snippet: "for i in $(seq 1 254); do ping 10.0.1.$i; done", LoopDetail: "BASH FOR over 10.0.1.1-254 (~254 target(s))"},
+				{EventID: 2, TS: "2026-12-16 09:01:00", SourceHost: "web01", Kind: "connection", Category: "connection", Protocol: "http", IsLoop: false, TargetSummary: "c2.invalid", Ports: "443", IPScope: "internet", EstimatedTargets: 1, Severity: "medium", Snippet: "curl https://c2.invalid/beacon"},
+				{EventID: 3, TS: "2026-12-16 09:02:00", SourceHost: "web01", Kind: "enum", Category: "ad_domain_enum", Protocol: "enum", IsLoop: false, Severity: "high", Snippet: "ldapsearch -x -H ldap://dc01.corp.local"},
+			},
+		},
+	}
+
+	// Switch to [4] Conn & Enum via '4'
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: '4'}, nil)
+	if app.ActiveView != ViewNetEnum || app.FocusPane != PaneNetCats {
+		t.Fatalf("expected ViewNetEnum / PaneNetCats on '4', got view=%v pane=%v", app.ActiveView, app.FocusPane)
+	}
+	outWide := RenderScreen(app, 128, 30)
+	for _, needle := range []string{"[4] Conn & Enum", "Programmatic Loops", "10.0.1.1-254", "BASH FOR", "[B64]", "c2.invalid", "ldapsearch"} {
+		if !strings.Contains(outWide, needle) {
+			t.Fatalf("expected wide NetEnum view to contain %q", needle)
+		}
+	}
+	// Verify 80x24 and 110x32 header compatibility
+	out110 := RenderScreen(app, 110, 32)
+	if !strings.Contains(out110, "[1] Events & Trace") || !strings.Contains(out110, "[4] Net") {
+		t.Fatalf("expected 110-col header to retain [1] Events & Trace and [4] Net")
+	}
+	out80 := RenderScreen(app, 80, 24)
+	if !strings.Contains(out80, "[4]Net") || !strings.Contains(out80, "Conn & Enum") {
+		t.Fatalf("expected 80-col NetEnum view to render cleanly")
+	}
+
+	// Toggle loops-only ('L')
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'L'}, nil)
+	if !app.NetLoopsOnly || len(app.filteredNetEnumItems()) != 1 || app.filteredNetEnumItems()[0].EventID != 1 {
+		t.Fatalf("expected L to filter to only the 1 loop item, got %+v", app.filteredNetEnumItems())
+	}
+
+	// Toggle Unique Targets Rollup ('t')
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 't'}, nil)
+	if !app.NetTargetMode {
+		t.Fatalf("expected 't' to enable NetTargetMode")
+	}
+	tgtOut := RenderScreen(app, 120, 28)
+	for _, needle := range []string{"Target Rollup (2)", "10.0.1.1-254", "INT", "EXT", "VIA LOOP", "c2.invalid"} {
+		if !strings.Contains(tgtOut, needle) {
+			t.Fatalf("expected Target Rollup view to contain %q", needle)
+		}
+	}
+
+	// Pressing Enter on target jumps to Events filtered by subnet prefix "10.0.1."
+	handleKey(app, nil, KeyEvent{Kind: KeyEnter}, nil)
+	if app.ActiveView != ViewEvents || app.EventQuery != "10.0.1." {
+		t.Fatalf("expected Enter on IP-range target to filter Events by '10.0.1.', got view=%v query=%q", app.ActiveView, app.EventQuery)
+	}
+}
+
+func TestMultiSelectVisualRangeHighlightAndBulkModals(t *testing.T) {
+	app := &AppState{
+		DBPath:     "case.db",
+		ActiveView: ViewEvents,
+		FocusPane:  PaneEventList,
+		Events: []EventListItem{
+			{ID: 10, TS: "2026-12-16 10:00:00", Host: "web01", Text: "curl https://one.invalid", Severity: "high"},
+			{ID: 11, TS: "2026-12-16 10:01:00", Host: "web01", Text: "curl https://two.invalid", Severity: "high"},
+			{ID: 12, TS: "2026-12-16 10:02:00", Host: "web01", Text: "curl https://three.invalid", Severity: "low"},
+		},
+		SelectedEventIdx: 0,
+	}
+
+	// Start Visual Range Select with 's', extend down 1 row -> highlights IDs 10 & 11
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 's'}, nil)
+	handleKey(app, nil, KeyEvent{Kind: KeyDown}, nil)
+	if !app.VisualSelectActive {
+		t.Fatalf("expected VisualSelectActive=true")
+	}
+	visOut := RenderScreen(app, 110, 28)
+	if !strings.Contains(visOut, "VISUAL:2") || !strings.Contains(visOut, "▌") {
+		t.Fatalf("expected VISUAL:2 badge and range highlight gutter in Events view")
+	}
+	ids := app.selectedEventIDsForAction()
+	if len(ids) != 2 || ids[0] != 10 || ids[1] != 11 {
+		t.Fatalf("expected selected IDs [10 11], got %v", ids)
+	}
+
+	// Open Bulk Delete confirm modal with 'd'
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'd'}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalConfirmDelete || app.Modal.DeleteKind != "events" || len(app.Modal.DeleteEventIDs) != 2 {
+		t.Fatalf("expected bulk ModalConfirmDelete(events, 2), got %+v", app.Modal)
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyEsc}, nil) // cancel delete
+
+	// Commit visual range to pins with Space, then press 'e' -> Bulk Edit modal
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: ' '}, nil)
+	if app.VisualSelectActive || !app.PinnedEvents[10] || !app.PinnedEvents[11] || app.PinnedEvents[12] {
+		t.Fatalf("expected Space to commit [10, 11] to PinnedEvents, got %+v", app.PinnedEvents)
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'e'}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalEditEvent || len(app.EditEventIDs) != 2 {
+		t.Fatalf("expected bulk ModalEditEvent for 2 IDs, got %+v", app.Modal)
+	}
+	bulkOut := RenderScreen(app, 80, 24)
+	for _, needle := range []string{"Bulk Edit 2 Event(s)", "Keep", "Verified", "Automated", "Keep existing", "blank = keep"} {
+		if !strings.Contains(bulkOut, needle) {
+			t.Fatalf("expected bulk Edit Event modal to contain %q, got: %s", needle, bulkOut)
+		}
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyEsc}, nil)
+
+	// Open Bulk MITRE Picker with 'm'
+	app.MitreCatalog = []MitreCatalogItem{
+		{ID: "T1518.001", Name: "Security Software Discovery", Tactic: "Discovery", Category: "discovery"},
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'm'}, nil)
+	if app.Modal == nil || app.Modal.Kind != ModalMitrePicker || len(app.MitrePickerEventIDs) != 2 {
+		t.Fatalf("expected bulk ModalMitrePicker for 2 IDs, got %+v", app.Modal)
+	}
+	mpOut := RenderScreen(app, 100, 28)
+	if !strings.Contains(mpOut, "2 selected events") {
+		t.Fatalf("expected bulk MITRE picker title to mention '2 selected events'")
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyEsc}, nil)
+
+	// 'A' toggles select-all (all 3), then 'A' again clears
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'A'}, nil)
+	if len(app.PinnedEvents) != 3 {
+		t.Fatalf("expected 'A' to select all 3 events, got %+v", app.PinnedEvents)
+	}
+	handleKey(app, nil, KeyEvent{Kind: KeyRune, Rune: 'A'}, nil)
+	if len(app.PinnedEvents) != 0 {
+		t.Fatalf("expected second 'A' to clear selection, got %+v", app.PinnedEvents)
+	}
+}

@@ -1459,6 +1459,178 @@ class TestTraceGraphDB(unittest.TestCase):
             with open(cli_ioc, encoding="utf-8", newline="") as fh:
                 self.assertEqual(next(csv.reader(fh)), ["ioc_value", "ts"])
 
+    def test_connections_enum_loops_and_rpc(self) -> None:
+        import base64
+
+        b64_loop = base64.b64encode(
+            b"for i in $(seq 1 10); do ping -c 1 8.8.8.$i; done"
+        ).decode()
+        log_lines = [
+            "2026-12-16 09:00:00 for i in $(seq 1 254); do ping -c 1 -W 1 10.0.1.$i; done",
+            "2026-12-16 09:01:00 for p in 22 80 443 445; do timeout 1 bash -c \"echo >/dev/tcp/10.0.2.5/$p\"; done",
+            "2026-12-16 09:02:00 for ip in 10.0.3.{1..20}; do nc -zv $ip 22; done",
+            "2026-12-16 09:03:00 while read h; do ssh -o BatchMode=yes admin@$h id; done < targets.txt",
+            "2026-12-16 09:04:00 1..50 | % { Test-NetConnection -ComputerName \"172.16.0.$_\" -Port 445 }",
+            "2026-12-16 09:05:00 python3 -c \"import socket; [socket.create_connection(('10.9.9.9', p)) for p in range(1, 30)]\"",
+            f"2026-12-16 09:06:00 echo {b64_loop} | base64 -d | bash",
+            "2026-12-16 09:07:00 ssh svc@db01.corp.local -p 2222",
+            "2026-12-16 09:08:00 curl https://c2.invalid/beacon",
+            "2026-12-16 09:09:00 whoami && sudo -l",
+            "2026-12-16 09:10:00 ldapsearch -x -H ldap://dc01.corp.local -b dc=corp,dc=local",
+            "2026-12-16 09:11:00 systemctl status falcon-sensor",
+            "2026-12-16 09:12:00 ping -c 1 1.1.1.9",
+        ]
+
+        with tempfile.TemporaryDirectory(prefix="mh_net_enum_") as tmp:
+            db_p = os.path.join(tmp, "net.db")
+            log_p = os.path.join(tmp, "net.log")
+            with open(log_p, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(log_lines) + "\n")
+
+            env = dict(os.environ)
+            env["PYTHONPATH"] = _SRC_DIR
+            p_ing = subprocess.run(
+                [sys.executable, "-B", "-m", "motlhala", "trace", log_p, "--db", db_p, "--host", "web01", "--no-progress"],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p_ing.returncode, 0, p_ing.stderr)
+
+            with trace_db.TraceGraphDB(db_p) as db:
+                res = db.get_connections_and_enum()
+                s = res["summary"]
+                self.assertGreaterEqual(s["total_loops"], 7, res["items"])
+                self.assertGreaterEqual(s["total_connections"], 3)
+                self.assertGreaterEqual(s["total_enum"], 4)
+                self.assertGreaterEqual(s["internal_targets"], 3)
+                self.assertGreaterEqual(s["internet_targets"], 2)
+
+                tgts = {t["target"]: t for t in res["targets"]}
+                self.assertIn("10.0.1.1-254", tgts)
+                self.assertTrue(tgts["10.0.1.1-254"]["via_loop"])
+                self.assertEqual(tgts["10.0.1.1-254"]["ip_scope"], "internal")
+
+                self.assertIn("10.0.2.5", tgts)
+                self.assertIn("22", tgts["10.0.2.5"]["ports"])
+                self.assertIn("445", tgts["10.0.2.5"]["ports"])
+
+                self.assertIn("10.0.3.1-20", tgts)
+                self.assertIn("<file:targets.txt>", tgts)
+                self.assertEqual(tgts["<file:targets.txt>"]["ip_scope"], "file")
+
+                self.assertIn("172.16.0.1-50", tgts)
+                self.assertIn("10.9.9.9", tgts)
+                self.assertIn("1-29", tgts["10.9.9.9"]["ports"])
+
+                self.assertIn("8.8.8.1-10", tgts)
+                self.assertEqual(tgts["8.8.8.1-10"]["ip_scope"], "internet")
+                self.assertTrue(any(it["from_decoded"] and it["is_loop"] for it in res["items"]))
+
+                self.assertIn("db01.corp.local", tgts)
+                self.assertIn("2222", tgts["db01.corp.local"]["ports"])
+                self.assertIn("c2.invalid", tgts)
+
+                cat_keys = {c["key"] for c in res["categories"]}
+                for expected in ("loop", "connection", "user_priv_enum", "ad_domain_enum", "defense_enum"):
+                    self.assertIn(expected, cat_keys, cat_keys)
+
+                # Noise exclusion, host filter, and verified-only filter
+                evs = db.list_events()["events"]
+                noisy_ev = next(e for e in evs if "1.1.1.9" in e["text"])
+                db.set_events_triage([noisy_ev["id"]], "noise")
+                res_no_noise = db.get_connections_and_enum()
+                self.assertNotIn("1.1.1.9", {t["target"] for t in res_no_noise["targets"]})
+                res_with_noise = db.get_connections_and_enum(include_noise=True)
+                self.assertIn("1.1.1.9", {t["target"] for t in res_with_noise["targets"]})
+
+                ver_ev = next(e for e in evs if "c2.invalid" in e["text"])
+                db.set_events_verified([ver_ev["id"]], True)
+                res_ver = db.get_connections_and_enum(verified_only=True)
+                self.assertEqual({t["target"] for t in res_ver["targets"]}, {"c2.invalid"})
+
+                res_other_host = db.get_connections_and_enum(hosts=["nonexistent"])
+                self.assertEqual(res_other_host["summary"]["total_items"], 0)
+
+            # RPC roundtrip
+            reqs = [{"id": 1, "method": "connections_enum"}]
+            p_rpc = subprocess.run(
+                [sys.executable, "-B", "-m", "motlhala", "trace", "--db", db_p, "--_rpc"],
+                input="\n".join(json.dumps(r) for r in reqs) + "\n",
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p_rpc.returncode, 0, p_rpc.stderr)
+            resps = [json.loads(ln) for ln in p_rpc.stdout.splitlines() if ln.strip()]
+            self.assertTrue(resps and resps[0]["ok"], resps)
+            self.assertGreaterEqual(resps[0]["result"]["summary"]["total_loops"], 7)
+
+    def test_bulk_update_and_delete_events_db_and_rpc(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mh_bulk_") as tmp:
+            db_p = os.path.join(tmp, "bulk.db")
+            log_p = os.path.join(tmp, "bulk.log")
+            with open(log_p, "w", encoding="utf-8") as fh:
+                fh.write("2026-12-16 10:00:00 curl https://one.invalid/a\n")
+                fh.write("2026-12-16 10:01:00 curl https://two.invalid/b\n")
+                fh.write("2026-12-16 10:02:00 curl https://three.invalid/c\n")
+
+            env = dict(os.environ)
+            env["PYTHONPATH"] = _SRC_DIR
+            p_ing = subprocess.run(
+                [sys.executable, "-B", "-m", "motlhala", "trace", log_p, "--db", db_p, "--host", "web01", "--no-progress"],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p_ing.returncode, 0, p_ing.stderr)
+
+            with trace_db.TraceGraphDB(db_p) as db:
+                evs = db.list_events()["events"]
+                self.assertEqual(len(evs), 3)
+                e1, e2, e3 = evs[0]["id"], evs[1]["id"], evs[2]["id"]
+
+                # Bulk update e1 and e2; e3 stays untouched
+                res_u = db.update_events_bulk(
+                    [e1, e2],
+                    triage_status="confirmed",
+                    severity_override="critical",
+                    mitre_override="T1518.001",
+                    notes="bulk triaged",
+                )
+                self.assertEqual(res_u["updated"], 2)
+                d1 = db.get_event_detail(e1)["event"]
+                d2 = db.get_event_detail(e2)["event"]
+                d3 = db.get_event_detail(e3)["event"]
+                for d in (d1, d2):
+                    self.assertEqual(d["triage_status"], "confirmed")
+                    self.assertEqual(d["severity_override"], "critical")
+                    self.assertEqual(d["mitre_override"], "T1518.001")
+                    self.assertTrue(d["verified"])
+                    self.assertEqual(d["notes"], "bulk triaged")
+                self.assertEqual(d3["triage_status"], "active")
+                self.assertEqual(d3["notes"], "")
+                self.assertFalse(d3["verified"])
+
+                # Selective partial update leaves other columns alone
+                db.update_events_bulk([e1, e2], mitre_override="")
+                self.assertEqual(db.get_event_detail(e1)["event"]["mitre_override"], "")
+                self.assertEqual(db.get_event_detail(e1)["event"]["notes"], "bulk triaged")
+                self.assertFalse(db.get_event_detail(e1)["event"]["verified"])
+
+            # RPC update_events_bulk + delete_events
+            reqs = [
+                {"id": 1, "method": "update_events_bulk", "params": {"event_ids": [e1, e2], "triage_status": "noise"}},
+                {"id": 2, "method": "delete_events", "params": {"event_ids": [e1, e2]}},
+                {"id": 3, "method": "list_events", "params": {"include_noise": True}},
+            ]
+            p_rpc = subprocess.run(
+                [sys.executable, "-B", "-m", "motlhala", "trace", "--db", db_p, "--_rpc"],
+                input="\n".join(json.dumps(r) for r in reqs) + "\n",
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p_rpc.returncode, 0, p_rpc.stderr)
+            resps = [json.loads(ln) for ln in p_rpc.stdout.splitlines() if ln.strip()]
+            self.assertTrue(all(r["ok"] for r in resps), resps)
+            self.assertEqual(resps[0]["result"]["updated"], 2)
+            self.assertEqual(resps[1]["result"]["deleted"], 2)
+            self.assertEqual(resps[2]["result"]["total"], 1)
+            self.assertEqual(resps[2]["result"]["events"][0]["id"], e3)
+
 
 if __name__ == "__main__":
     unittest.main()

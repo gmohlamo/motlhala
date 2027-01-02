@@ -29,6 +29,8 @@ const (
 	ansiBgPillOn = "\x1b[48;5;31m\x1b[97m\x1b[1m"
 	ansiBgSel    = "\x1b[48;5;24m\x1b[97m"
 	ansiBgSelDim = "\x1b[48;5;237m\x1b[97m"
+	ansiBgPin    = "\x1b[48;5;23m\x1b[38;5;254m"
+	ansiBgVisual = "\x1b[48;5;29m\x1b[97m"
 	ansiBgTarget = "\x1b[48;5;52m\x1b[97m"
 	ansiBgBox    = "\x1b[48;5;234m\x1b[38;5;252m"
 	ansiBgFoot   = "\x1b[48;5;235m\x1b[38;5;250m"
@@ -40,6 +42,7 @@ const (
 	ViewEvents ViewMode = iota
 	ViewGraph
 	ViewMitre
+	ViewNetEnum
 )
 
 type PaneID int
@@ -52,6 +55,8 @@ const (
 	PaneLeadup
 	PaneMitreTactics
 	PaneMitreTechs
+	PaneNetCats
+	PaneNetItems
 )
 
 type InspectorTab int
@@ -102,9 +107,10 @@ type ModalState struct {
 	Fields     []FormField
 	ActiveIdx  int
 	Hint       string
-	ConfirmMsg string
-	DeleteKind string // "edge" or "node"
-	DeleteID   int
+	ConfirmMsg     string
+	DeleteKind     string // "edge", "node", or "events"
+	DeleteID       int
+	DeleteEventIDs []int
 }
 
 type GraphRow struct {
@@ -144,6 +150,19 @@ type AppState struct {
 	SelectedTechIdx   int
 	TechScroll        int
 
+	// Connections, Loops & Enumeration view state ([4] Conn & Enum)
+	NetEnum         NetEnumBreakdown
+	LoadingNetEnum  bool
+	netEnumSeq      int
+	NetCatIdx       int
+	NetCatScroll    int
+	NetItemIdx      int
+	NetItemScroll   int
+	NetTargetIdx    int
+	NetTargetScroll int
+	NetTargetMode   bool
+	NetLoopsOnly    bool
+
 	// Multi-host focus filter state (empty = all hosts)
 	AvailableHosts   []HostStat
 	FocusHosts       []string
@@ -157,6 +176,7 @@ type AppState struct {
 	ShowNoise               bool
 	VerifiedOnly            bool
 	EditEventID             int
+	EditEventIDs            []int
 	EditEventHost           string
 	EditEventSource         string
 	EditEventLoc            string
@@ -164,15 +184,21 @@ type AppState struct {
 	EditEventStatusIdx      int
 	EditEventSevIdx         int
 	EditEventVerified       bool
+	EditEventVerifiedMode   int // bulk: 0=Keep, 1=Verified, 2=Automated
 	EditEventMitre          string
+	EditEventMitreAction    int // bulk: 0=Keep, 1=Set, 2=ResetAuto
 	EditEventNotes          string
 	EditEventNotesCursor    int
 	EditEventReturnDetail   bool
+	VisualSelectActive      bool
+	VisualAnchorIdx         int
+	VisualPane              PaneID
 	CopyPickerItems         []copyItem
 	CopyPickerIdx           int
 	CopyPickerReturn        ModalKind
 	MitreCatalog            []MitreCatalogItem
 	MitrePickerEventID      int
+	MitrePickerEventIDs     []int
 	MitrePickerQuery        string
 	MitrePickerIdx          int
 	MitrePickerScroll       int
@@ -956,15 +982,123 @@ func (a *AppState) buildInspectorLines(width int) []string {
 	return out
 }
 
+func (a *AppState) visualRangeBounds(pane PaneID) (int, int, bool) {
+	if !a.VisualSelectActive || a.VisualPane != pane {
+		return 0, 0, false
+	}
+	var cur, n int
+	switch pane {
+	case PaneEventList:
+		cur, n = a.SelectedEventIdx, len(a.Events)
+	case PaneLeadup:
+		if a.Leadup != nil {
+			cur, n = a.LeadupSelIdx, len(a.Leadup.Steps)
+		}
+	case PaneNetItems:
+		if !a.NetTargetMode {
+			cur, n = a.NetItemIdx, len(a.filteredNetEnumItems())
+		}
+	default:
+		return 0, 0, false
+	}
+	if n == 0 {
+		return 0, 0, false
+	}
+	lo, hi := a.VisualAnchorIdx, cur
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	lo = maxInt(0, minInt(n-1, lo))
+	hi = maxInt(0, minInt(n-1, hi))
+	return lo, hi, true
+}
+
+func (a *AppState) isRowInVisualRange(pane PaneID, idx int) bool {
+	lo, hi, ok := a.visualRangeBounds(pane)
+	return ok && idx >= lo && idx <= hi
+}
+
+func (a *AppState) selectedEventIDsForAction() []int {
+	seen := make(map[int]bool)
+	for id, on := range a.PinnedEvents {
+		if on && id > 0 {
+			seen[id] = true
+		}
+	}
+	if a.VisualSelectActive {
+		if lo, hi, ok := a.visualRangeBounds(a.VisualPane); ok {
+			switch a.VisualPane {
+			case PaneEventList:
+				for i := lo; i <= hi && i < len(a.Events); i++ {
+					if a.Events[i].ID > 0 {
+						seen[a.Events[i].ID] = true
+					}
+				}
+			case PaneLeadup:
+				if a.Leadup != nil {
+					for i := lo; i <= hi && i < len(a.Leadup.Steps); i++ {
+						if a.Leadup.Steps[i].EventID > 0 {
+							seen[a.Leadup.Steps[i].EventID] = true
+						}
+					}
+				}
+			case PaneNetItems:
+				items := a.filteredNetEnumItems()
+				for i := lo; i <= hi && i < len(items); i++ {
+					if items[i].EventID > 0 {
+						seen[items[i].EventID] = true
+					}
+				}
+			}
+		}
+	}
+	if len(seen) > 0 {
+		out := make([]int, 0, len(seen))
+		for id := range seen {
+			out = append(out, id)
+		}
+		// Simple insertion sort to avoid adding sort import to render.go
+		for i := 1; i < len(out); i++ {
+			v := out[i]
+			j := i - 1
+			for j >= 0 && out[j] > v {
+				out[j+1] = out[j]
+				j--
+			}
+			out[j+1] = v
+		}
+		return out
+	}
+	if a.ActiveView == ViewNetEnum && a.FocusPane == PaneNetItems && !a.NetTargetMode {
+		items := a.filteredNetEnumItems()
+		if a.NetItemIdx >= 0 && a.NetItemIdx < len(items) && items[a.NetItemIdx].EventID > 0 {
+			return []int{items[a.NetItemIdx].EventID}
+		}
+	}
+	if a.ActiveView == ViewEvents {
+		if a.FocusPane == PaneLeadup && a.Leadup != nil && a.LeadupSelIdx >= 0 && a.LeadupSelIdx < len(a.Leadup.Steps) && a.Leadup.Steps[a.LeadupSelIdx].EventID > 0 {
+			return []int{a.Leadup.Steps[a.LeadupSelIdx].EventID}
+		}
+		if a.SelectedEventIdx >= 0 && a.SelectedEventIdx < len(a.Events) && a.Events[a.SelectedEventIdx].ID > 0 {
+			return []int{a.Events[a.SelectedEventIdx].ID}
+		}
+	}
+	return nil
+}
+
 func renderTopHeader(a *AppState, w int) string {
 	dbName := filepath.Base(a.DBPath)
 	p1 := " [1] Events & Trace "
 	p2 := " [2] Graph Explorer "
 	p3 := " [3] MITRE ATT&CK "
+	p4 := " [4] Conn & Enum "
 	if w < 102 {
 		p1 = " [1]Events "
 		p2 = " [2]Graph "
 		p3 = " [3]ATT&CK "
+		p4 = " [4]Net "
+	} else if w < 122 {
+		p4 = " [4] Net "
 	}
 	pill := func(lbl string, active bool) string {
 		if active {
@@ -972,14 +1106,14 @@ func renderTopHeader(a *AppState, w int) string {
 		}
 		return ansiMuted + lbl + ansiBgHdr
 	}
-	pills := pill(p1, a.ActiveView == ViewEvents) + " " + pill(p2, a.ActiveView == ViewGraph) + " " + pill(p3, a.ActiveView == ViewMitre)
+	pills := pill(p1, a.ActiveView == ViewEvents) + " " + pill(p2, a.ActiveView == ViewGraph) + " " + pill(p3, a.ActiveView == ViewMitre) + " " + pill(p4, a.ActiveView == ViewNetEnum)
 	brand := " ◆ MOTLHALA CASE GRAPH "
 	if w < 90 {
 		brand = " ◆ MOTLHALA "
 	}
 	left := ansiBgHdr + ansiBold + ansiAccent + brand + ansiReset + ansiBgHdr + ansiMuted + "│ " + ansiWhite + dbName + ansiBgHdr + "  " + pills
 	right := ""
-	if a.Summary.TimeStart != "" && w >= 122 {
+	if a.Summary.TimeStart != "" && w >= 142 {
 		right = ansiMuted + shortTS(a.Summary.TimeStart) + " → " + shortTS(a.Summary.TimeEnd) + " "
 	}
 	space := w - visibleRuneLen(left) - visibleRuneLen(right)
@@ -1096,6 +1230,9 @@ func renderEventsView(a *AppState, w, bodyH int) []string {
 	if a.EventQuery != "" {
 		tags = append(tags, "/"+a.EventQuery)
 	}
+	if lo, hi, ok := a.visualRangeBounds(PaneEventList); ok {
+		tags = append(tags, fmt.Sprintf("VISUAL:%d", hi-lo+1))
+	}
 	if len(a.PinnedEvents) > 0 {
 		tags = append(tags, fmt.Sprintf("PIN:%d", len(a.PinnedEvents)))
 	}
@@ -1167,13 +1304,29 @@ func renderEventsView(a *AppState, w, bodyH int) []string {
 			tsS := padRunes(shortTS(ev.TS), 19)
 			rsS := padRunes(ruleOrSrc, 18)
 			txtS := clipRunes(ev.Text, cmdW)
+			inVis := a.isRowInVisualRange(PaneEventList, idx)
+			isPin := a.PinnedEvents[ev.ID]
+			gutter := " "
+			if idx == a.SelectedEventIdx {
+				gutter = selMark
+			} else if inVis {
+				gutter = "▌"
+			}
 			if idx == a.SelectedEventIdx {
 				bg := ansiBgSel
 				if a.FocusPane != PaneEventList {
 					bg = ansiBgSelDim
+				} else if inVis {
+					bg = ansiBgVisual
 				}
-				line := fmt.Sprintf("%s%s %s  %s  %s  %s  %s", selMark, pinMark, tsS, hostS, badge, rsS, txtS)
+				line := fmt.Sprintf("%s%s %s  %s  %s  %s  %s", gutter, pinMark, tsS, hostS, badge, rsS, txtS)
 				evBody = append(evBody, bg+padRunes(line, innerW)+ansiReset)
+			} else if inVis {
+				line := fmt.Sprintf("%s%s %s  %s  %s  %s  %s", gutter, pinMark, tsS, hostS, badge, rsS, txtS)
+				evBody = append(evBody, ansiBgVisual+padRunes(line, innerW)+ansiReset)
+			} else if isPin {
+				line := fmt.Sprintf(" %s %s  %s  %s  %s  %s", pinMark, tsS, hostS, badge, rsS, txtS)
+				evBody = append(evBody, ansiBgPin+padRunes(line, innerW)+ansiReset)
 			} else if isNoise {
 				line := fmt.Sprintf(" %s %s  %s  %s  %s  %s", pinMark, tsS, hostS, badge, rsS, txtS)
 				evBody = append(evBody, ansiMuted+padRunes(line, innerW)+ansiReset)
@@ -1249,16 +1402,26 @@ func renderEventsView(a *AppState, w, bodyH int) []string {
 			}
 			txtS := clipRunes(hostLbl+st.Text, cmdW)
 			isSel := i == a.LeadupSelIdx
+			inVis := a.isRowInVisualRange(PaneLeadup, i)
+			isPin := a.PinnedEvents[st.EventID]
 			if isSel {
 				bg := ansiBgSel
 				if a.FocusPane != PaneLeadup {
 					bg = ansiBgSelDim
+				} else if inVis {
+					bg = ansiBgVisual
 				}
 				if st.IsTarget && a.FocusPane != PaneLeadup {
 					bg = ansiBgTarget
 				}
 				raw := fmt.Sprintf("▸%s #%02d %s  %s  %s", pinMark, st.StepIndex, tagS, tsS, txtS)
 				disp = append(disp, luLine{stepIdx: i, text: bg + padRunes(raw, innerW) + ansiReset})
+			} else if inVis {
+				raw := fmt.Sprintf("▌%s #%02d %s  %s  %s", pinMark, st.StepIndex, tagS, tsS, txtS)
+				disp = append(disp, luLine{stepIdx: i, text: ansiBgVisual + padRunes(raw, innerW) + ansiReset})
+			} else if isPin {
+				raw := fmt.Sprintf(" %s #%02d %s  %s  %s", pinMark, st.StepIndex, tagS, tsS, txtS)
+				disp = append(disp, luLine{stepIdx: i, text: ansiBgPin + padRunes(raw, innerW) + ansiReset})
 			} else if st.IsTarget {
 				disp = append(disp, luLine{stepIdx: i, text: ansiBgTarget + padRunes(fmt.Sprintf(" %s #%02d %s  %s  %s", pinMark, st.StepIndex, tagS, tsS, txtS), innerW) + ansiReset})
 			} else {
@@ -1546,6 +1709,373 @@ func renderMitreView(a *AppState, w, bodyH int) []string {
 	return joinHorizontal(leftBox, rightBox, leftW, rightW, "")
 }
 
+func (a *AppState) filteredNetEnumItems() []NetEnumItem {
+	catKey := ""
+	if a.NetCatIdx > 0 && a.NetCatIdx <= len(a.NetEnum.Categories) {
+		catKey = a.NetEnum.Categories[a.NetCatIdx-1].Key
+	}
+	var out []NetEnumItem
+	for _, it := range a.NetEnum.Items {
+		if catKey != "" && it.Category != catKey {
+			continue
+		}
+		if a.NetLoopsOnly && !it.IsLoop {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
+func netScopeBadge(scope string) (string, string) {
+	switch strings.ToLower(scope) {
+	case "internal":
+		return "INT ", ansiCyan
+	case "internet":
+		return "EXT ", ansiRed
+	case "cidr":
+		return "CIDR", ansiOrange
+	case "file":
+		return "FILE", ansiMagenta
+	case "hostname":
+		return "HOST", ansiYellow
+	default:
+		return "    ", ansiMuted
+	}
+}
+
+func renderNetEnumView(a *AppState, w, bodyH int) []string {
+	leftW := maxInt(24, minInt(40, w*32/100))
+	rightW := maxInt(30, w-leftW)
+	lInner := maxInt(18, leftW-2)
+	rInner := maxInt(22, rightW-2)
+
+	// --- Left Pane: Categories ---
+	cTitle := fmt.Sprintf("Conn & Enum (%d)", a.NetEnum.Summary.TotalItems)
+	cRight := fmt.Sprintf("%dL %dC %dT", a.NetEnum.Summary.TotalLoops, a.NetEnum.Summary.TotalConnections, a.NetEnum.Summary.UniqueTargets)
+	if hb := hostFocusBadge(a); hb != "" {
+		cRight = hb
+	}
+	if a.LoadingNetEnum && len(a.NetEnum.Categories) == 0 {
+		cTitle = "Loading Conn & Enum..."
+		cRight = ""
+	}
+	barW := maxInt(3, minInt(7, lInner-25))
+	catNameW := maxInt(9, lInner-barW-9)
+	cHdr := fmt.Sprintf(" %s  %4s  %s", padRunes("CATEGORY", catNameW), "HITS", padRunes("SHARE", barW))
+	cBody := make([]string, 0, bodyH-2)
+	cBody = append(cBody, ansiBold+ansiBlue+padRunes(cHdr, lInner)+ansiReset)
+
+	totalRows := 1 + len(a.NetEnum.Categories)
+	cVis := maxInt(1, bodyH-4)
+	if a.NetCatIdx < a.NetCatScroll {
+		a.NetCatScroll = a.NetCatIdx
+	}
+	if a.NetCatIdx >= a.NetCatScroll+cVis {
+		a.NetCatScroll = a.NetCatIdx - cVis + 1
+	}
+	if a.NetCatScroll < 0 {
+		a.NetCatScroll = 0
+	}
+	maxHits := 0
+	for _, cat := range a.NetEnum.Categories {
+		if cat.Count > maxHits {
+			maxHits = cat.Count
+		}
+	}
+	if a.LoadingNetEnum && len(a.NetEnum.Categories) == 0 {
+		cBody = append(cBody, ansiMuted+" Scanning loops & connections..."+ansiReset)
+	} else {
+		for r := 0; r < cVis; r++ {
+			idx := a.NetCatScroll + r
+			if idx >= totalRows {
+				break
+			}
+			isSel := idx == a.NetCatIdx
+			if idx == 0 {
+				raw := fmt.Sprintf("▸%s  %4d  %s", padRunes("ALL ACTIVITY", catNameW), a.NetEnum.Summary.TotalItems, strings.Repeat(" ", barW))
+				if isSel {
+					bg := ansiBgSel
+					if a.FocusPane != PaneNetCats {
+						bg = ansiBgSelDim
+					}
+					cBody = append(cBody, bg+padRunes(raw, lInner)+ansiReset)
+				} else {
+					cBody = append(cBody, ansiAccent+" "+padRunes("ALL ACTIVITY", catNameW)+ansiReset+fmt.Sprintf("  %4d", a.NetEnum.Summary.TotalItems))
+				}
+				continue
+			}
+			cat := a.NetEnum.Categories[idx-1]
+			col := sevColor(cat.MaxSeverity)
+			if cat.Key == "loop" {
+				col = ansiOrange
+			}
+			bar := renderBar(cat.Count, maxHits, barW, col)
+			pfx := " "
+			if isSel {
+				pfx = "▸"
+			}
+			nm := padRunes(cat.Label, catNameW)
+			if isSel {
+				bg := ansiBgSel
+				if a.FocusPane != PaneNetCats {
+					bg = ansiBgSelDim
+				}
+				plain := fmt.Sprintf("%s%s  %4d  %s", pfx, nm, cat.Count, strings.Repeat("█", maxInt(1, cat.Count*barW/maxInt(1, maxHits))))
+				cBody = append(cBody, bg+padRunes(plain, lInner)+ansiReset)
+			} else {
+				cBody = append(cBody, fmt.Sprintf("%s%s%s%s  %4d  %s", pfx, col, nm, ansiReset, cat.Count, bar))
+			}
+		}
+	}
+	for len(cBody) < bodyH-3 {
+		cBody = append(cBody, "")
+	}
+	sumLine := fmt.Sprintf(" INT:%d  EXT:%d  ENUM:%d", a.NetEnum.Summary.InternalTargets, a.NetEnum.Summary.InternetTargets, a.NetEnum.Summary.TotalEnum)
+	cBody = append(cBody, ansiMuted+clipRunes(sumLine, lInner)+ansiReset)
+	leftBox := renderBox(cTitle, cRight, cBody, leftW, bodyH, a.FocusPane == PaneNetCats, ansiAccent)
+
+	// --- Right Pane: Activity/Loops table OR Unique Targets Rollup ---
+	detailRows := 4
+	tblRowsH := maxInt(2, bodyH-2-detailRows)
+	rBody := make([]string, 0, bodyH-2)
+	var rTitle, rRight string
+
+	if a.NetTargetMode {
+		targets := a.NetEnum.Targets
+		if a.NetTargetIdx >= len(targets) && len(targets) > 0 {
+			a.NetTargetIdx = len(targets) - 1
+		}
+		if a.NetTargetIdx < 0 {
+			a.NetTargetIdx = 0
+		}
+		rTitle = fmt.Sprintf("Target Rollup (%d)", len(targets))
+		rRight = "t:activity  Enter:filter  o:inspect"
+		tgtW := maxInt(12, rInner-36)
+		hdr := fmt.Sprintf(" %-4s  %s  %-9s  %-8s  %4s  %s", "SCOP", padRunes("TARGET / RANGE", tgtW), "PROTO", "PORTS", "HITS", "L")
+		rBody = append(rBody, ansiBold+ansiBlue+padRunes(hdr, rInner)+ansiReset)
+
+		listVis := maxInt(1, tblRowsH-1)
+		if len(targets) == 0 {
+			rBody = append(rBody, ansiMuted+" No remote targets or sweep ranges detected."+ansiReset)
+		} else {
+			if a.NetTargetIdx < a.NetTargetScroll {
+				a.NetTargetScroll = a.NetTargetIdx
+			}
+			if a.NetTargetIdx >= a.NetTargetScroll+listVis {
+				a.NetTargetScroll = a.NetTargetIdx - listVis + 1
+			}
+			if a.NetTargetScroll < 0 {
+				a.NetTargetScroll = 0
+			}
+			for r := 0; r < listVis; r++ {
+				idx := a.NetTargetScroll + r
+				if idx >= len(targets) {
+					break
+				}
+				tg := targets[idx]
+				sb, sCol := netScopeBadge(tg.IPScope)
+				loopMark := " "
+				if tg.ViaLoop {
+					loopMark = "↺"
+				}
+				protoS := padRunes(emptyDash(strings.Join(tg.Protocols, ",")), 9)
+				portS := padRunes(emptyDash(strings.Join(tg.Ports, ",")), 8)
+				tgtS := padRunes(tg.Target, tgtW)
+				if idx == a.NetTargetIdx {
+					bg := ansiBgSel
+					if a.FocusPane != PaneNetItems {
+						bg = ansiBgSelDim
+					}
+					line := fmt.Sprintf("▸%s  %s  %s  %s  %4d  %s", sb, tgtS, protoS, portS, tg.HitCount, loopMark)
+					rBody = append(rBody, bg+padRunes(line, rInner)+ansiReset)
+				} else {
+					rBody = append(rBody, fmt.Sprintf(" %s%s%s  %s%s%s  %s  %s  %4d  %s%s%s",
+						sCol, sb, ansiReset,
+						sevColor(tg.MaxSeverity), tgtS, ansiReset,
+						protoS, portS, tg.HitCount,
+						ansiOrange, loopMark, ansiReset,
+					))
+				}
+			}
+		}
+		for len(rBody) < tblRowsH {
+			rBody = append(rBody, "")
+		}
+		rBody = append(rBody, ansiBorder+strings.Repeat("─", rInner)+ansiReset)
+		if len(targets) > 0 && a.NetTargetIdx >= 0 && a.NetTargetIdx < len(targets) {
+			sel := targets[a.NetTargetIdx]
+			sb, sCol := netScopeBadge(sel.IPScope)
+			loopTag := ""
+			if sel.ViaLoop {
+				loopTag = "  [VIA LOOP]"
+			}
+			rBody = append(rBody, padVisible(fmt.Sprintf(" %s%s%s %s%s%s%s", sCol, sb, ansiReset, ansiBold+ansiWhite, sel.Target, ansiReset, ansiOrange+loopTag+ansiReset), rInner))
+			rBody = append(rBody, ansiCyan+clipRunes(fmt.Sprintf(" Src: %s  │  %s .. %s", emptyDash(strings.Join(sel.SourceHosts, ", ")), emptyDash(shortTS(sel.FirstSeen)), emptyDash(shortTS(sel.LastSeen))), rInner)+ansiReset)
+			rBody = append(rBody, ansiMuted+clipRunes(fmt.Sprintf(" Events: %d  │  Protos: %s  │  Ports: %s", len(sel.EventIDs), emptyDash(strings.Join(sel.Protocols, ",")), emptyDash(strings.Join(sel.Ports, ","))), rInner)+ansiReset)
+		} else {
+			rBody = append(rBody, ansiMuted+" Press t to switch back to Activity/Loops view."+ansiReset)
+		}
+	} else {
+		items := a.filteredNetEnumItems()
+		activeCat := "ALL ACTIVITY"
+		if a.NetCatIdx > 0 && a.NetCatIdx <= len(a.NetEnum.Categories) {
+			activeCat = a.NetEnum.Categories[a.NetCatIdx-1].Label
+		}
+		if a.NetItemIdx >= len(items) && len(items) > 0 {
+			a.NetItemIdx = len(items) - 1
+		}
+		if a.NetItemIdx < 0 {
+			a.NetItemIdx = 0
+		}
+		rTitle = fmt.Sprintf("%s (%d)", activeCat, len(items))
+		var rTags []string
+		if a.NetLoopsOnly {
+			rTags = append(rTags, "LOOPS-ONLY")
+		}
+		if lo, hi, ok := a.visualRangeBounds(PaneNetItems); ok {
+			rTags = append(rTags, fmt.Sprintf("VISUAL:%d", hi-lo+1))
+		}
+		if len(a.PinnedEvents) > 0 {
+			rTags = append(rTags, fmt.Sprintf("PIN:%d", len(a.PinnedEvents)))
+		}
+		rTags = append(rTags, "s:sel  L:loops  t:targets  o:open")
+		rRight = strings.Join(rTags, "  ")
+
+		sumW := maxInt(10, rInner-46)
+		hdr := fmt.Sprintf("  %-11s %-9s %-10s %-14s %s", "TIME", "HOST", "TYPE", "TARGET", padRunes("SUMMARY / LOOP", sumW))
+		rBody = append(rBody, ansiBold+ansiBlue+padRunes(hdr, rInner)+ansiReset)
+
+		listVis := maxInt(1, tblRowsH-1)
+		if len(items) == 0 {
+			msg := " No matching connection attempts, loops, or enumeration."
+			if a.LoadingNetEnum {
+				msg = " Loading connection & enumeration activity..."
+			}
+			rBody = append(rBody, ansiMuted+msg+ansiReset)
+		} else {
+			if a.NetItemIdx < a.NetItemScroll {
+				a.NetItemScroll = a.NetItemIdx
+			}
+			if a.NetItemIdx >= a.NetItemScroll+listVis {
+				a.NetItemScroll = a.NetItemIdx - listVis + 1
+			}
+			if a.NetItemScroll < 0 {
+				a.NetItemScroll = 0
+			}
+			for r := 0; r < listVis; r++ {
+				idx := a.NetItemScroll + r
+				if idx >= len(items) {
+					break
+				}
+				it := items[idx]
+				pinMark := " "
+				if a.PinnedEvents[it.EventID] {
+					pinMark = "✓"
+				}
+				tsShort := shortTS(it.TS)
+				if len(tsShort) > 11 {
+					tsShort = tsShort[len(tsShort)-8:]
+				}
+				kindLbl := it.Protocol
+				if it.IsLoop && it.LoopKind != "" {
+					kindLbl = "↺" + strings.Split(it.LoopKind, " ")[0]
+				} else if it.Kind == "enum" {
+					kindLbl = it.Category
+				}
+				tgtTxt := it.TargetSummary
+				if it.Ports != "" && tgtTxt != "" {
+					tgtTxt += ":" + it.Ports
+				}
+				if tgtTxt == "" {
+					tgtTxt = "-"
+				}
+				sumTxt := it.Snippet
+				if it.LoopDetail != "" {
+					sumTxt = it.LoopDetail
+				}
+				if it.FromDecoded {
+					sumTxt = "[B64] " + sumTxt
+				}
+				if it.Verified {
+					sumTxt = "[VER] " + sumTxt
+				}
+				inVis := a.isRowInVisualRange(PaneNetItems, idx)
+				isPin := a.PinnedEvents[it.EventID]
+				if idx == a.NetItemIdx {
+					bg := ansiBgSel
+					if a.FocusPane != PaneNetItems {
+						bg = ansiBgSelDim
+					} else if inVis {
+						bg = ansiBgVisual
+					}
+					row := fmt.Sprintf("▸%s%-11s %-9s %-10s %-14s %s", pinMark, padRunes(tsShort, 11), padRunes(emptyDash(it.SourceHost), 9), padRunes(kindLbl, 10), padRunes(tgtTxt, 14), clipRunes(sumTxt, sumW))
+					rBody = append(rBody, bg+padRunes(row, rInner)+ansiReset)
+				} else if inVis {
+					row := fmt.Sprintf("▌%s%-11s %-9s %-10s %-14s %s", pinMark, padRunes(tsShort, 11), padRunes(emptyDash(it.SourceHost), 9), padRunes(kindLbl, 10), padRunes(tgtTxt, 14), clipRunes(sumTxt, sumW))
+					rBody = append(rBody, ansiBgVisual+padRunes(row, rInner)+ansiReset)
+				} else if isPin {
+					row := fmt.Sprintf(" %s%-11s %-9s %-10s %-14s %s", pinMark, padRunes(tsShort, 11), padRunes(emptyDash(it.SourceHost), 9), padRunes(kindLbl, 10), padRunes(tgtTxt, 14), clipRunes(sumTxt, sumW))
+					rBody = append(rBody, ansiBgPin+padRunes(row, rInner)+ansiReset)
+				} else {
+					kCol := ansiCyan
+					if it.IsLoop {
+						kCol = ansiOrange
+					} else if it.Kind == "enum" {
+						kCol = ansiMagenta
+					}
+					pCol := ansiGreen
+					if pinMark == " " {
+						pCol = ansiMuted
+					}
+					rBody = append(rBody, fmt.Sprintf(" %s%s%s%s%-11s%s %-9s %s%-10s%s %-14s %s",
+						pCol, pinMark, ansiReset,
+						ansiCyan, padRunes(tsShort, 11), ansiReset,
+						padRunes(emptyDash(it.SourceHost), 9),
+						kCol, padRunes(kindLbl, 10), ansiReset,
+						padRunes(tgtTxt, 14),
+						clipRunes(sumTxt, sumW),
+					))
+				}
+			}
+		}
+		for len(rBody) < tblRowsH {
+			rBody = append(rBody, "")
+		}
+		rBody = append(rBody, ansiBorder+strings.Repeat("─", rInner)+ansiReset)
+		if len(items) > 0 && a.NetItemIdx >= 0 && a.NetItemIdx < len(items) {
+			sel := items[a.NetItemIdx]
+			tags := ""
+			if sel.IsLoop {
+				tags += " [" + sel.LoopKind + "]"
+			}
+			if sel.FromDecoded {
+				tags += " [B64]"
+			}
+			if sel.Verified {
+				tags += " [VER]"
+			}
+			if sel.MitreTechniques != "" {
+				tags += " [" + strings.TrimSpace(strings.Split(sel.MitreTechniques, ",")[0]) + "]"
+			}
+			meta := fmt.Sprintf(" Event #%d  │  %s  │  %s%s", sel.EventID, emptyDash(sel.TS), emptyDash(sel.SourceHost), tags)
+			rBody = append(rBody, ansiCyan+clipRunes(meta, rInner)+ansiReset)
+			if sel.LoopDetail != "" {
+				rBody = append(rBody, ansiOrange+clipRunes(" Loop: "+sel.LoopDetail, rInner)+ansiReset)
+			} else if sel.TargetSummary != "" {
+				rBody = append(rBody, ansiGreen+clipRunes(fmt.Sprintf(" Target: %s (%s)  Ports: %s  Proto: %s", sel.TargetSummary, emptyDash(sel.IPScope), emptyDash(sel.Ports), sel.Protocol), rInner)+ansiReset)
+			} else {
+				rBody = append(rBody, ansiMuted+clipRunes(" Category: "+sel.Category+"  │  Proto: "+sel.Protocol, rInner)+ansiReset)
+			}
+			rBody = append(rBody, ansiWhite+clipRunes(" "+sel.Snippet, rInner)+ansiReset)
+		} else {
+			rBody = append(rBody, ansiMuted+" Select an entry and press o/Enter to inspect the full event."+ansiReset)
+		}
+	}
+	rightBox := renderBox(rTitle, rRight, rBody, rightW, bodyH, a.FocusPane == PaneNetItems, ansiCyan)
+	return joinHorizontal(leftBox, rightBox, leftW, rightW, "")
+}
+
 func renderGraphView(a *AppState, w, bodyH int) []string {
 	leftW := maxInt(32, minInt(46, w*34/100))
 	rightW := w - leftW
@@ -1818,6 +2348,8 @@ func RenderScreen(a *AppState, w, h int) string {
 		body = renderEventsView(a, w, bodyH)
 	} else if a.ActiveView == ViewMitre {
 		body = renderMitreView(a, w, bodyH)
+	} else if a.ActiveView == ViewNetEnum {
+		body = renderNetEnumView(a, w, bodyH)
 	} else {
 		body = renderGraphView(a, w, bodyH)
 	}
@@ -1829,14 +2361,16 @@ func RenderScreen(a *AppState, w, h int) string {
 	if foot == "" {
 		if a.ActiveView == ViewEvents {
 			if a.MitreFilter != "" {
-				foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  M:clear  o:open  m:marker  N:noise  V:noise  e:edit  i:IOCs  R:rebuild "
+				foot = " [1]Events [2]Graph [3]ATT&CK [4]Conn │ H:hosts M:clear o:open m:marker N:noise V:noise e:edit i:IOCs R:rebuild "
 			} else {
-				foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  Enter:trace/inspect  o:open  m:marker  N:noise  V:noise  e:edit  i:IOCs  R:rebuild "
+				foot = " [1]Events [2]Graph [3]ATT&CK [4]Conn │ H:hosts o:open m:marker N:noise V:noise e:edit i:IOCs R:rebuild ?:help "
 			}
 		} else if a.ActiveView == ViewMitre {
-			foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  Tab:pane  Enter:filter Events  F:tactic  i:IOCs  R:rebuild  ?:help  q:quit "
+			foot = " [1]Events [2]Graph [3]ATT&CK [4]Conn │ H:hosts Tab:pane Enter:filter F:tactic i:IOCs R:rebuild ?:help q:quit "
+		} else if a.ActiveView == ViewNetEnum {
+			foot = " [1]Events [2]Graph [3]ATT&CK [4]Conn │ H:hosts Tab:pane L:loops-only t:targets o:open Space:pin x:extract ?:help "
 		} else {
-			foot = " [1]Events [2]Graph [3]ATT&CK │ H:hosts  Tab:pane  Enter:pivot  c:type  B:b64  x:extract  i:IOCs  R:rebuild  ?:help  q:quit "
+			foot = " [1]Events [2]Graph [3]ATT&CK [4]Conn │ H:hosts Tab:pane Enter:pivot c:type B:b64 x:extract i:IOCs R:rebuild q:quit "
 		}
 	}
 	sb.WriteString(fmt.Sprintf("\x1b[%d;1H", h))
@@ -1879,7 +2413,8 @@ func renderModal(sb *strings.Builder, m *ModalState, w, h int) {
 	if m.Kind == ModalHelp {
 		content = []string{
 			ansiBold + ansiAccent + "Views & Navigation:" + ansiReset,
-			"  1 / 2 / 3      Switch view ([1] Events / [2] Graph / [3] MITRE ATT&CK)",
+			"  1 / 2 / 3 / 4  Switch view ([1]Events [2]Graph [3]ATT&CK [4]Conn & Enum)",
+			"  L / t          [4] Conn & Enum: toggle loops-only / unique targets rollup",
 			"  H              Choose host(s) to focus on across all views & extracts",
 			"  M              Open MITRE ATT&CK view (or clear active filter in [1])",
 			"  Tab/Shift+Tab  Cycle panes in current view (also h/l, Left/Right)",
@@ -1891,7 +2426,9 @@ func renderModal(sb *strings.Builder, m *ModalState, w, h int) {
 			"  b              Navigate back in jump/pivot history",
 			"",
 			ansiBold + ansiAccent + "Events, Tracing & Extraction:" + ansiReset,
-			"  Space          Pin / unpin focused event for batch extract / noise / verify",
+			"  Space / s      Pin single row / Visual Range highlight multi-select",
+			"  A / c          Select all listed rows / clear selection & pins",
+			"  d              Delete selected event(s) permanently (with confirm)",
 			"  v              Verify / unverify focused (or pinned) event(s) in [1]",
 			"  U              Toggle verified-only filter in Events view",
 			"  N              Mark pinned (or focused) event(s) as noise / restore active",
@@ -2427,18 +2964,48 @@ var editSeverityOptions = []extractOption{
 	{key: "critical", label: "Critical"},
 }
 
+var bulkEditStatusOptions = []extractOption{
+	{key: "__keep__", label: "Keep"},
+	{key: "active", label: "Active"},
+	{key: "suspicious", label: "Suspicious"},
+	{key: "confirmed", label: "Confirmed"},
+	{key: "noise", label: "Noise"},
+}
+
+var bulkEditSeverityOptions = []extractOption{
+	{key: "__keep__", label: "Keep"},
+	{key: "", label: "Auto"},
+	{key: "info", label: "Info"},
+	{key: "low", label: "Low"},
+	{key: "medium", label: "Med"},
+	{key: "high", label: "High"},
+	{key: "critical", label: "Crit"},
+}
+
+var bulkEditVerifiedOptions = []extractOption{
+	{key: "__keep__", label: "Keep"},
+	{key: "true", label: "Verified"},
+	{key: "false", label: "Automated"},
+}
+
 func renderEditEventModal(sb *strings.Builder, a *AppState, w, h int) {
+	isBulk := len(a.EditEventIDs) > 1
 	boxW := minInt(w-4, 80)
 	if boxW < 48 {
 		boxW = 48
 	}
 	innerW := boxW - 4
 
-	prov := fmt.Sprintf("Host: %s  │  Source: %s", emptyDash(a.EditEventHost), emptyDash(a.EditEventSource))
-	if a.EditEventLoc != "" {
-		prov += "  │  " + a.EditEventLoc
+	var prov string
+	if isBulk {
+		prov = fmt.Sprintf("Applying changes to %d selected event(s)  │  Host & Source (immutable)", len(a.EditEventIDs))
+	} else {
+		prov = fmt.Sprintf("Host: %s  │  Source: %s", emptyDash(a.EditEventHost), emptyDash(a.EditEventSource))
+		if a.EditEventLoc != "" {
+			prov += "  │  " + a.EditEventLoc
+		}
+		prov += "  (immutable)"
 	}
-	prov += "  (immutable)"
 
 	renderChips := func(rowIdx int, label string, opts []extractOption, selIdx int) string {
 		pfx := "  "
@@ -2464,21 +3031,26 @@ func renderEditEventModal(sb *strings.Builder, a *AppState, w, h int) {
 		return b.String()
 	}
 
-	verPfx := "  "
-	if a.EditEventRowIdx == 2 {
-		verPfx = "▸ "
-	}
-	verMark := "[ ] Automated Attribution"
-	if a.EditEventVerified {
-		verMark = "[✓] Analyst-Verified Attribution"
-	}
-	verLine := fmt.Sprintf("%s%-9s: %s", verPfx, "Verified", verMark)
-	if a.EditEventRowIdx == 2 {
-		verLine = ansiBgSel + padRunes(verLine, innerW) + ansiReset
-	} else if a.EditEventVerified {
-		verLine = ansiGreen + padRunes(verLine, innerW) + ansiReset
+	var verLine string
+	if isBulk {
+		verLine = renderChips(2, "Verified", bulkEditVerifiedOptions, a.EditEventVerifiedMode)
 	} else {
-		verLine = ansiWhite + padRunes(verLine, innerW) + ansiReset
+		verPfx := "  "
+		if a.EditEventRowIdx == 2 {
+			verPfx = "▸ "
+		}
+		verMark := "[ ] Automated Attribution"
+		if a.EditEventVerified {
+			verMark = "[✓] Analyst-Verified Attribution"
+		}
+		verLine = fmt.Sprintf("%s%-9s: %s", verPfx, "Verified", verMark)
+		if a.EditEventRowIdx == 2 {
+			verLine = ansiBgSel + padRunes(verLine, innerW) + ansiReset
+		} else if a.EditEventVerified {
+			verLine = ansiGreen + padRunes(verLine, innerW) + ansiReset
+		} else {
+			verLine = ansiWhite + padRunes(verLine, innerW) + ansiReset
+		}
 	}
 
 	mkPfx := "  "
@@ -2486,13 +3058,22 @@ func renderEditEventModal(sb *strings.Builder, a *AppState, w, h int) {
 		mkPfx = "▸ "
 	}
 	mkVal := "Auto (rule-matched)"
-	if strings.TrimSpace(a.EditEventMitre) != "" {
+	if isBulk {
+		switch a.EditEventMitreAction {
+		case 1:
+			mkVal = a.EditEventMitre
+		case 2:
+			mkVal = "Reset to auto (rule-matched)"
+		default:
+			mkVal = "Keep existing"
+		}
+	} else if strings.TrimSpace(a.EditEventMitre) != "" {
 		mkVal = a.EditEventMitre
 	}
 	mkLine := fmt.Sprintf("%s%-9s: %s  (Space/m:pick ATT&CK  Ctrl+X:auto)", mkPfx, "Marker", mkVal)
 	if a.EditEventRowIdx == 3 {
 		mkLine = ansiBgSel + padRunes(clipRunes(mkLine, innerW), innerW) + ansiReset
-	} else if strings.TrimSpace(a.EditEventMitre) != "" {
+	} else if (isBulk && a.EditEventMitreAction == 1) || (!isBulk && strings.TrimSpace(a.EditEventMitre) != "") {
 		mkLine = ansiGreen + padRunes(clipRunes(mkLine, innerW), innerW) + ansiReset
 	} else {
 		mkLine = ansiWhite + padRunes(clipRunes(mkLine, innerW), innerW) + ansiReset
@@ -2507,15 +3088,24 @@ func renderEditEventModal(sb *strings.Builder, a *AppState, w, h int) {
 	var noteLine string
 	if a.EditEventRowIdx == 4 {
 		noteLine = ansiAccent + noteLbl + ansiReset + ansiBgBox + renderEditableText(a.EditEventNotes, a.EditEventNotesCursor, noteAvail, true)
+	} else if isBulk && a.EditEventNotes == "" {
+		noteLine = ansiWhite + noteLbl + ansiReset + ansiBgBox + ansiMuted + "(blank = keep existing)" + ansiReset
 	} else {
 		noteLine = ansiWhite + noteLbl + ansiReset + ansiBgBox + clipRunes(a.EditEventNotes, noteAvail)
+	}
+
+	statusOpts := editStatusOptions
+	sevOpts := editSeverityOptions
+	if isBulk {
+		statusOpts = bulkEditStatusOptions
+		sevOpts = bulkEditSeverityOptions
 	}
 
 	lines := []string{
 		ansiMuted + clipRunes(prov, innerW) + ansiReset,
 		ansiBorder + strings.Repeat("─", innerW) + ansiReset,
-		renderChips(0, "Status", editStatusOptions, a.EditEventStatusIdx),
-		renderChips(1, "Severity", editSeverityOptions, a.EditEventSevIdx),
+		renderChips(0, "Status", statusOpts, a.EditEventStatusIdx),
+		renderChips(1, "Severity", sevOpts, a.EditEventSevIdx),
 		verLine,
 		mkLine,
 		noteLine,
@@ -2524,7 +3114,11 @@ func renderEditEventModal(sb *strings.Builder, a *AppState, w, h int) {
 	foot := "Up/Down/Tab:row  Left/Right/Space:cycle  Enter:save  Esc:cancel"
 	switch a.EditEventRowIdx {
 	case 2:
-		foot = "Up/Down/Tab:row  Space:toggle verified  Enter:save  Esc:cancel"
+		if isBulk {
+			foot = "Up/Down/Tab:row  Left/Right/Space:cycle  Enter:apply  Esc:cancel"
+		} else {
+			foot = "Up/Down/Tab:row  Space:toggle verified  Enter:save  Esc:cancel"
+		}
 	case 3:
 		foot = "Space/m:pick ATT&CK marker  Ctrl+X:reset auto  Enter:save  Esc:cancel"
 	case 4:
@@ -2535,6 +3129,9 @@ func renderEditEventModal(sb *strings.Builder, a *AppState, w, h int) {
 	left := maxInt(2, (w-boxW)/2)
 	inner := boxW - 2
 	title := fmt.Sprintf(" Edit Event #%d Attributes ", a.EditEventID)
+	if isBulk {
+		title = fmt.Sprintf(" Bulk Edit %d Event(s) ", len(a.EditEventIDs))
+	}
 	dash := maxInt(0, inner-1-len([]rune(title)))
 
 	writeAt := func(row, col int, s string) {
@@ -2859,6 +3456,9 @@ func renderMitrePickerModal(sb *strings.Builder, a *AppState, w, h int) {
 	left := maxInt(2, (w-boxW)/2)
 	inner := boxW - 2
 	title := fmt.Sprintf(" Change Marker (MITRE ATT&CK) — Event #%d ", a.MitrePickerEventID)
+	if len(a.MitrePickerEventIDs) > 1 {
+		title = fmt.Sprintf(" Change Marker (MITRE ATT&CK) — %d selected events ", len(a.MitrePickerEventIDs))
+	}
 	dash := maxInt(0, inner-1-len([]rune(title)))
 
 	writeAt := func(row, col int, s string) {

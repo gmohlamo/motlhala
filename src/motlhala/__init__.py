@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from . import binlog_hunt, completion, csv_utils, log_hunt, payloads, trace_db, trace_hunt, trace_rebuild, trace_report, trace_rules
+from . import binlog_hunt, completion, csv_utils, log_hunt, payloads, trace_db, trace_enum, trace_hunt, trace_rebuild, trace_report, trace_rules
 from .trace_db import TraceGraphDB
 from .trace_hunt import run_trace
 from .trace_rebuild import RebuiltFile, export_rebuilt_files, reconstruct_files
@@ -70,6 +70,7 @@ __all__ = [
     "payloads",
     "trace_hunt",
     "trace_db",
+    "trace_enum",
     "trace_rebuild",
     "trace_rules",
     "trace_report",

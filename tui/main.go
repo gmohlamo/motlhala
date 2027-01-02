@@ -25,6 +25,7 @@ const (
 	cmdListEvents
 	cmdFindPaths
 	cmdMitreBreakdown
+	cmdNetEnum
 )
 
 type rpcCmd struct {
@@ -62,6 +63,7 @@ const (
 	resLeadup
 	resPaths
 	resMitreBreakdown
+	resNetEnum
 )
 
 type rpcResult struct {
@@ -93,6 +95,9 @@ type rpcResult struct {
 
 	// resMitreBreakdown
 	mitre MitreBreakdown
+
+	// resNetEnum
+	netEnum NetEnumBreakdown
 
 	err error
 }
@@ -284,6 +289,20 @@ func (a *AppState) requestMitreRefresh(q *rpcQueues) {
 			kind:  cmdMitreBreakdown,
 			seq:   a.mitreSeq,
 			hosts: append([]string(nil), a.FocusHosts...),
+		})
+	}
+}
+
+func (a *AppState) requestNetEnumRefresh(q *rpcQueues) {
+	a.netEnumSeq++
+	a.LoadingNetEnum = true
+	if q != nil {
+		enqueueCmd(q.cmdReqCh, rpcCmd{
+			kind:         cmdNetEnum,
+			seq:          a.netEnumSeq,
+			hosts:        append([]string(nil), a.FocusHosts...),
+			includeNoise: a.ShowNoise,
+			verifiedOnly: a.VerifiedOnly,
 		})
 	}
 }
@@ -716,10 +735,54 @@ func (a *AppState) openCopyPickerModal(det *EventDetail, returnTo ModalKind) {
 }
 
 func (a *AppState) reopenEditEventModal() {
+	title := fmt.Sprintf("Edit Event #%d Attributes", a.EditEventID)
+	if len(a.EditEventIDs) > 1 {
+		title = fmt.Sprintf("Bulk Edit %d Event(s)", len(a.EditEventIDs))
+	}
 	a.Modal = &ModalState{
 		Kind:  ModalEditEvent,
-		Title: fmt.Sprintf("Edit Event #%d Attributes", a.EditEventID),
+		Title: title,
 	}
+}
+
+func (a *AppState) openBulkEditEventModal(eventIDs []int) {
+	if len(eventIDs) == 0 {
+		return
+	}
+	a.EditEventID = 0
+	a.EditEventIDs = append([]int(nil), eventIDs...)
+	a.EditEventHost = ""
+	a.EditEventSource = ""
+	a.EditEventLoc = ""
+	a.EditEventRowIdx = 0
+	a.EditEventStatusIdx = 0 // Keep
+	a.EditEventSevIdx = 0    // Keep
+	a.EditEventVerified = false
+	a.EditEventVerifiedMode = 0 // Keep
+	a.EditEventMitre = ""
+	a.EditEventMitreAction = 0 // Keep
+	a.EditEventNotes = ""
+	a.EditEventNotesCursor = 0
+	a.EditEventReturnDetail = false
+	a.VisualSelectActive = false
+	a.reopenEditEventModal()
+}
+
+func (a *AppState) commitVisualRangeToPins() int {
+	if !a.VisualSelectActive {
+		return 0
+	}
+	ids := a.selectedEventIDsForAction()
+	if a.PinnedEvents == nil {
+		a.PinnedEvents = make(map[int]bool)
+	}
+	for _, id := range ids {
+		if id > 0 {
+			a.PinnedEvents[id] = true
+		}
+	}
+	a.VisualSelectActive = false
+	return len(ids)
 }
 
 func (a *AppState) openEditEventModal(rpc *RPCClient, eventID int, returnDetail bool) {
@@ -770,6 +833,7 @@ func (a *AppState) openEditEventModal(rpc *RPCClient, eventID int, returnDetail 
 		loc = fmt.Sprintf("%s:%d", filepath.Base(ev.File), ev.LineNo)
 	}
 	a.EditEventID = eventID
+	a.EditEventIDs = nil
 	a.EditEventHost = ev.Host
 	a.EditEventSource = ev.Source
 	a.EditEventLoc = loc
@@ -814,6 +878,7 @@ func (a *AppState) openMitrePickerModal(rpc *RPCClient, eventID int, returnDetai
 		}
 	}
 	a.MitrePickerEventID = eventID
+	a.MitrePickerEventIDs = nil
 	a.MitrePickerQuery = ""
 	a.MitrePickerIdx = 0
 	a.MitrePickerScroll = 0
@@ -826,42 +891,63 @@ func (a *AppState) openMitrePickerModal(rpc *RPCClient, eventID int, returnDetai
 	}
 }
 
+func (a *AppState) openBulkMitrePickerModal(rpc *RPCClient, eventIDs []int) {
+	if len(eventIDs) == 0 {
+		return
+	}
+	if len(a.MitreCatalog) == 0 && rpc != nil {
+		cat, err := rpc.MitreCatalog()
+		if err != nil {
+			a.StatusMsg = "Error loading MITRE catalog: " + err.Error()
+			return
+		}
+		a.MitreCatalog = cat
+	}
+	a.VisualSelectActive = false
+	a.MitrePickerEventID = 0
+	a.MitrePickerEventIDs = append([]int(nil), eventIDs...)
+	a.MitrePickerQuery = ""
+	a.MitrePickerIdx = 0
+	a.MitrePickerScroll = 0
+	a.MitrePickerChecks = make(map[string]bool)
+	a.MitrePickerReturnDetail = false
+	a.MitrePickerReturnEdit = false
+	a.Modal = &ModalState{
+		Kind:  ModalMitrePicker,
+		Title: fmt.Sprintf("Change Marker — %d selected events", len(eventIDs)),
+	}
+}
+
 func (a *AppState) toggleNoiseForSelection(rpc *RPCClient, q *rpcQueues) {
 	if rpc == nil {
 		return
 	}
-	if a.ActiveView == ViewEvents && len(a.PinnedEvents) > 0 {
-		var ids []int
-		for id, on := range a.PinnedEvents {
-			if on && id > 0 {
-				ids = append(ids, id)
-			}
-		}
-		sort.Ints(ids)
-		if len(ids) > 0 {
-			cnt, err := rpc.SetEventsTriage(ids, "noise")
-			if err != nil {
-				a.StatusMsg = "Noise update error: " + err.Error()
-				return
-			}
-			a.PinnedEvents = make(map[int]bool)
-			a.StatusMsg = fmt.Sprintf("Marked %d pinned event(s) as noise (excluded from exports)", cnt)
-			a.requestEventsRefresh(q, 0)
-			a.requestRefresh(q, 0)
-			a.requestMitreRefresh(q)
-			return
-		}
-	}
-	evID := a.focusedEventID()
-	if evID <= 0 {
+	ids := a.selectedEventIDsForAction()
+	if len(ids) == 0 {
 		return
 	}
+	if len(ids) > 1 {
+		cnt, err := rpc.SetEventsTriage(ids, "noise")
+		if err != nil {
+			a.StatusMsg = "Noise update error: " + err.Error()
+			return
+		}
+		a.VisualSelectActive = false
+		a.PinnedEvents = make(map[int]bool)
+		a.StatusMsg = fmt.Sprintf("Marked %d selected event(s) as noise (excluded from exports; press V to view)", cnt)
+		a.requestEventsRefresh(q, 0)
+		a.requestRefresh(q, 0)
+		a.requestMitreRefresh(q)
+		a.requestNetEnumRefresh(q)
+		return
+	}
+	evID := ids[0]
 	curStatus := "active"
-	if a.FocusPane == PaneLeadup && a.Leadup != nil && a.LeadupSelIdx >= 0 && a.LeadupSelIdx < len(a.Leadup.Steps) {
+	if a.ActiveView == ViewEvents && a.FocusPane == PaneLeadup && a.Leadup != nil && a.LeadupSelIdx >= 0 && a.LeadupSelIdx < len(a.Leadup.Steps) {
 		if st := a.Leadup.Steps[a.LeadupSelIdx].TriageStatus; st != "" {
 			curStatus = st
 		}
-	} else if len(a.Events) > 0 && a.SelectedEventIdx >= 0 && a.SelectedEventIdx < len(a.Events) {
+	} else if a.ActiveView == ViewEvents && len(a.Events) > 0 && a.SelectedEventIdx >= 0 && a.SelectedEventIdx < len(a.Events) {
 		if st := a.Events[a.SelectedEventIdx].TriageStatus; st != "" {
 			curStatus = st
 		}
@@ -874,6 +960,7 @@ func (a *AppState) toggleNoiseForSelection(rpc *RPCClient, q *rpcQueues) {
 		a.StatusMsg = "Noise update error: " + err.Error()
 		return
 	}
+	a.PinnedEvents = make(map[int]bool)
 	if nextStatus == "noise" {
 		a.StatusMsg = fmt.Sprintf("Event #%d marked as noise (excluded from exports; press V to view)", evID)
 	} else {
@@ -882,41 +969,41 @@ func (a *AppState) toggleNoiseForSelection(rpc *RPCClient, q *rpcQueues) {
 	a.requestEventsRefresh(q, 0)
 	a.requestRefresh(q, 0)
 	a.requestMitreRefresh(q)
+	a.requestNetEnumRefresh(q)
 }
 
 func (a *AppState) toggleVerifiedForSelection(rpc *RPCClient, q *rpcQueues) {
 	if rpc == nil {
 		return
 	}
-	if a.ActiveView == ViewEvents && len(a.PinnedEvents) > 0 {
-		var ids []int
-		for id, on := range a.PinnedEvents {
-			if on && id > 0 {
-				ids = append(ids, id)
-			}
-		}
-		sort.Ints(ids)
-		if len(ids) > 0 {
-			cnt, err := rpc.SetEventsVerified(ids, true)
-			if err != nil {
-				a.StatusMsg = "Verify update error: " + err.Error()
-				return
-			}
-			a.PinnedEvents = make(map[int]bool)
-			a.StatusMsg = fmt.Sprintf("Marked %d pinned event(s) as analyst-verified", cnt)
-			a.requestEventsRefresh(q, 0)
-			a.requestRefresh(q, 0)
-			a.requestMitreRefresh(q)
-			return
-		}
-	}
-	evID := a.focusedEventID()
-	if evID <= 0 {
+	ids := a.selectedEventIDsForAction()
+	if len(ids) == 0 {
 		return
 	}
+	if len(ids) > 1 {
+		cnt, err := rpc.SetEventsVerified(ids, true)
+		if err != nil {
+			a.StatusMsg = "Verify update error: " + err.Error()
+			return
+		}
+		a.VisualSelectActive = false
+		a.PinnedEvents = make(map[int]bool)
+		a.StatusMsg = fmt.Sprintf("Marked %d selected event(s) as analyst-verified", cnt)
+		a.requestEventsRefresh(q, 0)
+		a.requestRefresh(q, 0)
+		a.requestMitreRefresh(q)
+		a.requestNetEnumRefresh(q)
+		return
+	}
+	evID := ids[0]
 	curVer := false
-	if a.FocusPane == PaneLeadup && a.Leadup != nil && a.LeadupSelIdx >= 0 && a.LeadupSelIdx < len(a.Leadup.Steps) {
+	if a.ActiveView == ViewEvents && a.FocusPane == PaneLeadup && a.Leadup != nil && a.LeadupSelIdx >= 0 && a.LeadupSelIdx < len(a.Leadup.Steps) {
 		curVer = a.Leadup.Steps[a.LeadupSelIdx].Verified
+	} else if a.ActiveView == ViewNetEnum && a.FocusPane == PaneNetItems && !a.NetTargetMode {
+		items := a.filteredNetEnumItems()
+		if a.NetItemIdx >= 0 && a.NetItemIdx < len(items) {
+			curVer = items[a.NetItemIdx].Verified
+		}
 	} else if len(a.Events) > 0 && a.SelectedEventIdx >= 0 && a.SelectedEventIdx < len(a.Events) {
 		curVer = a.Events[a.SelectedEventIdx].Verified
 	}
@@ -925,6 +1012,7 @@ func (a *AppState) toggleVerifiedForSelection(rpc *RPCClient, q *rpcQueues) {
 		a.StatusMsg = "Verify update error: " + err.Error()
 		return
 	}
+	a.PinnedEvents = make(map[int]bool)
 	if nextVer {
 		a.StatusMsg = fmt.Sprintf("Event #%d marked as analyst-verified", evID)
 	} else {
@@ -933,6 +1021,7 @@ func (a *AppState) toggleVerifiedForSelection(rpc *RPCClient, q *rpcQueues) {
 	a.requestEventsRefresh(q, evID)
 	a.requestRefresh(q, 0)
 	a.requestMitreRefresh(q)
+	a.requestNetEnumRefresh(q)
 }
 
 func (a *AppState) openRebuildModal(rpc *RPCClient) {
@@ -1148,6 +1237,7 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 		return
 	}
 	if m.Kind == ModalEditEvent {
+		isBulk := len(a.EditEventIDs) > 1
 		const totalEditRows = 5
 		closeEdit := func() {
 			if a.EditEventReturnDetail && a.EventDetail != nil {
@@ -1157,9 +1247,12 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			}
 		}
 		openEditMitre := func() {
-			a.openMitrePickerModal(rpc, a.EditEventID, a.EditEventReturnDetail)
+			if isBulk {
+				a.openBulkMitrePickerModal(rpc, a.EditEventIDs)
+			} else {
+				a.openMitrePickerModal(rpc, a.EditEventID, a.EditEventReturnDetail)
+			}
 			a.MitrePickerReturnEdit = true
-			// Seed checkboxes with current staged EditEventMitre override.
 			checks := make(map[string]bool)
 			for _, tok := range strings.Split(a.EditEventMitre, ",") {
 				if c := strings.ToUpper(strings.TrimSpace(tok)); c != "" {
@@ -1205,10 +1298,18 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				}
 			}
 			if delta != 0 {
-				n := len(editStatusOptions)
+				opts := editStatusOptions
+				if isBulk {
+					opts = bulkEditStatusOptions
+				}
+				n := len(opts)
 				a.EditEventStatusIdx = (a.EditEventStatusIdx + delta + n) % n
-				if editStatusOptions[a.EditEventStatusIdx].key == "confirmed" {
-					a.EditEventVerified = true
+				if opts[a.EditEventStatusIdx].key == "confirmed" {
+					if isBulk {
+						a.EditEventVerifiedMode = 1
+					} else {
+						a.EditEventVerified = true
+					}
 				}
 			}
 		case 1: // Severity chips
@@ -1231,15 +1332,33 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				}
 			}
 			if delta != 0 {
-				n := len(editSeverityOptions)
+				opts := editSeverityOptions
+				if isBulk {
+					opts = bulkEditSeverityOptions
+				}
+				n := len(opts)
 				a.EditEventSevIdx = (a.EditEventSevIdx + delta + n) % n
-				if editSeverityOptions[a.EditEventSevIdx].key != "" {
-					a.EditEventVerified = true
+				k := opts[a.EditEventSevIdx].key
+				if k != "" && k != "__keep__" {
+					if isBulk {
+						a.EditEventVerifiedMode = 1
+					} else {
+						a.EditEventVerified = true
+					}
 				}
 			}
 		case 2: // Verified toggle
 			if ke.Kind == KeyLeft || ke.Kind == KeyRight || (ke.Kind == KeyRune && ke.Rune == ' ') {
-				a.EditEventVerified = !a.EditEventVerified
+				if isBulk {
+					delta := 1
+					if ke.Kind == KeyLeft {
+						delta = -1
+					}
+					n := len(bulkEditVerifiedOptions)
+					a.EditEventVerifiedMode = (a.EditEventVerifiedMode + delta + n) % n
+				} else {
+					a.EditEventVerified = !a.EditEventVerified
+				}
 			} else if ke.Kind == KeyRune {
 				switch ke.Rune {
 				case 'j':
@@ -1251,6 +1370,7 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 		case 3: // MITRE Marker row
 			if ke.Kind == KeyCtrlX {
 				a.EditEventMitre = ""
+				a.EditEventMitreAction = 2 // Reset to auto
 				a.StatusMsg = "Staged marker reset to auto (press Enter to save)"
 			} else if ke.Kind == KeyRune {
 				switch ke.Rune {
@@ -1323,6 +1443,7 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 		case KeyCtrlX:
 			if a.MitrePickerReturnEdit {
 				a.EditEventMitre = ""
+				a.EditEventMitreAction = 2
 				a.MitrePickerReturnEdit = false
 				a.StatusMsg = "Staged marker reset to auto (press Enter to save)"
 				a.reopenEditEventModal()
@@ -1330,6 +1451,22 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			}
 			if rpc == nil {
 				a.Modal = nil
+				return
+			}
+			if len(a.MitrePickerEventIDs) > 1 {
+				empty := ""
+				if _, err := rpc.UpdateEventsBulk(a.MitrePickerEventIDs, nil, nil, &empty, nil, nil); err != nil {
+					a.StatusMsg = "Reset markers error: " + err.Error()
+					return
+				}
+				a.StatusMsg = fmt.Sprintf("Reset %d event(s) to auto-detected markers", len(a.MitrePickerEventIDs))
+				a.PinnedEvents = make(map[int]bool)
+				a.MitrePickerEventIDs = nil
+				a.Modal = nil
+				a.requestEventsRefresh(q, 0)
+				a.requestRefresh(q, 0)
+				a.requestMitreRefresh(q)
+				a.requestNetEnumRefresh(q)
 				return
 			}
 			det, err := rpc.UpdateEventMitre(a.MitrePickerEventID, "")
@@ -1344,6 +1481,7 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			a.requestEventsRefresh(q, a.MitrePickerEventID)
 			a.requestRefresh(q, 0)
 			a.requestMitreRefresh(q)
+			a.requestNetEnumRefresh(q)
 			if a.MitrePickerReturnDetail && a.EventDetail != nil {
 				a.Modal = &ModalState{Kind: ModalEventDetail, Title: fmt.Sprintf("Event #%d Detail", a.EventDetail.Event.ID)}
 			} else {
@@ -1366,7 +1504,12 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			ovStr := strings.Join(picked, ",")
 			if a.MitrePickerReturnEdit {
 				a.EditEventMitre = ovStr
-				a.EditEventVerified = true
+				a.EditEventMitreAction = 1
+				if len(a.EditEventIDs) > 1 {
+					a.EditEventVerifiedMode = 1
+				} else {
+					a.EditEventVerified = true
+				}
 				a.MitrePickerReturnEdit = false
 				a.StatusMsg = fmt.Sprintf("Staged marker -> %s (press Enter to save)", ovStr)
 				a.reopenEditEventModal()
@@ -1375,6 +1518,21 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			if rpc == nil {
 				a.StatusMsg = "Selected marker: " + ovStr
 				a.Modal = nil
+				return
+			}
+			if len(a.MitrePickerEventIDs) > 1 {
+				if _, err := rpc.UpdateEventsBulk(a.MitrePickerEventIDs, nil, nil, &ovStr, nil, nil); err != nil {
+					a.StatusMsg = "Bulk marker error: " + err.Error()
+					return
+				}
+				a.StatusMsg = fmt.Sprintf("Updated %d event(s) marker -> %s", len(a.MitrePickerEventIDs), ovStr)
+				a.PinnedEvents = make(map[int]bool)
+				a.MitrePickerEventIDs = nil
+				a.Modal = nil
+				a.requestEventsRefresh(q, 0)
+				a.requestRefresh(q, 0)
+				a.requestMitreRefresh(q)
+				a.requestNetEnumRefresh(q)
 				return
 			}
 			det, err := rpc.UpdateEventMitre(a.MitrePickerEventID, ovStr)
@@ -1878,6 +2036,7 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			a.requestEventsRefresh(q, 0)
 			a.requestRefresh(q, 0)
 			a.requestMitreRefresh(q)
+			a.requestNetEnumRefresh(q)
 		}
 		return
 	}
@@ -1888,6 +2047,23 @@ func (a *AppState) handleModalKey(rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 		}
 		if ke.Kind == KeyEnter || ke.Rune == 'y' || ke.Rune == 'Y' {
 			var err error
+			if m.DeleteKind == "events" {
+				cnt, dErr := rpc.DeleteEvents(m.DeleteEventIDs)
+				err = dErr
+				a.Modal = nil
+				if err != nil {
+					a.StatusMsg = "Delete events failed: " + err.Error()
+				} else {
+					a.VisualSelectActive = false
+					a.PinnedEvents = make(map[int]bool)
+					a.StatusMsg = fmt.Sprintf("Deleted %d event(s) permanently", cnt)
+					a.requestEventsRefresh(q, 0)
+					a.requestRefresh(q, 0)
+					a.requestMitreRefresh(q)
+					a.requestNetEnumRefresh(q)
+				}
+				return
+			}
 			if m.DeleteKind == "edge" {
 				err = rpc.DeleteEdge(m.DeleteID)
 			} else {
@@ -2158,6 +2334,52 @@ func (a *AppState) submitModal(rpc *RPCClient, q *rpcQueues) {
 		}
 		a.StatusMsg = fmt.Sprintf("Extracted %d item(s) [%s] -> %s", res.Count, strings.ToUpper(fmtOpt.label), res.Path)
 	case ModalEditEvent:
+		if len(a.EditEventIDs) > 1 {
+			var stPtr, sevPtr, mitrePtr, notePtr *string
+			var verPtr *bool
+			stKey := bulkEditStatusOptions[minInt(maxInt(0, a.EditEventStatusIdx), len(bulkEditStatusOptions)-1)].key
+			if stKey != "__keep__" {
+				stPtr = &stKey
+			}
+			sevKey := bulkEditSeverityOptions[minInt(maxInt(0, a.EditEventSevIdx), len(bulkEditSeverityOptions)-1)].key
+			if sevKey != "__keep__" {
+				sevPtr = &sevKey
+			}
+			switch a.EditEventVerifiedMode {
+			case 1:
+				v := true
+				verPtr = &v
+			case 2:
+				v := false
+				verPtr = &v
+			}
+			switch a.EditEventMitreAction {
+			case 1:
+				m := a.EditEventMitre
+				mitrePtr = &m
+			case 2:
+				m := ""
+				mitrePtr = &m
+			}
+			if a.EditEventNotes != "" {
+				n := a.EditEventNotes
+				notePtr = &n
+			}
+			cnt, err := rpc.UpdateEventsBulk(a.EditEventIDs, stPtr, sevPtr, mitrePtr, verPtr, notePtr)
+			if err != nil {
+				a.StatusMsg = "Bulk edit error: " + err.Error()
+				return
+			}
+			a.PinnedEvents = make(map[int]bool)
+			a.EditEventIDs = nil
+			a.Modal = nil
+			a.StatusMsg = fmt.Sprintf("Bulk updated %d event(s)", cnt)
+			a.requestEventsRefresh(q, 0)
+			a.requestRefresh(q, 0)
+			a.requestMitreRefresh(q)
+			a.requestNetEnumRefresh(q)
+			return
+		}
 		statusVal := editStatusOptions[minInt(maxInt(0, a.EditEventStatusIdx), len(editStatusOptions)-1)].key
 		sevOv := editSeverityOptions[minInt(maxInt(0, a.EditEventSevIdx), len(editSeverityOptions)-1)].key
 		det, err := rpc.UpdateEvent(a.EditEventID, statusVal, sevOv, a.EditEventMitre, a.EditEventVerified, a.EditEventNotes)
@@ -2179,6 +2401,7 @@ func (a *AppState) submitModal(rpc *RPCClient, q *rpcQueues) {
 		a.requestEventsRefresh(q, a.EditEventID)
 		a.requestRefresh(q, 0)
 		a.requestMitreRefresh(q)
+		a.requestNetEnumRefresh(q)
 	case ModalExport:
 		format, outPath := strings.ToLower(field(0)), field(1)
 		if format == "" {
@@ -2214,6 +2437,14 @@ func (a *AppState) cyclePane(dir int) {
 		}
 		return
 	}
+	if a.ActiveView == ViewNetEnum {
+		if a.FocusPane == PaneNetCats {
+			a.FocusPane = PaneNetItems
+		} else {
+			a.FocusPane = PaneNetCats
+		}
+		return
+	}
 	cur := 0
 	if a.FocusPane == PaneGraph {
 		cur = 1
@@ -2231,6 +2462,11 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 	}
 	if ke.Kind == KeyCtrlC {
 		a.Quit = true
+		return
+	}
+	if ke.Kind == KeyEsc && a.VisualSelectActive {
+		a.VisualSelectActive = false
+		a.StatusMsg = "Cancelled visual range selection"
 		return
 	}
 	a.StatusMsg = ""
@@ -2252,6 +2488,34 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 	case KeyEnd:
 		a.jumpToEdge(q, true)
 	case KeyEnter:
+		if a.ActiveView == ViewNetEnum {
+			if a.FocusPane == PaneNetCats {
+				a.FocusPane = PaneNetItems
+				return
+			}
+			if a.NetTargetMode {
+				if len(a.NetEnum.Targets) > 0 && a.NetTargetIdx >= 0 && a.NetTargetIdx < len(a.NetEnum.Targets) {
+					tg := a.NetEnum.Targets[a.NetTargetIdx]
+					qStr := tg.Target
+					if idx := strings.Index(qStr, "-"); idx > 0 && strings.Count(qStr[:idx], ".") == 3 {
+						if dot := strings.LastIndex(qStr[:idx], "."); dot > 0 {
+							qStr = qStr[:dot+1]
+						}
+					}
+					a.EventQuery = qStr
+					a.ActiveView = ViewEvents
+					a.FocusPane = PaneEventList
+					a.StatusMsg = "Filtered Events by target: " + qStr
+					a.requestEventsRefresh(q, 0)
+				}
+				return
+			}
+			items := a.filteredNetEnumItems()
+			if len(items) > 0 && a.NetItemIdx >= 0 && a.NetItemIdx < len(items) {
+				a.openEventDetailModal(rpc, items[a.NetItemIdx].EventID)
+			}
+			return
+		}
 		if a.ActiveView == ViewMitre {
 			if a.FocusPane == PaneMitreTactics {
 				if a.SelectedTacticIdx <= 0 || a.SelectedTacticIdx > len(a.Mitre.Tactics) {
@@ -2327,6 +2591,27 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 					a.requestMitreRefresh(q)
 				}
 			}
+		case '4':
+			if a.ActiveView == ViewNetEnum {
+				a.cyclePane(1)
+			} else {
+				a.ActiveView = ViewNetEnum
+				a.FocusPane = PaneNetCats
+				if len(a.NetEnum.Items) == 0 && !a.LoadingNetEnum {
+					a.requestNetEnumRefresh(q)
+				}
+			}
+		case 'L':
+			if a.ActiveView == ViewNetEnum {
+				a.NetLoopsOnly = !a.NetLoopsOnly
+				a.NetItemIdx = 0
+				a.NetItemScroll = 0
+				if a.NetLoopsOnly {
+					a.StatusMsg = "Conn & Enum: showing programmatic loops only"
+				} else {
+					a.StatusMsg = "Conn & Enum: showing all activity"
+				}
+			}
 		case 'M':
 			if a.ActiveView == ViewEvents && a.MitreFilter != "" {
 				a.MitreFilter = ""
@@ -2373,7 +2658,29 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 		case 'G':
 			a.jumpToEdge(q, true)
 		case ' ':
-			if a.ActiveView == ViewEvents {
+			if a.VisualSelectActive {
+				cnt := a.commitVisualRangeToPins()
+				a.StatusMsg = fmt.Sprintf("Selected %d event(s) — d:delete e:edit m:marker N:noise v:verify x:extract", cnt)
+				return
+			}
+			if a.ActiveView == ViewNetEnum && a.FocusPane == PaneNetItems && !a.NetTargetMode {
+				items := a.filteredNetEnumItems()
+				if len(items) > 0 && a.NetItemIdx >= 0 && a.NetItemIdx < len(items) {
+					evID := items[a.NetItemIdx].EventID
+					if evID > 0 {
+						if a.PinnedEvents == nil {
+							a.PinnedEvents = make(map[int]bool)
+						}
+						if a.PinnedEvents[evID] {
+							delete(a.PinnedEvents, evID)
+							a.StatusMsg = fmt.Sprintf("Unpinned event #%d (%d pinned)", evID, len(a.PinnedEvents))
+						} else {
+							a.PinnedEvents[evID] = true
+							a.StatusMsg = fmt.Sprintf("Pinned event #%d (%d pinned) — press x to extract", evID, len(a.PinnedEvents))
+						}
+					}
+				}
+			} else if a.ActiveView == ViewEvents {
 				evID := 0
 				if a.FocusPane == PaneLeadup && a.Leadup != nil && a.LeadupSelIdx >= 0 && a.LeadupSelIdx < len(a.Leadup.Steps) {
 					evID = a.Leadup.Steps[a.LeadupSelIdx].EventID
@@ -2393,10 +2700,71 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 					}
 				}
 			}
+		case 's':
+			if (a.ActiveView == ViewEvents && (a.FocusPane == PaneEventList || a.FocusPane == PaneLeadup)) ||
+				(a.ActiveView == ViewNetEnum && a.FocusPane == PaneNetItems && !a.NetTargetMode) {
+				if !a.VisualSelectActive {
+					anchor := a.SelectedEventIdx
+					if a.FocusPane == PaneLeadup {
+						anchor = a.LeadupSelIdx
+					} else if a.FocusPane == PaneNetItems {
+						anchor = a.NetItemIdx
+					}
+					a.VisualSelectActive = true
+					a.VisualAnchorIdx = anchor
+					a.VisualPane = a.FocusPane
+					a.StatusMsg = "VISUAL SELECT — Up/Down to highlight range, s/Space:pin, d/e/m/N/v/x:apply, Esc:cancel"
+				} else {
+					cnt := a.commitVisualRangeToPins()
+					a.StatusMsg = fmt.Sprintf("Committed %d highlighted event(s) to selection", cnt)
+				}
+			}
+		case 'A':
+			if a.ActiveView == ViewEvents || (a.ActiveView == ViewNetEnum && !a.NetTargetMode) {
+				a.VisualSelectActive = false
+				var rowIDs []int
+				if a.ActiveView == ViewNetEnum {
+					for _, it := range a.filteredNetEnumItems() {
+						if it.EventID > 0 {
+							rowIDs = append(rowIDs, it.EventID)
+						}
+					}
+				} else if a.FocusPane == PaneLeadup && a.Leadup != nil {
+					for _, st := range a.Leadup.Steps {
+						if st.EventID > 0 {
+							rowIDs = append(rowIDs, st.EventID)
+						}
+					}
+				} else {
+					for _, ev := range a.Events {
+						if ev.ID > 0 {
+							rowIDs = append(rowIDs, ev.ID)
+						}
+					}
+				}
+				allPinned := len(rowIDs) > 0
+				for _, id := range rowIDs {
+					if !a.PinnedEvents[id] {
+						allPinned = false
+						break
+					}
+				}
+				if allPinned {
+					a.PinnedEvents = make(map[int]bool)
+					a.StatusMsg = "Cleared all selected events"
+				} else {
+					a.PinnedEvents = make(map[int]bool, len(rowIDs))
+					for _, id := range rowIDs {
+						a.PinnedEvents[id] = true
+					}
+					a.StatusMsg = fmt.Sprintf("Selected all %d listed event(s)", len(a.PinnedEvents))
+				}
+			}
 		case 'c':
-			if a.ActiveView == ViewEvents {
+			if a.ActiveView == ViewEvents || a.ActiveView == ViewNetEnum {
 				a.PinnedEvents = make(map[int]bool)
-				a.StatusMsg = "Cleared pinned events"
+				a.VisualSelectActive = false
+				a.StatusMsg = "Cleared pinned events & selection"
 			} else {
 				curIdx := 0
 				for i, tf := range graphTypeCycle {
@@ -2448,7 +2816,11 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 			a.requestEventsRefresh(q, keepEv)
 			a.requestRefresh(q, keepNode)
 			a.requestMitreRefresh(q)
+			a.requestNetEnumRefresh(q)
 		case 'x':
+			if a.VisualSelectActive {
+				a.commitVisualRangeToPins()
+			}
 			a.openExtractModal()
 		case 'i':
 			a.openIOCExtractModal()
@@ -2457,11 +2829,11 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 		case 'R':
 			a.openRebuildModal(rpc)
 		case 'N':
-			if a.ActiveView == ViewEvents {
+			if a.ActiveView == ViewEvents || a.ActiveView == ViewNetEnum {
 				a.toggleNoiseForSelection(rpc, q)
 			}
 		case 'V':
-			if a.ActiveView == ViewEvents {
+			if a.ActiveView == ViewEvents || a.ActiveView == ViewNetEnum {
 				a.ShowNoise = !a.ShowNoise
 				if a.ShowNoise {
 					a.StatusMsg = "Showing noise events"
@@ -2470,9 +2842,10 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				}
 				a.requestEventsRefresh(q, 0)
 				a.requestSelectedLeadup(q)
+				a.requestNetEnumRefresh(q)
 			}
 		case 'U':
-			if a.ActiveView == ViewEvents {
+			if a.ActiveView == ViewEvents || a.ActiveView == ViewNetEnum {
 				a.VerifiedOnly = !a.VerifiedOnly
 				if a.VerifiedOnly {
 					a.StatusMsg = "Showing verified events only"
@@ -2480,9 +2853,24 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 					a.StatusMsg = "Showing verified and automated events"
 				}
 				a.requestEventsRefresh(q, 0)
+				a.requestNetEnumRefresh(q)
 			}
 		case 'o':
-			if a.ActiveView == ViewEvents {
+			if a.ActiveView == ViewNetEnum {
+				if a.NetTargetMode {
+					if len(a.NetEnum.Targets) > 0 && a.NetTargetIdx >= 0 && a.NetTargetIdx < len(a.NetEnum.Targets) {
+						eids := a.NetEnum.Targets[a.NetTargetIdx].EventIDs
+						if len(eids) > 0 {
+							a.openEventDetailModal(rpc, eids[0])
+						}
+					}
+				} else {
+					items := a.filteredNetEnumItems()
+					if len(items) > 0 && a.NetItemIdx >= 0 && a.NetItemIdx < len(items) {
+						a.openEventDetailModal(rpc, items[a.NetItemIdx].EventID)
+					}
+				}
+			} else if a.ActiveView == ViewEvents {
 				evID := 0
 				if a.FocusPane == PaneLeadup && a.Leadup != nil && a.LeadupSelIdx >= 0 && a.LeadupSelIdx < len(a.Leadup.Steps) {
 					evID = a.Leadup.Steps[a.LeadupSelIdx].EventID
@@ -2494,9 +2882,12 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				}
 			}
 		case 'm':
-			if a.ActiveView == ViewEvents {
-				if evID := a.focusedEventID(); evID > 0 {
-					a.openMitrePickerModal(rpc, evID, false)
+			if a.ActiveView == ViewEvents || (a.ActiveView == ViewNetEnum && !a.NetTargetMode) {
+				ids := a.selectedEventIDsForAction()
+				if len(ids) > 1 {
+					a.openBulkMitrePickerModal(rpc, ids)
+				} else if len(ids) == 1 {
+					a.openMitrePickerModal(rpc, ids[0], false)
 				}
 			}
 		case 'B':
@@ -2567,9 +2958,12 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				}
 			}
 		case 'e':
-			if a.ActiveView == ViewEvents {
-				if evID := a.focusedEventID(); evID > 0 {
-					a.openEditEventModal(rpc, evID, false)
+			if a.ActiveView == ViewEvents || (a.ActiveView == ViewNetEnum && !a.NetTargetMode) {
+				ids := a.selectedEventIDsForAction()
+				if len(ids) > 1 {
+					a.openBulkEditEventModal(ids)
+				} else if len(ids) == 1 {
+					a.openEditEventModal(rpc, ids[0], false)
 				}
 			} else if a.ActiveView == ViewGraph && a.Detail != nil {
 				a.Modal = &ModalState{
@@ -2587,7 +2981,7 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				}
 			}
 		case 'v':
-			if a.ActiveView == ViewEvents {
+			if a.ActiveView == ViewEvents || (a.ActiveView == ViewNetEnum && !a.NetTargetMode) {
 				a.toggleVerifiedForSelection(rpc, q)
 			} else if a.ActiveView == ViewGraph && a.Detail != nil {
 				a.Modal = &ModalState{
@@ -2604,7 +2998,15 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				}
 			}
 		case 't':
-			if a.ActiveView == ViewGraph && a.Detail != nil {
+			if a.ActiveView == ViewNetEnum {
+				a.NetTargetMode = !a.NetTargetMode
+				if a.NetTargetMode {
+					a.FocusPane = PaneNetItems
+					a.StatusMsg = "Conn & Enum: Unique Targets Rollup"
+				} else {
+					a.StatusMsg = "Conn & Enum: Activity & Programmatic Loops"
+				}
+			} else if a.ActiveView == ViewGraph && a.Detail != nil {
 				a.Modal = &ModalState{
 					Kind:  ModalAddTrace,
 					Title: "Add Node to Trace",
@@ -2640,7 +3042,24 @@ func handleKey(a *AppState, rpc *RPCClient, ke KeyEvent, q *rpcQueues) {
 				}
 			}
 		case 'd':
-			if a.ActiveView == ViewGraph {
+			if a.ActiveView == ViewEvents || (a.ActiveView == ViewNetEnum && !a.NetTargetMode) {
+				ids := a.selectedEventIDsForAction()
+				if len(ids) > 0 {
+					msg := fmt.Sprintf("Delete event #%d permanently from DB?", ids[0])
+					title := "Confirm Delete Event"
+					if len(ids) > 1 {
+						msg = fmt.Sprintf("Delete %d selected event(s) permanently from DB?", len(ids))
+						title = fmt.Sprintf("Confirm Delete %d Events", len(ids))
+					}
+					a.Modal = &ModalState{
+						Kind:           ModalConfirmDelete,
+						Title:          title,
+						ConfirmMsg:     msg,
+						DeleteKind:     "events",
+						DeleteEventIDs: ids,
+					}
+				}
+			} else if a.ActiveView == ViewGraph {
 				if a.FocusPane == PaneGraph && len(a.GraphRows) > 0 && a.GraphSelIdx < len(a.GraphRows) {
 					e := a.GraphRows[a.GraphSelIdx].Edge
 					a.Modal = &ModalState{
@@ -2711,6 +3130,27 @@ func (a *AppState) moveSelection(q *rpcQueues, delta int) {
 			return
 		}
 		a.SelectedTechIdx = maxInt(0, minInt(len(techs)-1, a.SelectedTechIdx+delta))
+	case PaneNetCats:
+		maxIdx := len(a.NetEnum.Categories)
+		next := maxInt(0, minInt(maxIdx, a.NetCatIdx+delta))
+		if next != a.NetCatIdx {
+			a.NetCatIdx = next
+			a.NetItemIdx = 0
+			a.NetItemScroll = 0
+		}
+	case PaneNetItems:
+		if a.NetTargetMode {
+			if len(a.NetEnum.Targets) == 0 {
+				return
+			}
+			a.NetTargetIdx = maxInt(0, minInt(len(a.NetEnum.Targets)-1, a.NetTargetIdx+delta))
+		} else {
+			items := a.filteredNetEnumItems()
+			if len(items) == 0 {
+				return
+			}
+			a.NetItemIdx = maxInt(0, minInt(len(items)-1, a.NetItemIdx+delta))
+		}
 	}
 }
 
@@ -2784,6 +3224,37 @@ func (a *AppState) jumpToEdge(q *rpcQueues, toEnd bool) {
 		} else {
 			a.SelectedTechIdx = 0
 		}
+	case PaneNetCats:
+		next := 0
+		if toEnd {
+			next = len(a.NetEnum.Categories)
+		}
+		if next != a.NetCatIdx {
+			a.NetCatIdx = next
+			a.NetItemIdx = 0
+			a.NetItemScroll = 0
+		}
+	case PaneNetItems:
+		if a.NetTargetMode {
+			if len(a.NetEnum.Targets) == 0 {
+				return
+			}
+			if toEnd {
+				a.NetTargetIdx = len(a.NetEnum.Targets) - 1
+			} else {
+				a.NetTargetIdx = 0
+			}
+		} else {
+			items := a.filteredNetEnumItems()
+			if len(items) == 0 {
+				return
+			}
+			if toEnd {
+				a.NetItemIdx = len(items) - 1
+			} else {
+				a.NetItemIdx = 0
+			}
+		}
 	}
 }
 
@@ -2843,6 +3314,9 @@ func main() {
 		case cmdMitreBreakdown:
 			mb, err := rpc.MitreBreakdown(cmd.hosts)
 			return rpcResult{kind: resMitreBreakdown, seq: cmd.seq, mitre: mb, err: err}
+		case cmdNetEnum:
+			ne, err := rpc.ConnectionsEnum(cmd.hosts, cmd.includeNoise, cmd.verifiedOnly)
+			return rpcResult{kind: resNetEnum, seq: cmd.seq, netEnum: ne, err: err}
 		case cmdFindPaths:
 			paths, err := rpc.FindPaths(cmd.src, cmd.dst, cmd.maxDepth, cmd.chrono)
 			return rpcResult{kind: resPaths, src: cmd.src, dst: cmd.dst, paths: paths, err: err}
@@ -2916,10 +3390,11 @@ func main() {
 		LeadupCache:  make(map[int]*EventLeadup),
 		DetailCache:  make(map[int]*NodeDetail),
 	}
-	// Render immediately, then load Events + Summary/Graph + MITRE ATT&CK in parallel asynchronously.
+	// Render immediately, then load Events + Summary/Graph + MITRE ATT&CK + Conn & Enum in parallel asynchronously.
 	app.requestEventsRefresh(q, 0)
 	app.requestRefresh(q, 0)
 	app.requestMitreRefresh(q)
+	app.requestNetEnumRefresh(q)
 	w, h := term.Size()
 	_, _ = os.Stdout.WriteString(RenderScreen(app, w, h))
 
@@ -3128,6 +3603,33 @@ func main() {
 					app.SelectedTechIdx = 0
 				} else if app.SelectedTechIdx >= len(techs) {
 					app.SelectedTechIdx = len(techs) - 1
+				}
+				dirty = true
+
+			case resNetEnum:
+				if res.seq != app.netEnumSeq {
+					break
+				}
+				app.LoadingNetEnum = false
+				if res.err != nil {
+					app.StatusMsg = "Error loading connections & enumeration: " + res.err.Error()
+					dirty = true
+					break
+				}
+				app.NetEnum = res.netEnum
+				if app.NetCatIdx > len(app.NetEnum.Categories) {
+					app.NetCatIdx = 0
+				}
+				items := app.filteredNetEnumItems()
+				if len(items) == 0 {
+					app.NetItemIdx = 0
+				} else if app.NetItemIdx >= len(items) {
+					app.NetItemIdx = len(items) - 1
+				}
+				if len(app.NetEnum.Targets) == 0 {
+					app.NetTargetIdx = 0
+				} else if app.NetTargetIdx >= len(app.NetEnum.Targets) {
+					app.NetTargetIdx = len(app.NetEnum.Targets) - 1
 				}
 				dirty = true
 			}

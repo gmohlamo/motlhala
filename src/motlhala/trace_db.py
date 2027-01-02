@@ -14,7 +14,7 @@ import sys
 import tempfile
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from . import log_hunt, mitre_attack, trace_rebuild, trace_report, trace_rules
+from . import log_hunt, mitre_attack, trace_enum, trace_rebuild, trace_report, trace_rules
 from .progress import ProgressReporter
 from .trace_rules import (
     SEVERITY_RANK,
@@ -1298,6 +1298,118 @@ class TraceGraphDB:
                     updated += max(0, int(cur.rowcount or 0))
         return {"updated": updated, "verified": bool(flag), "verified_at": ts_val}
 
+    def update_events_bulk(
+        self,
+        event_ids: Sequence[int],
+        *,
+        triage_status: Optional[str] = None,
+        severity_override: Optional[str] = None,
+        mitre_override: Optional[str] = None,
+        verified: Optional[bool] = None,
+        notes: Optional[str] = None,
+    ) -> Dict[str, object]:
+        """Bulk-update analyst attributes on multiple events (omitted/None fields stay unchanged)."""
+        clean_ids = sorted({int(x) for x in event_ids if int(x) > 0})
+        if not clean_ids:
+            return {"updated": 0}
+
+        set_parts: List[str] = []
+        base_params: List[object] = []
+        fts_dirty = False
+        auto_verify: Optional[bool] = None
+
+        if triage_status is not None:
+            st = triage_status.strip().lower() or "active"
+            if st not in self.VALID_TRIAGE_STATUSES:
+                raise ValueError(
+                    f"Invalid triage_status {triage_status!r}; choose from: {', '.join(self.VALID_TRIAGE_STATUSES)}"
+                )
+            set_parts.append("triage_status = ?")
+            base_params.append(st)
+            if st == "confirmed":
+                auto_verify = True
+
+        if severity_override is not None:
+            sev = severity_override.strip().lower()
+            if sev not in self.VALID_SEVERITY_OVERRIDES:
+                raise ValueError(
+                    f"Invalid severity_override {severity_override!r}; choose from: (blank), info, low, medium, high, critical"
+                )
+            set_parts.append("severity_override = ?")
+            base_params.append(sev)
+            if sev:
+                auto_verify = True
+
+        if mitre_override is not None:
+            raw_m = mitre_override.strip()
+            if not raw_m:
+                set_parts.append("mitre_override = ?")
+                base_params.append("")
+                if auto_verify is None:
+                    auto_verify = False
+            else:
+                parsed_ids = mitre_attack.parse_attack_override(raw_m)
+                set_parts.append("mitre_override = ?")
+                base_params.append(",".join(parsed_ids))
+                auto_verify = True
+
+        eff_verified = verified if verified is not None else auto_verify
+        if eff_verified is not None:
+            ts_now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ") if eff_verified else ""
+            set_parts.append("verified = ?")
+            base_params.append(1 if eff_verified else 0)
+            set_parts.append("verified_at = ?")
+            base_params.append(ts_now)
+
+        if notes is not None:
+            set_parts.append("notes = ?")
+            base_params.append(str(notes))
+            fts_dirty = True
+
+        if not set_parts:
+            return {"updated": 0}
+
+        updated = 0
+        with self.conn:
+            for start in range(0, len(clean_ids), 900):
+                chunk = clean_ids[start : start + 900]
+                ph = ",".join("?" for _ in chunk)
+                cur = self.conn.execute(
+                    f"UPDATE events SET {', '.join(set_parts)} WHERE id IN ({ph})",
+                    [*base_params, *chunk],
+                )
+                updated += max(0, int(cur.rowcount or 0))
+            if fts_dirty:
+                self._rebuild_fts()
+        return {"updated": updated}
+
+    def delete_events(self, event_ids: Sequence[int]) -> Dict[str, object]:
+        """Permanently delete events, auto-derived edges/steps/findings, and orphaned auto nodes."""
+        clean_ids = sorted({int(x) for x in event_ids if int(x) > 0})
+        if not clean_ids:
+            return {"deleted": 0}
+        deleted = 0
+        with self.conn:
+            for start in range(0, len(clean_ids), 900):
+                chunk = clean_ids[start : start + 900]
+                ph = ",".join("?" for _ in chunk)
+                self.conn.execute(f"DELETE FROM edges WHERE manual = 0 AND event_id IN ({ph})", chunk)
+                self.conn.execute(f"DELETE FROM trace_steps WHERE event_id IN ({ph})", chunk)
+                cur = self.conn.execute(f"DELETE FROM events WHERE id IN ({ph})", chunk)
+                deleted += max(0, int(cur.rowcount or 0))
+            self.conn.execute(
+                """
+                DELETE FROM nodes
+                WHERE manual = 0 AND notes = ''
+                  AND id NOT IN (SELECT src_node_id FROM edges)
+                  AND id NOT IN (SELECT dst_node_id FROM edges)
+                  AND id NOT IN (SELECT node_id FROM trace_steps WHERE node_id IS NOT NULL)
+                  AND id NOT IN (SELECT node_id FROM node_events)
+                """
+            )
+            self._rebuild_fts()
+        return {"deleted": deleted}
+
     def list_hosts(self, *, include_noise: bool = False) -> List[Dict[str, object]]:
         """Return all observed hostnames in the DB with event/finding/severity counts."""
         noise_sql = "" if include_noise else "AND e.triage_status != 'noise'"
@@ -1722,6 +1834,97 @@ class TraceGraphDB:
                 }
             )
         return {"events": out, "total": total}
+
+    def get_connections_and_enum(
+        self,
+        *,
+        hosts: Sequence[str] = (),
+        include_noise: bool = False,
+        verified_only: bool = False,
+    ) -> Dict[str, object]:
+        """Analyze DB events for programmatic loops, remote connections, and enumeration."""
+        host_filter = _normalize_hosts(hosts=hosts)
+        clauses: List[str] = []
+        params: List[object] = []
+        if not include_noise:
+            clauses.append("e.triage_status != 'noise'")
+        if verified_only:
+            clauses.append("e.verified = 1")
+        if host_filter:
+            hph = ",".join("?" for _ in host_filter)
+            clauses.append(f"LOWER(e.host) IN ({hph})")
+            params.extend(host_filter)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        ev_rows = self.conn.execute(
+            f"""
+            SELECT e.id, e.ts, e.host, e.text, e.decoded_text,
+                   e.mitre_override, e.severity_override, COALESCE(e.verified, 0) AS verified
+            FROM events e
+            {where_sql}
+            ORDER BY (e.ts_epoch IS NULL) ASC, e.ts_epoch ASC, e.id ASC
+            """,
+            params,
+        ).fetchall()
+        if not ev_rows:
+            return trace_enum.analyze_connections_and_enum(())
+
+        ev_ids = [int(r["id"]) for r in ev_rows]
+        f_by_ev: Dict[int, List[Tuple[int, str, str, str]]] = {}
+        for start in range(0, len(ev_ids), 900):
+            chunk = ev_ids[start : start + 900]
+            ph = ",".join("?" for _ in chunk)
+            for fr in self.conn.execute(
+                f"SELECT event_id, LOWER(severity) AS severity, category, tags_json FROM findings WHERE event_id IN ({ph})",
+                chunk,
+            ).fetchall():
+                rk = SEVERITY_RANK.get(str(fr["severity"] or "low"), 1)
+                f_by_ev.setdefault(int(fr["event_id"]), []).append(
+                    (rk, str(fr["tags_json"] or "[]"), str(fr["category"] or ""), str(fr["severity"] or "low"))
+                )
+
+        enriched: List[Dict[str, object]] = []
+        for r in ev_rows:
+            eid = int(r["id"])
+            ov = _override_marker_fields(str(r["mitre_override"] or ""))
+            sev_ov = str(r["severity_override"] or "").strip().lower()
+            best_sev = "info"
+            mitre_techs = ""
+            mitre_tactics_list: List[str] = []
+            finding_cats: List[str] = []
+
+            if ov is not None:
+                best_sev = sev_ov or "medium"
+                mitre_techs = str(ov["mitre_techniques"] or "")
+                mitre_tactics_list = [str(ref.get("tactic") or "") for ref in ov["mitre_attack"] if ref.get("tactic")]  # type: ignore[union-attr]
+            else:
+                frows = f_by_ev.get(eid, ())
+                if frows:
+                    att = _attack_fields_from_rows([(rk, tj, cat) for rk, tj, cat, _ in frows])
+                    mitre_techs = str(att["mitre_techniques"] or "")
+                    mitre_tactics_list = [
+                        str(ref.get("tactic") or "") for ref in att["mitre_attack"] if isinstance(ref, dict) and ref.get("tactic")  # type: ignore[union-attr]
+                    ]
+                    finding_cats = sorted({cat for _, _, cat, _ in frows if cat})
+                    top_sev = max(frows, key=lambda x: x[0])[3]
+                    best_sev = sev_ov or top_sev
+                elif sev_ov:
+                    best_sev = sev_ov
+
+            enriched.append(
+                {
+                    "id": eid,
+                    "ts": str(r["ts"] or ""),
+                    "host": str(r["host"] or ""),
+                    "text": str(r["text"] or ""),
+                    "decoded_text": str(r["decoded_text"] or ""),
+                    "severity": best_sev,
+                    "verified": bool(r["verified"]),
+                    "mitre_techniques": mitre_techs,
+                    "mitre_tactics_list": mitre_tactics_list,
+                    "finding_categories": finding_cats,
+                }
+            )
+        return trace_enum.analyze_connections_and_enum(enriched)
 
     def get_mitre_breakdown(self, *, hosts: Sequence[str] = (), include_noise: bool = False) -> Dict[str, object]:
         """Aggregate findings (and manual marker overrides) into kill-chain-ordered MITRE ATT&CK stats."""
@@ -3786,6 +3989,12 @@ def serve_rpc(db_path: str) -> int:
                         hosts=params.get("hosts") or (),
                         include_noise=bool(params.get("include_noise", False)),
                     )
+                elif method == "connections_enum":
+                    result = db.get_connections_and_enum(
+                        hosts=params.get("hosts") or (),
+                        include_noise=bool(params.get("include_noise", False)),
+                        verified_only=bool(params.get("verified_only", False)),
+                    )
                 elif method == "mitre_catalog":
                     result = mitre_attack.list_attack_catalog()
                 elif method == "event_leadup":
@@ -3820,6 +4029,19 @@ def serve_rpc(db_path: str) -> int:
                         [int(x) for x in raw_ids if x is not None],
                         bool(params.get("verified", True)),
                     )
+                elif method == "update_events_bulk":
+                    raw_ids = params.get("event_ids") or []
+                    result = db.update_events_bulk(
+                        [int(x) for x in raw_ids if x is not None],
+                        triage_status=str(params["triage_status"]) if params.get("triage_status") is not None else None,
+                        severity_override=str(params["severity_override"]) if params.get("severity_override") is not None else None,
+                        mitre_override=str(params["mitre_override"]) if params.get("mitre_override") is not None else None,
+                        verified=bool(params["verified"]) if params.get("verified") is not None else None,
+                        notes=str(params["notes"]) if params.get("notes") is not None else None,
+                    )
+                elif method == "delete_events":
+                    raw_ids = params.get("event_ids") or []
+                    result = db.delete_events([int(x) for x in raw_ids if x is not None])
                 elif method == "list_rebuilt_files":
                     result = db.list_rebuilt_files(
                         hosts=params.get("hosts") or (),

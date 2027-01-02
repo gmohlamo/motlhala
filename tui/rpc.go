@@ -78,6 +78,66 @@ type MitreBreakdown struct {
 	Techniques      []MitreTechStat   `json:"techniques"`
 }
 
+type NetEnumSummary struct {
+	TotalItems       int `json:"total_items"`
+	TotalLoops       int `json:"total_loops"`
+	TotalConnections int `json:"total_connections"`
+	TotalEnum        int `json:"total_enum"`
+	UniqueTargets    int `json:"unique_targets"`
+	InternalTargets  int `json:"internal_targets"`
+	InternetTargets  int `json:"internet_targets"`
+}
+
+type NetEnumCategory struct {
+	Key         string `json:"key"`
+	Label       string `json:"label"`
+	Count       int    `json:"count"`
+	LoopCount   int    `json:"loop_count"`
+	MaxSeverity string `json:"max_severity"`
+}
+
+type NetEnumTarget struct {
+	Target      string   `json:"target"`
+	IPScope     string   `json:"ip_scope"`
+	Protocols   []string `json:"protocols"`
+	Ports       []string `json:"ports"`
+	SourceHosts []string `json:"source_hosts"`
+	HitCount    int      `json:"hit_count"`
+	ViaLoop     bool     `json:"via_loop"`
+	MaxSeverity string   `json:"max_severity"`
+	FirstSeen   string   `json:"first_seen"`
+	LastSeen    string   `json:"last_seen"`
+	EventIDs    []int    `json:"event_ids"`
+}
+
+type NetEnumItem struct {
+	EventID          int    `json:"event_id"`
+	TS               string `json:"ts"`
+	SourceHost       string `json:"source_host"`
+	Kind             string `json:"kind"`
+	Category         string `json:"category"`
+	Protocol         string `json:"protocol"`
+	IsLoop           bool   `json:"is_loop"`
+	LoopKind         string `json:"loop_kind"`
+	TargetSummary    string `json:"target_summary"`
+	Ports            string `json:"ports"`
+	IPScope          string `json:"ip_scope"`
+	EstimatedTargets int    `json:"estimated_targets"`
+	Severity         string `json:"severity"`
+	Verified         bool   `json:"verified"`
+	FromDecoded      bool   `json:"from_decoded"`
+	MitreTechniques  string `json:"mitre_techniques"`
+	Snippet          string `json:"snippet"`
+	LoopDetail       string `json:"loop_detail"`
+}
+
+type NetEnumBreakdown struct {
+	Summary    NetEnumSummary    `json:"summary"`
+	Categories []NetEnumCategory `json:"categories"`
+	Targets    []NetEnumTarget   `json:"targets"`
+	Items      []NetEnumItem     `json:"items"`
+}
+
 type EventListItem struct {
 	ID              int        `json:"id"`
 	TS              string     `json:"ts"`
@@ -523,6 +583,19 @@ func (c *RPCClient) DeleteEdge(edgeID int) error {
 	return c.callInto("delete_edge", map[string]any{"edge_id": edgeID}, nil)
 }
 
+func (c *RPCClient) ConnectionsEnum(hosts []string, includeNoise, verifiedOnly bool) (NetEnumBreakdown, error) {
+	params := map[string]any{
+		"include_noise": includeNoise,
+		"verified_only": verifiedOnly,
+	}
+	if len(hosts) > 0 {
+		params["hosts"] = hosts
+	}
+	var out NetEnumBreakdown
+	err := c.callInto("connections_enum", params, &out)
+	return out, err
+}
+
 func (c *RPCClient) DeleteNode(nodeID int) error {
 	return c.callInto("delete_node", map[string]any{"node_id": nodeID}, nil)
 }
@@ -630,6 +703,42 @@ func (c *RPCClient) SetEventsVerified(eventIDs []int, verified bool) (int, error
 		"verified":  verified,
 	}, &res)
 	return res.Updated, err
+}
+
+func (c *RPCClient) UpdateEventsBulk(eventIDs []int, triageStatus, severityOverride, mitreOverride *string, verified *bool, notes *string) (int, error) {
+	params := map[string]any{
+		"event_ids": eventIDs,
+	}
+	if triageStatus != nil {
+		params["triage_status"] = *triageStatus
+	}
+	if severityOverride != nil {
+		params["severity_override"] = *severityOverride
+	}
+	if mitreOverride != nil {
+		params["mitre_override"] = *mitreOverride
+	}
+	if verified != nil {
+		params["verified"] = *verified
+	}
+	if notes != nil {
+		params["notes"] = *notes
+	}
+	var res struct {
+		Updated int `json:"updated"`
+	}
+	err := c.callInto("update_events_bulk", params, &res)
+	return res.Updated, err
+}
+
+func (c *RPCClient) DeleteEvents(eventIDs []int) (int, error) {
+	var res struct {
+		Deleted int `json:"deleted"`
+	}
+	err := c.callInto("delete_events", map[string]any{
+		"event_ids": eventIDs,
+	}, &res)
+	return res.Deleted, err
 }
 
 func (c *RPCClient) EventDetail(eventID int) (*EventDetail, error) {
